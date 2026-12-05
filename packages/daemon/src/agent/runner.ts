@@ -1037,7 +1037,7 @@ export function stuckSignals(msgs: LlmMessage[]): string[] {
 
 const ELEMENTS_HEAD = '\n\nInteractive elements (use the [ref] number):\n';
 const TEXT_HEAD = '\n\nVisible text:\n';
-const STALE_NOTE = '\n\n(Element list dropped: this page was read again later, so its [ref] numbers no longer work.)';
+const STALE_NOTE = '\n\n(Element list dropped to save space: use the [ref] numbers from the latest read of this page.)';
 
 /**
  * Every browser step returns the whole page: its numbered elements and its text. Once a newer page has been read,

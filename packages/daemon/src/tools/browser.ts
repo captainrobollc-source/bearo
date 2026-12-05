@@ -360,7 +360,8 @@ const browserSnapshot: ToolDef = {
   group: 'browser',
   tier: 1,
   inChat: 'foreground',
-  description: 'Re-read the current page: interactive elements with [ref] numbers plus visible text. Call after any navigation or change.',
+  description:
+    'Re-read the current page: interactive elements with [ref] numbers plus visible text (embedded frames included). A ref keeps its number while its element stays on the page; one that is gone fails rather than hitting something else. Call after any navigation or change.',
   parameters: S.obj({ include_text: S.bool('Include visible text (default true)') }),
   title: () => 'Read the page',
   async run(a, ctx) {
@@ -386,11 +387,46 @@ const browserClick: ToolDef = {
     const s = await existing(ctx);
     const changed = await stillApproved(s, a);
     if (changed) return fail(changed);
-    await browser.locator(s, a.ref).click({ timeout: 10_000 });
+    await (await browser.need(s, a.ref)).click({ timeout: 10_000 });
     await settle(s);
     return ok(await pageSummary(s), truncate(await s.page.title().catch(() => ''), 60));
   },
 };
+
+/** "2:21 (Debit · row 1)": a ref with the name the page gives its field, so a result says which box got what. */
+const named = (s: Session, ref: string) => {
+  const l = browser.labelOf(s, ref);
+  return l ? `${ref} (${truncate(l, 60)})` : ref;
+};
+
+/** What a field shows after typing, said plainly when the site changed it. */
+function typedNote(text: string, r: { value: string; same: boolean }): string {
+  const shows = truncate(r.value.replace(/\s+/g, ' '), 80);
+  if (r.same) return shows && shows !== text ? `it shows “${shows}”` : '';
+  return `but it shows “${shows}”, not “${truncate(text, 60)}” (the site reformatted, cut or refused it: check that's right before moving on)`;
+}
+
+/**
+ * An entry in a custom dropdown that does something when clicked ("Delete account" in an actions menu, "Pay now"),
+ * rather than just setting a value: it's clicked with browser_click, which checks it like any other click.
+ */
+function riskyOption(label: string, kind: string): string | null {
+  if (MONEY.test(label)) return 'looks like it spends money';
+  if (COMMITS.test(label)) return 'commits you to a sale, an offer or an appointment';
+  if (DESTRUCTIVE.test(label)) return 'looks destructive';
+  if (TERMS.test(label) && !PRIVACY_CHOICE.test(label.trim())) return 'agrees to terms';
+  if (/^(menuitem|menuitemradio|button|a|link)$/.test(kind) && SUBMITTY.test(label)) return 'sends or submits something';
+  return null;
+}
+const REFUSED_PICK = ': it was not picked from the list. If that is really what you mean, open the list, take a snapshot and click it with browser_click (it will be checked like any click).';
+
+/** Why a pick failed, in words the agent can act on. */
+function pickFailed(ref: string, option: string, r: { seen: string[]; refused?: string; textbox?: boolean }): string {
+  if (r.refused) return `${r.refused}${REFUSED_PICK}`;
+  if (r.textbox)
+    return `Ref ${ref} is a text box, not a list: nothing in it says “${option}”${r.seen.length ? ` (it showed: ${r.seen.slice(0, 5).join(' | ')})` : ''}. To type into it, use browser_type.`;
+  return `No option says “${option}”.${r.seen.length ? ` The list offers: ${r.seen.join(' | ')}` : ' Take a snapshot to see what the list shows.'}`;
+}
 
 const browserType: ToolDef = {
   name: 'browser_type',
@@ -398,7 +434,7 @@ const browserType: ToolDef = {
   tier: 1,
   inChat: 'foreground',
   description:
-    'Type into a field by [ref] (replaces its content). Never type passwords, card numbers or one-time codes — use browser_fill_credential or browser_request_takeover. submit=true presses Enter: running a search needs no approval; submitting any other form is held for approval.',
+    'Type into a field by [ref] (replaces its content, even in boxes that format what you type) and say what the field then shows. Never type passwords, card numbers or one-time codes — use browser_fill_credential or browser_request_takeover. submit=true presses Enter: running a search needs no approval; submitting any other form is held for approval.',
   parameters: S.obj({ ref: S.str('Field ref'), text: S.str('Text to enter'), submit: S.bool('Press Enter afterwards') }, ['ref', 'text']),
   title: () => 'Typed into a field',
   async gate(a, ctx) {
@@ -433,19 +469,15 @@ const browserType: ToolDef = {
     const s = await existing(ctx);
     const changed = await stillApproved(s, a);
     if (changed) return fail(changed);
-    const loc = browser.locator(s, a.ref);
-    const editable = await loc.evaluate((el) => (el as HTMLElement).isContentEditable).catch(() => false);
-    if (editable) {
-      await loc.click();
-      await s.page.keyboard.press('Control+A').catch(() => undefined);
-      await s.page.keyboard.insertText(a.text);
-    } else await loc.fill(a.text, { timeout: 10_000 });
+    const text = String(a.text ?? '');
+    const r = await browser.enterText(s, a.ref, text);
+    const note = typedNote(text, r);
     if (a.submit) {
-      await loc.press('Enter');
+      await browser.locator(s, a.ref).press('Enter');
       await settle(s);
-      return ok(await pageSummary(s), 'Typed and submitted');
+      return ok(`Typed into ${named(s, a.ref)}${note ? `, ${note}` : ''}, and pressed Enter.\n\n${await pageSummary(s)}`, 'Typed and submitted');
     }
-    return ok('Typed.', truncate(a.text, 40));
+    return ok(`Typed into ${named(s, a.ref)}${note ? `${r.same ? ':' : ','} ${note}` : ''}.`, truncate(text, 40));
   },
 };
 
@@ -458,30 +490,49 @@ const browserSelect: ToolDef = {
     'Choose an option in a dropdown by its text: a native <select>, or a custom one ("Select year" boxes, comboboxes) that opens a list when clicked. For a checkbox, radio or answer card, use browser_click.',
   parameters: S.obj({ ref: S.str('The dropdown (or its "Select…" box) ref'), option: S.str('Option text') }, ['ref', 'option']),
   title: (a) => `Selected “${truncate(a.option ?? '', 30)}”`,
-  // Picking from a native list changes nothing by itself. A custom one is opened and clicked, which Ask-first and
-  // Read-only chats check like any click that isn't plain navigation.
+  // Picking from a native list changes nothing by itself. A custom one is opened by clicking it, so that click is
+  // checked like any other: a "Select year" box goes ahead, a link or a "Submit" button is no list at all, and an
+  // Ask-first or Read-only chat asks first. (An entry that acts when clicked is refused in run(), see riskyOption.)
   async gate(a, ctx) {
-    if (ctx.chatMode !== 'ask' && ctx.chatMode !== 'readonly') return null;
     const s = await existing(ctx);
     if (await browser.isNativeSelect(s, a.ref)) return null;
-    const reason = 'This chat is set to Ask first, and choosing from this list means clicking on the page.';
+    const d = await browser.describe(s, a.ref);
+    if (d.href && opensPage(d.href, s.page.url())) throw new Error(`Ref ${a.ref} is a link (to ${truncate(d.href, 80)}), not a list to choose from. Use browser_click to follow it, or take a snapshot to find the list.`);
+    if (d.isSubmit) throw new Error(`Ref ${a.ref} is a submit button, not a list to choose from. Take a snapshot to find the list.`);
+    const option = truncate(String(a.option ?? ''), 40);
+    const ask = ctx.chatMode === 'ask' || ctx.chatMode === 'readonly';
+    if (d.tag === 'input' || d.tag === 'textarea') {
+      // A box that suggests as you type is typed into, not clicked.
+      if (!ask) return null;
+      const reason = 'This chat is set to Ask first, and choosing from this list means clicking on the page.';
+      return {
+        kind: 'browser_action',
+        title: `Choose “${option}” on ${hostOf(s.page.url())}`,
+        summary: reason,
+        reason,
+        payload: { url: s.page.url(), action: 'choose', target: String(a.option ?? ''), reason, screenshot: await browser.screenshotForModel(s, 45).catch(() => null) },
+        editable: [],
+        whitelistable: true,
+        profileId: s.profileId || ctx.profile,
+      };
+    }
+    const g = await clickGate({ ref: a.ref, intent: 'expand' }, ctx);
+    if (!g) return null;
     return {
-      kind: 'browser_action',
-      title: `Choose “${truncate(String(a.option ?? ''), 40)}” on ${hostOf(s.page.url())}`,
-      summary: reason,
-      reason,
-      payload: { url: s.page.url(), action: 'choose', target: String(a.option ?? ''), reason, screenshot: await browser.screenshotForModel(s, 45).catch(() => null) },
-      editable: [],
-      whitelistable: true,
-      profileId: s.profileId || ctx.profile,
+      ...g,
+      title: `Choose “${option}” on ${hostOf(s.page.url())}`,
+      args: { ...a, expect: (g.args as Args | undefined)?.expect },
     };
   },
   async run(a, ctx) {
     const s = await existing(ctx);
-    const r = await browser.chooseOption(s, a.ref, String(a.option ?? ''));
-    if (!r.chosen) return fail(`No option says “${a.option}”.${r.seen.length ? ` The list offers: ${r.seen.join(' | ')}` : ' Take a snapshot to see what the list shows.'}`);
+    const changed = await stillApproved(s, a);
+    if (changed) return fail(changed);
+    const r = await browser.chooseOption(s, a.ref, String(a.option ?? ''), riskyOption);
+    if (!r.chosen) return fail(pickFailed(a.ref, String(a.option ?? ''), r));
     await settle(s, 1500);
-    return ok(`Selected “${r.chosen}”.\n\n${await pageSummary(s)}`, truncate(r.chosen, 40));
+    const put = r.shows && r.shows !== r.chosen ? ` The list put it back to “${r.shows}”: the page may not allow that choice yet.` : '';
+    return ok(`Selected “${r.chosen}” in ${named(s, a.ref)}.${put}\n\n${await pageSummary(s)}`, truncate(r.chosen, 40));
   },
 };
 
@@ -518,8 +569,8 @@ const browserFillForm: ToolDef = {
       let args: Args;
       let kind: 'type' | 'select' | 'click' = 'click';
       // A click that loaded a new page took the old [ref]s with it: say so at once rather than wait for a timeout.
-      if (i > 0 && !(await Promise.resolve().then(() => browser.locator(s, ref).count()).catch(() => 0)))
-        return ok(await page(`Done: ${done.join('; ')}.\nStep ${i + 1}: ref ${ref} is gone (the page changed). Here is the page now; carry on from there.`));
+      if (!(await Promise.resolve().then(() => browser.locator(s, ref).count()).catch(() => 0)))
+        return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1}: ref ${ref} is gone (the page changed). Here is the page now; carry on from there.`));
       if (what === 'click') {
         tool = browserClick;
         args = { ref };
@@ -559,20 +610,17 @@ const browserFillForm: ToolDef = {
         if (kind === 'click') {
           await loc.click({ timeout: 8000 });
           await settle(s, 1200);
-          done.push(`clicked ${ref}`);
+          done.push(`clicked ${named(s, ref)}`);
         } else if (kind === 'select') {
-          const r = await browser.chooseOption(s, ref, String(st.value));
-          if (!r.chosen) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1}: no option says “${st.value}”.${r.seen.length ? ` The list offers: ${r.seen.join(' | ')}` : ''}`));
+          const r = await browser.chooseOption(s, ref, String(st.value), riskyOption);
+          if (!r.chosen) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1} (ref ${ref}): ${pickFailed(ref, String(st.value), r)}`));
           await settle(s, 800);
-          done.push(`${ref} = “${truncate(r.chosen, 40)}”`);
+          done.push(`${named(s, ref)} = “${truncate(r.chosen, 40)}”${r.shows && r.shows !== r.chosen ? ` (the list put it back to “${truncate(r.shows, 40)}”)` : ''}`);
         } else {
-          const editable = await loc.evaluate((el) => (el as HTMLElement).isContentEditable).catch(() => false);
-          if (editable) {
-            await loc.click();
-            await s.page.keyboard.press('Control+A').catch(() => undefined);
-            await s.page.keyboard.insertText(String(st.value));
-          } else await loc.fill(String(st.value), { timeout: 8000 });
-          done.push(`${ref} = “${truncate(String(st.value), 40)}”`);
+          const value = String(st.value);
+          const r = await browser.enterText(s, ref, value);
+          const note = typedNote(value, r);
+          done.push(`${named(s, ref)} = “${truncate(value, 40)}”${note ? ` (${note})` : ''}`);
         }
       } catch (e) {
         const msg = (e instanceof Error ? e.message : String(e)).split('\n')[0]!;
@@ -621,7 +669,7 @@ const browserPress: ToolDef = {
   tier: 1,
   inChat: false,
   description:
-    'Press keys. key: one key or chord on the focused element ("Escape", "Tab", "ArrowDown", "Enter", "Control+Enter"). text: characters to type as key presses first, for games and pages that listen to the keyboard instead of a text field (a word-game guess is text "crane" with key "Enter", in one call). Returns the page after Enter or typed text. Enter or Space that could submit, send or press a button is treated like a click on it.',
+    'Press keys. key: one key or chord on the focused element ("Escape", "Tab", "ArrowDown", "Enter", "Control+Enter"). text: characters to type as key presses first, for games and pages that listen to the keyboard instead of a text field (a word-game guess is text "crane" with key "Enter", in one call). To replace what a text field holds, use browser_type instead: it clears the field first and says what the field then shows. Returns the page after Enter or typed text. Enter or Space that could submit, send or press a button is treated like a click on it.',
   parameters: S.obj({ text: S.str('Characters to type, one key press each, before key'), key: S.str('Key or chord to press, after text') }),
   title: (a) => (a.text ? `Typed “${truncate(String(a.text), 30)}”${a.key ? ` + ${a.key}` : ''}` : `Pressed ${a.key}`),
   async gate(a, ctx) {
@@ -674,6 +722,13 @@ const browserPress: ToolDef = {
       if (now.kind !== e.kind || now.label !== e.label)
         return fail(`The focus moved after you approved this (it's now on ${now.label ? `“${truncate(now.label, 60)}”` : `a ${now.kind}`}), so nothing was pressed. Look at the page again.`);
     }
+    // "Select all, then type this" given as one call: typing first and then selecting everything is never what's meant.
+    if (text && /^(control|ctrl|meta|cmd)\+a$/i.test(key)) {
+      await s.page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+      await s.page.keyboard.type(text, { delay: 40 });
+      await settle(s, 2500);
+      return ok(`Selected all, then typed “${text}”.\n\n${await pageSummary(s)}`);
+    }
     if (text) {
       const before = key ? await browser.focusInfo(s) : null;
       await s.page.keyboard.type(text, { delay: 40 });
@@ -700,18 +755,13 @@ const browserScroll: ToolDef = {
   group: 'browser',
   tier: 1,
   inChat: false,
-  description: 'Scroll the page (or to a [ref]).',
+  description: 'Scroll the page (or to a [ref]). A page whose content sits in a frame or a scrolling pane is scrolled there.',
   parameters: S.obj({ direction: S.enum(['up', 'down', 'top', 'bottom'], 'Direction'), ref: S.str('Scroll this element into view instead') }),
   title: () => 'Scrolled',
   async run(a, ctx) {
     const s = await existing(ctx);
-    if (a.ref) await browser.locator(s, a.ref).scrollIntoViewIfNeeded();
-    else
-      await s.page.evaluate((d) => {
-        if (d === 'top') scrollTo(0, 0);
-        else if (d === 'bottom') scrollTo(0, document.documentElement.scrollHeight);
-        else scrollBy(0, (d === 'up' ? -1 : 1) * innerHeight * 0.85);
-      }, a.direction ?? 'down');
+    if (a.ref) await (await browser.need(s, a.ref)).scrollIntoViewIfNeeded({ timeout: 8000 });
+    else await browser.scrollPage(s, String(a.direction ?? 'down'));
     await sleep(300);
     return ok(await pageSummary(s, false));
   },
@@ -778,12 +828,14 @@ const browserExtract: ToolDef = {
   group: 'browser',
   tier: 1,
   inChat: false,
-  description: 'Get the full visible text of the page (or of a CSS selector), e.g. to read an order page or article.',
+  description:
+    'Get the full visible text of the page, including what embedded frames show (an embedded tool, form or document), or of the first element a CSS selector matches in any of them, e.g. to read an order page or article.',
   parameters: S.obj({ selector: S.str('Optional CSS selector') }),
   title: () => 'Read page text',
   async run(a, ctx) {
     const s = await existing(ctx);
-    const text = await s.page.evaluate((sel) => ((sel ? document.querySelector(sel) : document.body) as HTMLElement | null)?.innerText ?? '', a.selector ?? null);
+    const text = await browser.extractText(s, a.selector ? String(a.selector) : undefined);
+    if (a.selector && !text) return ok(`Nothing on the page (or in its frames) matches “${a.selector}”, or it has no text.`, '0 chars');
     return ok(truncate(text, 20_000), `${text.length} chars`);
   },
 };

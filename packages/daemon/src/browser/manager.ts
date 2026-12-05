@@ -24,8 +24,19 @@ export interface Session {
   subscribers: number;
   screencasting: boolean;
   humanWaiters: Array<() => void>;
-  /** Frames from the last snapshot, so refs like "2:14" resolve to the right frame. */
-  frames: Frame[];
+  /**
+   * Every frame a snapshot has listed, by the number refs carry ("2:14" is frame 2). A frame keeps its number for as
+   * long as it lives (new ones are added at the end; a gone one leaves an empty slot), so a ref never lands in a
+   * different frame.
+   */
+  frames: Array<Frame | null>;
+  /**
+   * The next [ref] number to hand out in this tab. An element keeps its ref while it stays on the page, and a new one
+   * never reuses an old number, so a stale ref fails instead of hitting whatever took its place.
+   */
+  nextRef?: number;
+  /** What the last snapshot called each field ("Debit · row 1: Cash"), to say which field an action filled. */
+  labels?: Map<string, string>;
   /** A plugin-test tab in a throwaway offline browser: never shown, listed or handed to real tasks. */
   sandbox?: boolean;
   /** Tabs that opened the pop-up this session now shows, newest last: it goes back to them when the pop-up closes. */
@@ -33,6 +44,9 @@ export interface Session {
 }
 
 const OFFSCREEN = { left: -12000, top: -12000 };
+
+/** Ad networks' frames: their text is never the page's content. */
+const AD_HOST = /(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.[a-z.]+|adnxs\.com|amazon-adsystem\.com|taboola\.com|outbrain\.com|criteo\.(com|net)|moatads\.com|pubmatic\.com|rubiconproject\.com|3lift\.com|yieldmo\.com)$/i;
 
 /** Windows virtual-key codes for non-printable keys forwarded during Take Over. */
 const VK: Record<string, number> = {
@@ -685,41 +699,181 @@ class BrowserManager {
 
   // ─── agent helpers ────────────────────────────────────────────────────────
 
+  /** The live frames of the tab (main frame first, at most 12), each with its lasting number. */
+  private liveFrames(s: Session): Array<{ f: Frame; n: number }> {
+    const main = s.page.mainFrame();
+    // A different tab (a pop-up the session followed): its frames start over.
+    if (s.frames[0] !== main) s.frames = [main];
+    s.frames = s.frames.map((f) => (f && f.isDetached() ? null : f));
+    const live = [main, ...s.page.frames().filter((f) => f !== main && !f.isDetached())].slice(0, 12);
+    return live.map((f) => {
+      let n = s.frames.indexOf(f);
+      if (n < 0) n = s.frames.push(f) - 1;
+      return { f, n };
+    });
+  }
+
   /** Compact, ref-annotated view of the page for the model (main frame + child frames). */
   async snapshot(s: Session): Promise<{ url: string; title: string; elements: string[]; text: string; scroll: string }> {
-    const frames = [s.page.mainFrame(), ...s.page.frames().filter((f) => f !== s.page.mainFrame() && !f.isDetached())].slice(0, 12);
-    s.frames = frames;
     const elements: string[] = [];
     let text = '';
     let scroll = '';
-    for (const [i, f] of frames.entries()) {
+    let frameScroll = '';
+    let frameText = '';
+    const labels = new Map<string, string>();
+    for (const { f, n } of this.liveFrames(s)) {
       try {
-        const r = await f.evaluate(SNAPSHOT_FN, i === 0 ? '' : `${i}:`);
+        const r = await f.evaluate(SNAPSHOT_FN, [n === 0 ? '' : `${n}:`, s.nextRef ?? 1] as [string, number]);
         if (!r) continue;
-        if (i === 0) {
+        s.nextRef = Math.max(s.nextRef ?? 1, r.next);
+        for (const [id, l] of r.labels) labels.set(id, l);
+        // A frame big enough to hold the page's content (an embedded tool, a form, a player), not an ad or a widget.
+        const big = n > 0 && r.innerWidth >= 250 && r.innerHeight >= 150 && !AD_HOST.test(hostOf(f.url()));
+        if (n === 0) {
           text = r.text;
           scroll = `scrolled ${Math.round(r.scrollY)}px of ${r.scrollHeight}px (viewport ${r.innerHeight}px)`;
-        } else if (r.elements.length) elements.push(`— frame ${i} (${f.url().slice(0, 80)}) —`);
+          // A page whose content sits in a frame or a scrolling box doesn't scroll itself: say where that content is.
+          if (r.scrollHeight <= r.innerHeight + 4 && r.inner) scroll += `; the content box scrolled ${r.inner.y}px of ${r.inner.h}px`;
+        } else {
+          if (r.elements.length) elements.push(`— frame ${n} (${f.url().slice(0, 80)}) —`);
+          if (big && !frameScroll && r.scrollHeight > r.innerHeight + 4) frameScroll = `; frame ${n} scrolled ${Math.round(r.scrollY)}px of ${r.scrollHeight}px`;
+          const t = r.text.trim();
+          if (big && t.length >= 40 && frameText.length < 7000) frameText += `\n\n— frame ${n} (${hostOf(f.url()) || 'embedded'}) —\n${t.slice(0, Math.min(4000, 7000 - frameText.length))}`;
+        }
         elements.push(...r.elements);
       } catch {
-        /* cross-origin or detached frame */
+        /* detached mid-read, or a frame that won't run scripts */
       }
     }
+    s.labels = labels;
     let title = '';
     try {
       title = await s.page.title();
     } catch {
       /* ignore */
     }
-    return { url: s.page.url(), title, elements, text, scroll };
+    return { url: s.page.url(), title, elements, text: text + frameText, scroll: scroll + frameScroll };
   }
 
   locator(s: Session, ref: string) {
     const m = String(ref).match(/^(?:(\d+):)?(\d+)$/);
     if (!m) throw new Error(`Invalid ref "${ref}" — use a number from browser_snapshot like "12" or "2:5".`);
     const frame = m[1] ? s.frames[Number(m[1])] : s.page.mainFrame();
-    if (!frame || frame.isDetached()) throw new Error('That frame is gone; take a new snapshot.');
+    if (!frame || frame.isDetached()) throw new Error(`Ref ${ref} was in a frame that's gone (the page changed). Take a new snapshot.`);
     return frame.locator(`[data-dot-ref="${m[2]}"]`).first();
+  }
+
+  /** A ref's element, or a clear error at once when it's no longer on the page (rather than a 30-second wait for it). */
+  async need(s: Session, ref: string) {
+    const loc = this.locator(s, ref);
+    if (!(await loc.count().catch(() => 0))) throw new Error(`Ref ${ref} is no longer on the page (it changed). Take a new snapshot and use the ref it gives.`);
+    return loc;
+  }
+
+  /** What the last snapshot called a ref's field, for saying which field got what. */
+  labelOf(s: Session, ref: string): string {
+    return s.labels?.get(String(ref)) ?? '';
+  }
+
+  /**
+   * Put `text` in a field, replacing what's there, and read back what the field then holds. Most fields take the
+   * whole value at once. One that rewrites itself when focused (a number box that drops its commas), masks what's
+   * typed (a phone box) or only listens to key presses ends up with the text appended or garbled that way, so it is
+   * then cleared the way a person would (select all, delete) and typed key by key.
+   */
+  async enterText(s: Session, ref: string, text: string): Promise<{ value: string; same: boolean }> {
+    const loc = await this.need(s, ref);
+    const info = await loc.evaluate((el) => ({
+      editable: (el as HTMLElement).isContentEditable && !/^(INPUT|TEXTAREA)$/.test(el.tagName),
+      type: ((el as HTMLInputElement).type || '').toLowerCase(),
+    }));
+    const read = () =>
+      loc
+        .evaluate((el) => String(/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) ? (el as HTMLInputElement).value : (el as HTMLElement).innerText) || '')
+        .catch(() => '');
+    const selectAll = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
+    // A number box refuses "169,333" outright.
+    const want = info.type === 'number' ? text.replace(/[\s,]/g, '').replace(/^\$/, '') : text;
+    if (info.editable) {
+      await loc.click({ timeout: 8000 });
+      await s.page.keyboard.press(selectAll);
+      if (want) await s.page.keyboard.insertText(want);
+      else await s.page.keyboard.press('Backspace');
+      const value = await read();
+      return { value, same: sameText(value, want) };
+    }
+    let filled = true;
+    await loc.fill(want, { timeout: 8000 }).catch((e: unknown) => {
+      // A field that won't take the value in one go (a date or number box given another format): type it instead.
+      if (!/cannot type|malformed value|not an <input>/i.test(String(e))) throw e;
+      filled = false;
+    });
+    let value = await read();
+    if (filled && sameText(value, want)) return { value, same: true };
+    await loc.focus({ timeout: 5000 }).catch(() => undefined);
+    await s.page.keyboard.press(selectAll);
+    await s.page.keyboard.press('Backspace');
+    if (await read())
+      await loc
+        .evaluate((el) => {
+          const i = el as HTMLInputElement;
+          Object.getOwnPropertyDescriptor(Object.getPrototypeOf(i), 'value')?.set?.call(i, '');
+          i.dispatchEvent(new Event('input', { bubbles: true }));
+        })
+        .catch(() => undefined);
+    if (want) await loc.pressSequentially(want, { delay: 25, timeout: 15_000 });
+    value = await read();
+    return { value, same: sameText(value, want) };
+  }
+
+  /**
+   * Scroll the page; a page that doesn't scroll itself (its content sits in a frame or a scrolling box, as in web
+   * apps and embedded tools) is scrolled where its content is: under the middle of the window, as a mouse wheel would.
+   */
+  async scrollPage(s: Session, direction: string) {
+    const at = () => s.page.evaluate(() => scrollY).catch(() => 0);
+    const before = await at();
+    await s.page
+      .evaluate((d) => {
+        if (d === 'top') scrollTo(0, 0);
+        else if (d === 'bottom') scrollTo(0, document.documentElement.scrollHeight);
+        else scrollBy(0, (d === 'up' ? -1 : 1) * innerHeight * 0.85);
+      }, direction)
+      .catch(() => undefined);
+    await sleep(150);
+    if ((await at()) !== before) return;
+    const vp = s.page.viewportSize() ?? (await s.page.evaluate(() => ({ width: innerWidth, height: innerHeight })).catch(() => ({ width: 1280, height: 800 })));
+    await s.page.mouse.move(Math.round(vp.width / 2), Math.round(vp.height / 2));
+    const dy = direction === 'top' ? -200_000 : direction === 'bottom' ? 200_000 : (direction === 'up' ? -1 : 1) * Math.round(vp.height * 0.85);
+    await s.page.mouse.wheel(0, dy);
+  }
+
+  /**
+   * The text of the page and of the frames in it (an embedded tool or form shows its content in one), or of the
+   * first element `selector` matches in any of them (a frame's element gives that frame's text).
+   */
+  async extractText(s: Session, selector?: string): Promise<string> {
+    const parts: string[] = [];
+    for (const { f, n } of this.liveFrames(s)) {
+      try {
+        if (selector) {
+          const h = await f.$(selector);
+          if (!h) continue;
+          const inner = await h.contentFrame().catch(() => null);
+          const t = inner
+            ? await inner.evaluate(() => document.body?.innerText ?? '')
+            : await h.evaluate((el) => (el as HTMLElement).innerText ?? el.textContent ?? '');
+          await h.dispose().catch(() => undefined);
+          return t;
+        }
+        const t = await f.evaluate(() => document.body?.innerText ?? '');
+        if (n === 0) parts.push(t);
+        else if (t.trim().length >= 40) parts.push(`\n\n— frame ${n} (${hostOf(f.url()) || 'embedded'}) —\n${t}`);
+      } catch {
+        /* detached mid-read */
+      }
+    }
+    return parts.join('');
   }
 
   /**
@@ -735,7 +889,7 @@ class BrowserManager {
 
   /** Facts about an element used by the permission gate (is it a submit/pay/agree control?). */
   async describe(s: Session, ref: string) {
-    const loc = this.locator(s, ref);
+    const loc = await this.need(s, ref);
     return loc.evaluate((el: Element) => {
       const h = el as HTMLElement;
       const form = h.closest('form');
@@ -811,9 +965,7 @@ class BrowserManager {
 
   /** Is this ref a native <select>? */
   async isNativeSelect(s: Session, ref: string): Promise<boolean> {
-    return this.locator(s, ref)
-      .evaluate((el) => el.tagName === 'SELECT')
-      .catch(() => false);
+    return (await this.need(s, ref)).evaluate((el) => el.tagName === 'SELECT').catch(() => false);
   }
 
   /**
@@ -821,9 +973,28 @@ class BrowserManager {
    * dropdown that sites build from <div>s: click it open (or type into it, for a combobox input), then click the
    * entry that says `option`. Returns what was chosen, or what the open list offered when nothing matched.
    */
-  async chooseOption(s: Session, ref: string, option: string): Promise<{ chosen: string | null; seen: string[] }> {
-    const loc = this.locator(s, ref);
-    const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
+  async chooseOption(
+    s: Session,
+    ref: string,
+    option: string,
+    /** Says why an entry must not be clicked from here ("Delete account" in an actions menu), or null. */
+    refuse?: (label: string, kind: string) => string | null,
+  ): Promise<{ chosen: string | null; seen: string[]; shows?: string; refused?: string; textbox?: boolean }> {
+    const loc = await this.need(s, ref);
+    const { tag, textbox } = await loc
+      .evaluate((el) => {
+        const tag = el.tagName.toLowerCase();
+        // A plain text box: no list role, no suggestions it says it shows.
+        const listy =
+          /combobox|listbox|searchbox/.test(el.getAttribute('role') || '') ||
+          el.hasAttribute('aria-autocomplete') ||
+          el.hasAttribute('aria-haspopup') ||
+          el.hasAttribute('aria-expanded') ||
+          el.hasAttribute('list') ||
+          /autocomplete|typeahead|combo|select|search|suggest/i.test(`${typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''} ${el.id}`);
+        return { tag, textbox: (tag === 'input' || tag === 'textarea') && !listy };
+      })
+      .catch(() => ({ tag: '', textbox: false }));
     const want = option.replace(/\s+/g, ' ').trim();
     if (tag === 'select') {
       const opts = await loc.evaluate((el) => Array.from((el as HTMLSelectElement).options).map((o) => ({ label: o.text.replace(/\s+/g, ' ').trim(), value: o.value })));
@@ -835,7 +1006,9 @@ class BrowserManager {
         opts.find((o) => o.label.toLowerCase().includes(w));
       if (!hit) return { chosen: null, seen: opts.map((o) => o.label).slice(0, 40) };
       await loc.selectOption({ value: hit.value }, { timeout: 10_000 });
-      return { chosen: hit.label, seen: [] };
+      // What the list shows now: a page can put it back (a choice it doesn't allow yet).
+      const shows = await loc.evaluate((el) => (el as HTMLSelectElement).selectedOptions[0]?.text.replace(/\s+/g, ' ').trim() ?? '').catch(() => hit.label);
+      return { chosen: hit.label, seen: [], shows };
     }
     // Remember what was on screen, so the entries the list shows when it opens can be told from the rest of the page.
     await loc
@@ -848,6 +1021,8 @@ class BrowserManager {
         (window as unknown as { __dotShown?: WeakSet<Element> }).__dotShown = shown;
       })
       .catch(() => undefined);
+    // What a text box held, to put back if nothing in its list matches.
+    const had = tag === 'input' || tag === 'textarea' ? await loc.inputValue().catch(() => '') : '';
     if (tag === 'input' || tag === 'textarea') await loc.fill(want, { timeout: 10_000 });
     else await loc.click({ timeout: 10_000 });
     await s.page.waitForTimeout(450);
@@ -897,16 +1072,21 @@ class BrowserManager {
           }
         }
         const seen = appeared.length ? appeared : listed;
-        if (!best) return { label: null, seen, opened: appeared.length > 0 };
+        if (!best) return { label: null, seen, opened: appeared.length > 0, kind: '' };
         document.querySelectorAll('[data-dot-ref="9998"]').forEach((e) => e.removeAttribute('data-dot-ref'));
         best.setAttribute('data-dot-ref', '9998');
-        return { label: clean((best as HTMLElement).innerText), seen, opened: appeared.length > 0 };
+        const b = best as HTMLElement;
+        // An entry that is really a button or link (an actions menu's "Delete") does something when clicked.
+        const act = b.closest('button, a[href], [role=menuitem], [role=menuitemradio], [role=button], [role=link]');
+        const kind = b.getAttribute('role') || (act ? act.getAttribute('role') || act.tagName.toLowerCase() : b.tagName.toLowerCase());
+        return { label: clean(b.innerText), seen, opened: appeared.length > 0, kind };
       }, want)
-      .catch(() => ({ label: null as string | null, seen: [] as string[], opened: false }));
-    if (!found.label) {
+      .catch(() => ({ label: null as string | null, seen: [] as string[], opened: false, kind: '' }));
+    const no = found.label ? refuse?.(found.label, found.kind) : null;
+    if (!found.label || no) {
       // Leave the page as it was: an open list would sit over the next thing the agent clicks.
       await s.page.keyboard.press('Escape').catch(() => undefined);
-      if (tag === 'input' || tag === 'textarea') await loc.fill('', { timeout: 5_000 }).catch(() => undefined);
+      if (tag === 'input' || tag === 'textarea') await loc.fill(had, { timeout: 5_000 }).catch(() => undefined);
       else if (found.opened) {
         await s.page.waitForTimeout(150);
         const stillOpen = await loc
@@ -921,7 +1101,8 @@ class BrowserManager {
           .catch(() => false);
         if (stillOpen) await loc.click({ timeout: 5_000 }).catch(() => undefined);
       }
-      return { chosen: null, seen: found.seen };
+      if (no) return { chosen: null, seen: [], refused: `“${found.label}” ${no}` };
+      return { chosen: null, seen: found.seen, textbox };
     }
     await this.locator(s, `${prefix}9998`).click({ timeout: 10_000 });
     return { chosen: found.label, seen: [] };
@@ -1089,6 +1270,23 @@ class BrowserManager {
 }
 
 /**
+ * Does a field's value say what was typed, allowing for how sites format it: "2,200,000.00" for 2200000,
+ * "(818) 555-0100" or "+1 818…" for 8185550100, "1G1RF…" for 1g1rf….
+ */
+export function sameText(value: string, typed: string): boolean {
+  const squash = (x: string) => x.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const v = squash(value);
+  const t = squash(typed);
+  if (v === t) return true;
+  if (!t || !/^\d+$/.test(t)) return false;
+  // Cents added to a whole amount.
+  const cents = /[.,](0+)\s*$/.exec(value)?.[1];
+  if (cents && v === `${t}${cents}`) return true;
+  // A phone box that puts the country code in front.
+  return t.length === 10 && v === `1${t}`;
+}
+
+/**
  * Runs inside the page. True for a search box, where typing and pressing Enter only looks something up
  * (eBay, Amazon, Google, a site's own search). A form that also asks for a password, email, phone number,
  * file or a message is never a search, whatever it is called.
@@ -1120,11 +1318,14 @@ export const SEARCH_FIELD_FN = (el: Element | null): boolean => {
   return fieldSays || formSays;
 };
 
-/** Runs inside the page. Marks interactive elements with data-dot-ref and lists them. */
-const SNAPSHOT_FN = (prefix: string) => {
+/**
+ * Runs inside the page. Marks interactive elements with data-dot-ref and lists them. An element that already has a
+ * ref keeps it; a new one gets the tab's next unused number (`start`), so a ref the agent holds either still means
+ * the same element or is gone.
+ */
+const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
   const SEL =
     'a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[role=switch],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"])';
-  document.querySelectorAll('[data-dot-ref]').forEach((e) => e.removeAttribute('data-dot-ref'));
   const out: string[] = [];
   const clean = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
   const visible = (el: Element) => {
@@ -1155,18 +1356,102 @@ const SNAPSHOT_FN = (prefix: string) => {
     if (Array.from(h.querySelectorAll(SEL)).some(visible)) continue;
     picked.push({ h, clickable: true });
   }
-  picked.forEach((p, i) => p.h.setAttribute('data-dot-ref', String(i + 1)));
+  // Refs: kept by elements that have one (once each: a copied node can carry its original's), new ones numbered on
+  // from `start` (9998 and 9999 are for picking from a list and for the focused element). Anything no longer listed
+  // loses its ref, so using it fails instead of acting on something hidden.
+  const keep = new Set<Element>(picked.map((p) => p.h));
+  document.querySelectorAll('[data-dot-ref]').forEach((e) => {
+    if (!keep.has(e)) e.removeAttribute('data-dot-ref');
+  });
+  const used = new Set<string>();
+  let next = start;
+  for (const { h } of picked) {
+    const have = h.getAttribute('data-dot-ref') || '';
+    if (/^\d+$/.test(have) && have !== '9998' && have !== '9999') next = Math.max(next, Number(have) + 1);
+  }
+  for (const { h } of picked) {
+    const have = h.getAttribute('data-dot-ref') || '';
+    if (/^\d+$/.test(have) && have !== '9998' && have !== '9999' && !used.has(have)) {
+      used.add(have);
+      continue;
+    }
+    if (next === 9998 || next === 9999) next = 10000;
+    h.setAttribute('data-dot-ref', String(next));
+    used.add(String(next++));
+  }
 
-  /** The words a person reads as a field's name: its label in any of the ways sites attach one, or the text just before it. */
-  const fieldName = (h: HTMLElement): string => {
+  /** A field's own label: aria-label, aria-labelledby or a <label> for it. */
+  const directName = (h: HTMLElement): string => {
     const by = (h.getAttribute('aria-labelledby') || '')
       .split(/\s+/)
       .filter(Boolean)
       .map((id) => (document.getElementById(id) as HTMLElement | null)?.innerText ?? '')
       .join(' ');
     const labels = [...new Set(Array.from((h as HTMLInputElement).labels ?? []).map((l) => clean((l as HTMLElement).innerText)))].join(' ');
-    const direct = clean(h.getAttribute('aria-label')) || clean(by) || clean(labels);
+    return clean(h.getAttribute('aria-label')) || clean(by) || clean(labels);
+  };
+
+  /**
+   * Where a field sits in a table with column headings: "Debit · row 2: Cash". Rows of boxes (a journal entry, an
+   * order's quantities, a timesheet) usually have no labels of their own, so this is the only way to tell them apart.
+   * A table without headings is just layout, and says nothing.
+   */
+  const cellName = (h: HTMLElement): string => {
+    const cell = h.closest('td, th, [role=gridcell], [role=cell]');
+    const row = cell?.parentElement;
+    const table = row?.closest('table, [role=grid], [role=table], [role=treegrid]');
+    if (!cell || !row || !table) return '';
+    const cellsOf = (r: Element) =>
+      Array.from(r.children).filter((c) => /^(TD|TH)$/.test(c.tagName) || /^(gridcell|cell|columnheader|rowheader)$/.test(c.getAttribute('role') || ''));
+    const span = (c: Element) => Math.max(1, Number(c.getAttribute('colspan')) || 1);
+    let col = 0;
+    for (const c of cellsOf(row)) {
+      if (c === cell) break;
+      col += span(c);
+    }
+    const rows = Array.from(table.querySelectorAll('tr, [role=row]')).filter((r) => r.closest('table, [role=grid], [role=table], [role=treegrid]') === table);
+    const heading = (r: Element) => {
+      const cs = cellsOf(r);
+      return cs.length > 1 && cs.every((c) => c.tagName === 'TH' || c.getAttribute('role') === 'columnheader') && !r.querySelector('input, select, textarea');
+    };
+    const head = [...rows].reverse().find((r) => r.parentElement?.tagName === 'THEAD' && r !== row) ?? rows.find((r) => r !== row && heading(r));
+    let colName = '';
+    if (head) {
+      let k = 0;
+      for (const c of cellsOf(head)) {
+        if (col >= k && col < k + span(c)) {
+          colName = clean((c as HTMLElement).innerText);
+          break;
+        }
+        k += span(c);
+      }
+    }
+    if (!colName) return '';
+    // The row: its heading cell, or what its first cell says or holds (the account chosen in that row).
+    const rcs = cellsOf(row);
+    const rh = rcs.find((c) => c !== cell && (c.tagName === 'TH' || c.getAttribute('role') === 'rowheader'));
+    let rowName = '';
+    if (rh) rowName = clean((rh as HTMLElement).innerText);
+    else if (rcs[0] && rcs[0] !== cell) {
+      const ctl = rcs[0].querySelector('select, input, textarea') as HTMLInputElement | HTMLSelectElement | null;
+      rowName = ctl
+        ? ctl.tagName === 'SELECT'
+          ? clean((ctl as HTMLSelectElement).selectedOptions[0]?.text)
+          : clean(ctl.value)
+        : clean((rcs[0] as HTMLElement).innerText);
+    }
+    if (/^(select|choose|--|—|-)/i.test(rowName)) rowName = '';
+    const body = rows.filter((r) => r !== head && r.parentElement?.tagName !== 'THEAD' && !heading(r));
+    const n = body.indexOf(row) + 1;
+    return `${colName.slice(0, 40)}${n > 0 ? ` · row ${n}` : ''}${rowName ? `: ${rowName.slice(0, 40)}` : ''}`;
+  };
+
+  /** The words a person reads as a field's name: its label in any of the ways sites attach one, or the text just before it. */
+  const fieldName = (h: HTMLElement): string => {
+    const direct = directName(h);
     if (direct) return direct;
+    const cellAt = cellName(h);
+    if (cellAt) return cellAt;
     // <div class="label">VIN</div><input>: short text just before the field (or before the box it sits in).
     let near = '';
     let nearUp = 9;
@@ -1235,6 +1520,15 @@ const SNAPSHOT_FN = (prefix: string) => {
   const labelsOf = picked.map((p) => labelOf(p.h));
   const timesSeen = new Map<string, number>();
   for (const l of labelsOf) timesSeen.set(l.toLowerCase(), (timesSeen.get(l.toLowerCase()) ?? 0) + 1);
+  // Boxes that share one name ("Amount" in every row of a table): add where each one sits.
+  picked.forEach(({ h }, i) => {
+    if (!isField(h) || (timesSeen.get(labelsOf[i]!.toLowerCase()) ?? 0) < 2) return;
+    const at = cellName(h);
+    if (!at || labelsOf[i]!.includes(at)) return;
+    // "Amount" under the heading "Amount" is just "Amount · row 2".
+    labelsOf[i] = (at.toLowerCase().startsWith(labelsOf[i]!.toLowerCase()) ? at : `${labelsOf[i]} — ${at}`).slice(0, 130);
+  });
+  const fieldLabels: Array<[string, string]> = [];
   for (const [i, { h, clickable }] of picked.entries()) {
     const id = h.getAttribute('data-dot-ref');
     const tag = h.tagName.toLowerCase();
@@ -1270,6 +1564,7 @@ const SNAPSHOT_FN = (prefix: string) => {
       label.length <= 30 &&
       (choice || (!field && (clickable || tag === 'button' || role === 'button') && ((timesSeen.get(label.toLowerCase()) ?? 0) > 1 || label.split(' ').length <= 2)));
     const q = answer ? questionOf(h, label).slice(0, 80) : '';
+    if (field && label) fieldLabels.push([`${prefix}${id}`, label]);
     const r = h.getBoundingClientRect();
     const inView = r.top < innerHeight && r.bottom > 0;
     const href = tag === 'a' ? ` → ${(h.getAttribute('href') || '').slice(0, 80)}` : '';
@@ -1289,7 +1584,28 @@ const SNAPSHOT_FN = (prefix: string) => {
     if (l) labeled.push(l);
   }
   if (labeled.length) text += `\n\nLabeled graphics: ${labeled.join(' · ')}`;
-  return { elements: out, text, scrollY: scrollY, scrollHeight: document.documentElement.scrollHeight, innerHeight };
+  // A page that doesn't scroll itself usually scrolls a box in the middle (a web app's main pane).
+  let inner: { y: number; h: number } | null = null;
+  if (document.documentElement.scrollHeight <= innerHeight + 4) {
+    for (let el = document.elementFromPoint(innerWidth / 2, innerHeight / 2); el && el !== document.body; el = el.parentElement) {
+      const oy = getComputedStyle(el).overflowY;
+      if (/(auto|scroll)/.test(oy) && el.scrollHeight > el.clientHeight + 4) {
+        inner = { y: Math.round(el.scrollTop), h: el.scrollHeight };
+        break;
+      }
+    }
+  }
+  return {
+    elements: out,
+    text,
+    labels: fieldLabels,
+    next,
+    scrollY,
+    scrollHeight: document.documentElement.scrollHeight,
+    innerHeight,
+    innerWidth,
+    inner,
+  };
 };
 
 export const browser = new BrowserManager();
