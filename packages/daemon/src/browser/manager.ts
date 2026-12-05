@@ -538,11 +538,23 @@ class BrowserManager {
       const type = (h.getAttribute('type') || '').toLowerCase();
       const tag = h.tagName.toLowerCase();
       const text = (h.getAttribute('aria-label') || h.innerText || (h as HTMLInputElement).value || h.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      // A form that says method="get" only loads a page (search, filters, sort): it can't send a message or save
+      // anything. Only an explicit "get" counts (script-driven forms often leave it out and post anyway), and one that
+      // holds a password, file, message box or email/phone field is never treated that way.
+      const method = form ? (h.getAttribute('formmethod') || form.getAttribute('method') || '').toLowerCase() : '';
+      const personal = !!form?.querySelector('input[type=password], input[type=file], input[type=email], input[type=tel], textarea');
+      const FILTERY = /filter|refine|facet|sort-?by|narrow/i;
+      let inFilters = false;
+      for (let p: Element | null = h, i = 0; p && i < 8 && !inFilters; p = p.parentElement, i++) {
+        inFilters = FILTERY.test([p.id, typeof (p as HTMLElement).className === 'string' ? (p as HTMLElement).className : '', p.getAttribute('aria-label'), p.getAttribute('data-testid')].join(' '));
+      }
       return {
         tag,
         type,
         text,
         inForm: !!form,
+        getForm: method === 'get' && !personal,
+        inFilters,
         isSubmit: type === 'submit' || (tag === 'button' && !!form && (type === '' || type === 'submit')),
         isFile: tag === 'input' && type === 'file',
         isPassword: tag === 'input' && type === 'password',
@@ -561,6 +573,23 @@ class BrowserManager {
     } finally {
       await handle.dispose().catch(() => undefined);
     }
+  }
+
+  /** Is the focused element in a form, and is that a form that only loads a page (method="get", nothing personal)? */
+  async focusedForm(s: Session): Promise<{ inForm: boolean; getForm: boolean }> {
+    return s.page
+      .evaluate(() => {
+        const form = document.activeElement?.closest('form');
+        if (!form) return { inForm: false, getForm: false };
+        const personal = !!form.querySelector('input[type=password], input[type=file], input[type=email], input[type=tel], textarea');
+        return { inForm: true, getForm: (form.getAttribute('method') || '').toLowerCase() === 'get' && !personal };
+      })
+      .catch(() => ({ inForm: false, getForm: false }));
+  }
+
+  /** The start of the page's visible text (to tell what kind of page a button is on). */
+  async visibleText(s: Session, max = 3000): Promise<string> {
+    return s.page.evaluate((n) => (document.body?.innerText ?? '').replace(/\s+/g, ' ').slice(0, n), max).catch(() => '');
   }
 
   async screenshot(s: Session, quality = 60): Promise<string> {

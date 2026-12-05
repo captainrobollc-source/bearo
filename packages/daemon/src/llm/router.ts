@@ -5,7 +5,7 @@ import { getSettings } from '../core/settings.js';
 import { extractJson, isAbort, sleep } from '../core/util.js';
 import { anthropicProvider } from './anthropic.js';
 import { openAICompatProvider } from './openai.js';
-import { LlmHttpError, type ChatParams, type ChatResult, type Part, type Provider } from './types.js';
+import { LlmHttpError, type ChatParams, type ChatResult, type Part, type Provider, type ReasoningEffort } from './types.js';
 
 const log = logger('llm');
 
@@ -72,6 +72,12 @@ function modelFor(p: Provider, role: 'agent' | 'fast', primary: boolean): string
   return role === 'fast' ? p.fastModel() : p.defaultModel();
 }
 
+/** The reasoning effort from Settings; quick jobs (the fast role) think at most "low". */
+function effortFor(role: 'agent' | 'fast'): ReasoningEffort {
+  const e = getSettings().reasoningEffort ?? 'medium';
+  return role === 'fast' && e !== 'none' ? 'low' : e;
+}
+
 export class NoProviderError extends Error {
   constructor() {
     super('No language model is set up yet. Add an Anthropic, OpenAI or Gemini API key (or a local model server) in Settings → API keys.');
@@ -128,6 +134,7 @@ export const llm = {
           return await p.chat({
             ...params,
             model,
+            reasoning: params.reasoning ?? effortFor(role),
             onText: params.onText
               ? (d) => {
                   streamed = true;

@@ -13,6 +13,7 @@ const defaults: Settings = {
   llmProvider: (['anthropic', 'openai', 'gemini', 'local'].includes(env.llmProvider) ? env.llmProvider : 'auto') as Settings['llmProvider'],
   llmModel: env.llmModel,
   fastModel: env.fastModel,
+  reasoningEffort: 'medium',
   voiceEngine: 'webspeech',
   maxConcurrentTasks: 3,
   defaultProfileId: config.defaultProfile,
@@ -35,6 +36,7 @@ export function updateSettings(patch: Partial<Settings>): Settings {
   next.followUpDays = Math.min(30, Math.max(0, Math.round(Number(next.followUpDays ?? defaults.followUpDays))));
   next.billReminderDays = Math.min(14, Math.max(0, Math.round(Number(next.billReminderDays ?? defaults.billReminderDays))));
   if (!config.profiles.some((p) => p.id === next.defaultProfileId)) next.defaultProfileId = config.defaultProfile;
+  if (!['none', 'low', 'medium', 'high'].includes(next.reasoningEffort)) next.reasoningEffort = defaults.reasoningEffort;
   if (patch.quietHours) next.quietHours = { ...current.quietHours, ...patch.quietHours };
   current = next;
   kvSet('settings', current);

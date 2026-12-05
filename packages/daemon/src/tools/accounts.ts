@@ -311,6 +311,19 @@ function calGate(a: Args, ctx: ToolContext, action: 'create' | 'update' | 'delet
   };
 }
 
+/** Work the user started themself (a chat message, Telegram, a schedule they set up), not Bearo's own background reviews. */
+const USER_STARTED = new Set(['chat', 'telegram', 'schedule']);
+
+/**
+ * A plain event on the user's own default calendar, with no one invited, added because they asked: nothing leaves
+ * their account and it's easy to delete, so it doesn't wait for approval. Background reviews and anything with
+ * attendees, or on another calendar, still ask.
+ */
+export function ownBlock(a: Args, ctx: Pick<ToolContext, 'task'>): boolean {
+  const cal = String(a.calendar ?? '').trim().toLowerCase();
+  return toList(a.attendees).length === 0 && (!cal || cal === 'default' || cal === 'primary') && USER_STARTED.has(ctx.task.origin);
+}
+
 const calEditFields = (args: Args, p: Record<string, unknown>): Args => ({
   ...args,
   title: p.title ?? args.title,
@@ -324,10 +337,11 @@ const calEditFields = (args: Args, p: Record<string, unknown>): Args => ({
 const calendarCreate: ToolDef = {
   name: 'calendar_create_event',
   group: 'calendar',
-  tier: 3,
+  // The gate decides: it asks for invites, other calendars and background work (see ownBlock).
+  tier: 1,
   inChat: true,
   description:
-    'Create a calendar event (e.g. block study time, add an appointment). With attendees it sends invitations. Tier 3 unless a Custom Rule pre-approves it (e.g. personal blocks with no attendees).',
+    "Create a calendar event (e.g. block study time, add an appointment). With attendees it sends invitations and waits for approval. An event with no attendees on the user's own calendar is added right away when the user asked for it; from background work it waits for approval unless a Custom Rule pre-approves it.",
   parameters: S.obj(
     {
       account: accountArg('Calendar'),
@@ -344,7 +358,10 @@ const calendarCreate: ToolDef = {
   ),
   available: (p) => connectors.calendarsFor(p).length > 0,
   title: (a) => `Add “${truncate(a.title ?? '', 40)}” to calendar`,
-  gate: (a, ctx) => calGate(a, ctx, 'create'),
+  gate: (a, ctx) => {
+    const g = calGate(a, ctx, 'create'); // checks the account even when it won't ask
+    return ownBlock(a, ctx) ? null : g;
+  },
   applyEdits: calEditFields,
   async run(a, ctx) {
     const acct = pick(connectors.calendarsFor(ctx.profiles), a.account, ctx, 'calendar');

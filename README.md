@@ -84,6 +84,11 @@ Almost everything is set in the app:
 | `.env` (optional) | The same keys as environment variables, plus the daemon port. Keys saved in Settings override it. See `.env.example`. |
 
 **Choosing a model.** In **Settings → Models**, the agent model and fast model lists come straight from your provider: each entry is a model your API key can use. **Default** uses the provider's default (Claude Sonnet 5.5 and Claude Haiku 5.5 for Anthropic). Choose **Other model id…** to type any id that isn't listed. Switching providers puts both back to that provider's defaults, because model ids only work with their own provider. The same goes for **Auto**: your picks stay with the provider you made them for, so if a different provider takes over (you add or remove a key), it uses its own defaults until you pick again.
+
+**Thinking (OpenAI).** Bearo talks to OpenAI through the Responses API, so reasoning models keep thinking while they browse and use tools. **Settings → Models → Thinking** sets how hard the agent model thinks: **Off**, **Low**, **Medium** (the default) or **High**. More is smarter on multi-step tasks, but slower and uses more tokens. Quick jobs like triage and summaries use Low at most. Other providers ignore this setting.
+
+- The model's reasoning comes back encrypted and goes back in with the next step, so it keeps its train of thought across tool calls. OpenAI doesn't store the conversation (`store: false`).
+- If `OPENAI_BASE_URL` points at a proxy or server without `/responses`, Bearo notices and uses chat completions there. Set `OPENAI_API=chat` to always use chat completions. On chat completions, some models only take tools with thinking off.
 | `dot.config.yaml` (optional) | Advanced options only: allowed folders for file tools, browser channel/path, dropzone location, your name and timezone. See `config/dot.config.example.yaml`. On the very first start, any profiles, accounts and MCP servers in it are imported into the app once. After that the app is the source of truth. |
 
 ### Environment variables
@@ -211,9 +216,9 @@ How credentials reach websites:
 
 | Tier | What | How it runs |
 |---|---|---|
-| **1 — Auto** | Reading mail, calendars, Canvas, documents, memory, web pages; searching; drafting | Immediately |
+| **1 — Auto** | Reading mail, calendars, Canvas, documents, memory, web pages; searching and filtering sites; signing in with saved logins; drafting; adding an event with no attendees to your own calendar when you asked for it | Immediately |
 | **2 — Your rules** | Gated actions you pre-approved under exact conditions | Immediately, logged with the rule that allowed it |
-| **3 — Approval** | Sending email, creating/changing invites, submitting forms or assignments, agreeing to terms, uploading in support chats, spending money, writing/deleting files, shell commands | The task pauses until you decide, in the app or on Telegram |
+| **3 — Approval** | Sending email, inviting people, changing or deleting events (and events Bearo adds on its own during background reviews), submitting forms or assignments, agreeing to terms, uploading in support chats, spending money, writing/deleting files, shell commands | The task pauses until you decide, in the app or on Telegram |
 
 **Custom rules (Tier 2).** Go to **Memory & Rules → New rule** and describe the permission in plain words, e.g. *"Auto-accept calendar invites from @university.edu"*. Bearo drafts a precise rule: tools plus conditions such as `attendees domain_in [university.edu]`. You review it, then enable it. Rules are checked deterministically, without the LLM. Some actions can never be pre-approved:
 
@@ -236,7 +241,13 @@ How credentials reach websites:
 - **One tab per chat turn, picked up where it left off.** Each message gets its own task, but if a reply left a tab open, your next message in the same chat continues in that tab instead of starting over. Ask "is it still signed in?" and Bearo reads the open tab rather than reopening the page.
 - **Web pages only.** Bearo opens `http` and `https` addresses. It won't open files on your computer or browser pages like `chrome://settings`. If an address downloads a file instead of showing a page, Bearo says so and the tab stays where it was.
 - **Pages with unsaved changes.** If a page asks to stay open ("leave site?"), Bearo doesn't leave it. It tells you which page is holding the tab, and the task finishes instead of hanging.
-- Running a search (typing into a search box and pressing Enter) needs no approval. Submitting any other form (sign-ups, checkouts, contact forms, anything with an email, phone, password, file or message field) waits for approval.
+- **What a click or Enter asks for.** These need no approval:
+  - running a search (typing into a search box and pressing Enter);
+  - search and filter forms that only load a page (`method="get"`), such as price, year or ZIP filters, plus **Apply** / **Show 240 results** / **Done** in a filter panel;
+  - the steps of signing in: **Sign in**, **Next**, **Continue with Google**, and answering **Stay signed in?** / **Remember this device?** on a sign-in page;
+  - dismissing prompts: **Not now**, **No thanks**, **Maybe later**, **Got it**, cookie choices that decline.
+
+  Submitting any other form waits for approval: sign-ups, checkouts, contact forms, starting or submitting quizzes, and anything with an email, phone, password, file or message field. So does any button that pays, deletes, agrees to terms, submits, sends, posts or saves, even inside a search form.
 - Bearo never solves CAPTCHAs or bot checks. It asks you to take over instead.
 - Some sites refuse automated browsers outright (eBay answers searches with an error page). Bearo then says so and gives you a direct link to open yourself, rather than trying to get around the block. For eBay, connect the official API instead (see [eBay](#ebay)).
 - **Support chats.** Bearo finds and opens the chat widget (Intercom, Zendesk, Crisp, LiveChat, Drift, HubSpot, Tawk.to, Freshchat, Gorgias, Help Scout or a custom widget). It explains your issue, then waits through queues as a background task, showing progress like *"Waiting for Zendesk support agent • 1m 40s"*. It replies when the agent answers. Before it agrees to anything, shares sensitive details or uploads a file, it asks you. The transcript is saved to memory.

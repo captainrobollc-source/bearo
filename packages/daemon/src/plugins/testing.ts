@@ -17,6 +17,7 @@ import type { TaskRecord } from '../store/tasks.js';
 import { checkTest, type BodyMatch, type PluginTest, type TestCallMatch, type TestPage, type TestRequestMatch } from './manifest.js';
 import type { HostServices, PluginProcess } from './host.js';
 import { plugins, skillsSection } from './registry.js';
+import { ownBlock } from '../tools/accounts.js';
 
 const log = logger('plugins');
 
@@ -593,7 +594,8 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
         const s = task.browserSessionId ? browser.get(task.browserSessionId) : undefined;
         const host = s ? browser.refHost(s, String(args.ref)) : '';
         asks = !login || !s || !((login.sites.length && hostMatches(host, login.sites)) || loginGrants.has(`${args.secret}|${host}`));
-      } else asks = def.tier === 3;
+      } else if (name === 'calendar_create_event') asks = !ownBlock(args, ctx);
+      else asks = def.tier === 3;
     } catch (e) {
       const msg = errMsg(e);
       return { content: `Error: ${msg}`, display: msg, isError: true, approval: null, simulated: !real };
@@ -691,7 +693,7 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
       usage.input += r.usage.input;
       usage.output += r.usage.output;
       model = r.model;
-      messages.push({ role: 'assistant', content: r.text, toolCalls: r.toolCalls.length ? r.toolCalls : undefined });
+      messages.push({ role: 'assistant', content: r.text, toolCalls: r.toolCalls.length ? r.toolCalls : undefined, providerState: r.providerState });
       if (!r.toolCalls.length) {
         reply = r.text.trim();
         finished = true;

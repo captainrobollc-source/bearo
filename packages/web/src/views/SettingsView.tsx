@@ -356,6 +356,26 @@ export function SettingsView() {
               onChange={(fastModel) => void saveSettings({ fastModel })}
             />
           </Row>
+          <Row
+            label="Thinking"
+            hint={
+              activeProvider?.id === 'openai'
+                ? 'How hard the agent model thinks before it acts. More is smarter and slower, and uses more tokens. Quick jobs use Low at most.'
+                : 'For OpenAI reasoning models. Other providers ignore it.'
+            }
+          >
+            <Segmented
+              label="Thinking"
+              value={s.reasoningEffort ?? 'medium'}
+              onChange={(reasoningEffort) => void saveSettings({ reasoningEffort })}
+              options={[
+                { value: 'none', label: 'Off' },
+                { value: 'low', label: 'Low' },
+                { value: 'medium', label: 'Medium' },
+                { value: 'high', label: 'High' },
+              ]}
+            />
+          </Row>
         </Group>
 
         <Group title="Voice">

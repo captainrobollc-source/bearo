@@ -760,6 +760,11 @@ export interface Settings {
    * so when Auto moves to another provider that one uses its own defaults. Unset: older settings, used as before.
    */
   modelProvider?: ProviderId | null;
+  /**
+   * How hard OpenAI reasoning models think on chat and tasks ('none' = off). Quick jobs (triage, summaries) use at
+   * most 'low'. Other providers ignore it.
+   */
+  reasoningEffort: 'none' | 'low' | 'medium' | 'high';
   voiceEngine: 'webspeech' | 'whisper';
   maxConcurrentTasks: number;
   defaultProfileId: string;

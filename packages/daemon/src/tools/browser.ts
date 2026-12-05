@@ -113,13 +113,33 @@ const MONEY = /\b(pay|payment|purchase|buy|place (your |my )?order|checkout|chec
 const DESTRUCTIVE = /\b(delete|remove|erase|cancel (my |this )?(account|subscription|order|membership|plan)|close (my )?account|deactivate|unsubscribe|discard)\b/i;
 const TERMS = /\b(i agree|agree( and continue)?|accept( all| terms| and continue)?|consent|i understand)\b/i;
 const PRIVACY_CHOICE = /\b(reject( all)?|decline|necessary only|essential only|only (necessary|essential)|manage (preferences|cookies))\b/i;
-const SAFE_NAV = /^(sign ?in|log ?in|continue|next|verify|search|go|ok|back|close|dismiss|show more|load more|view|details|expand|menu|skip)$/i;
+/** Buttons that only move around, sign in, dismiss something or show more. */
+const SAFE_NAV =
+  /^((sign|log) ?in( with [\w .'-]{1,30})?|continue( with [\w .'-]{1,30}| as [\w .@'-]{1,40})?|next|verify|search|go|ok(ay)?|back|close|dismiss|got it|show more|load more|see more|view( all| more)?|details|expand|collapse|menu|skip( for now)?|not now|no,? thanks|maybe later|remind me later|use another account|(show|see|view) results)$/i;
 const SUBMITTY = /\b(submit|send|post|publish|confirm|apply|sign ?up|register|save( changes)?|update|request|file (a )?claim|start (a )?return|report)\b/i;
+/** Words that still ask even in a form that only loads a page. */
+const SENDS = /\b(submit|send|post|publish|confirm|sign ?up|register|save|request|report|file (a )?claim|start (a )?return)\b/i;
+/** "Apply" / "Show 240 results" / "Done" in a filter or sort panel: it only changes what the page shows. */
+const FILTER_APPLY = /^(apply|update|done|filter|show|see|view)( [\d,]+\+?)?( (filters?|results?|items?|listings?|matches|homes?|cars?|vehicles?|jobs?|products?))?$/i;
+/** The "Stay signed in?" / "Remember this device?" step sign-in sites show after the password, and its answers. */
+const STAY_SIGNED_IN = /\b(stay signed in|keep me signed in|remember (me|this (device|browser|computer))|trust this (device|browser|computer)|don'?t ask (me )?again on this)\b/i;
+const SIGN_IN_ANSWER = /^(yes|no|stay signed in|keep me signed in|remember( me| this (device|browser|computer))?|trust( this (device|browser|computer))?|don'?t (trust|remember)|not now|skip)$/i;
+const SIGN_IN_URL = /(^|[./-])(login|signin|sign-in|auth|sso|oauth2?|saml|accounts?|idp|adfs)([./-]|$)/i;
+
+function onSignInPage(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return SIGN_IN_URL.test(u.hostname) || SIGN_IN_URL.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
 
 async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
   const s = await existing(ctx);
   const d = await browser.describe(s, a.ref);
   const text = d.text || a.intent || '';
+  const label = text.trim();
   const intent = String(a.intent ?? '').toLowerCase();
   let hard = false;
   let reason = '';
@@ -132,7 +152,13 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
   } else if ((TERMS.test(text) && !PRIVACY_CHOICE.test(text)) || intent === 'agree') {
     hard = true;
     reason = 'Agrees to terms or consents on your behalf.';
-  } else if (SAFE_NAV.test(text.trim()) || PRIVACY_CHOICE.test(text)) {
+  } else if (SAFE_NAV.test(label) || PRIVACY_CHOICE.test(text)) {
+    return null;
+  } else if (SIGN_IN_ANSWER.test(label) && onSignInPage(s.page.url()) && STAY_SIGNED_IN.test(await browser.visibleText(s))) {
+    // Answering "Stay signed in?" on a sign-in page is part of logging in, not sending anything.
+    return null;
+  } else if ((d.getForm && !SENDS.test(text)) || (d.inFilters && FILTER_APPLY.test(label))) {
+    // A search/filter form or a filter panel only changes what the page shows.
     return null;
   } else if (d.isSubmit || SUBMITTY.test(text) || intent === 'submit' || intent === 'send') {
     reason = 'Submits a form or sends something on your behalf.';
@@ -223,8 +249,9 @@ const browserType: ToolDef = {
     const s = await existing(ctx);
     const d = await browser.describe(s, a.ref);
     if (d.isPassword) throw new Error('Refusing to type into a password field. Use browser_fill_credential.');
-    // Running a search is just looking something up; anything else submitted from a form waits for approval.
-    if (!flags.length && !(a.submit && d.inForm && !d.isSearch)) return null;
+    // Running a search or a filter form (method="get") is just looking something up; anything else submitted from a
+    // form waits for approval.
+    if (!flags.length && !(a.submit && d.inForm && !d.isSearch && !d.getForm)) return null;
     return {
       kind: 'browser_action',
       title: flags.length ? `Enter sensitive data on ${hostOf(s.page.url())}` : `Type and submit on ${hostOf(s.page.url())}`,
@@ -288,8 +315,8 @@ const browserPress: ToolDef = {
   async gate(a, ctx) {
     if (a.key !== 'Enter') return null;
     const s = await existing(ctx);
-    const inForm = await s.page.evaluate(() => !!document.activeElement?.closest('form')).catch(() => false);
-    if (!inForm || (await browser.focusedIsSearch(s))) return null;
+    const { inForm, getForm } = await browser.focusedForm(s);
+    if (!inForm || getForm || (await browser.focusedIsSearch(s))) return null;
     return {
       kind: 'browser_action',
       title: `Submit a form on ${hostOf(s.page.url())}`,

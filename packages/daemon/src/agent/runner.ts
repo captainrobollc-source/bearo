@@ -341,7 +341,12 @@ export class Runner {
         const text = result.text.trim();
         stream?.finish(result.text);
         stream = null;
-        task.state.messages.push({ role: 'assistant', content: result.text, toolCalls: result.toolCalls.length ? result.toolCalls : undefined });
+        task.state.messages.push({
+          role: 'assistant',
+          content: result.text,
+          toolCalls: result.toolCalls.length ? result.toolCalls : undefined,
+          providerState: result.providerState,
+        });
         if (text && !task.foreground) addStep(task.id, 'thought', truncate(text, 600));
 
         if (!result.toolCalls.length) {
@@ -704,7 +709,8 @@ export class Runner {
   /** Summarize older turns when the context grows too large. */
   private async compact(task: TaskRecord, signal: AbortSignal) {
     const msgs = task.state.messages;
-    const size = JSON.stringify(msgs).length;
+    // The model's saved reasoning (providerState) is opaque and doesn't count toward the size of the conversation.
+    const size = JSON.stringify(msgs, (k, v) => (k === 'providerState' ? undefined : v)).length;
     if (size < COMPACT_AT_CHARS || msgs.length < 16) return;
     let split = -1;
     for (let i = msgs.length - 12; i > 1; i--) {

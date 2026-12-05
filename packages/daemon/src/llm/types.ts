@@ -10,8 +10,19 @@ export interface ToolCall {
 
 export type LlmMessage =
   | { role: 'user'; content: string | Part[] }
-  | { role: 'assistant'; content: string; toolCalls?: ToolCall[] }
+  | { role: 'assistant'; content: string; toolCalls?: ToolCall[]; providerState?: ProviderState }
   | { role: 'tool'; toolCallId: string; name: string; content: string | Part[]; isError?: boolean };
+
+/**
+ * What a provider needs back with its own earlier turn, opaque to everything else. OpenAI: the model's encrypted
+ * reasoning, so it keeps its train of thought between tool calls without OpenAI storing the conversation.
+ */
+export interface ProviderState {
+  openai?: { model: string; reasoning: unknown[] };
+}
+
+/** How hard a reasoning model thinks before answering. */
+export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high';
 
 export interface JsonSchema {
   type: 'object';
@@ -37,6 +48,8 @@ export interface ChatParams {
   role?: 'agent' | 'fast';
   maxTokens?: number;
   temperature?: number;
+  /** Reasoning effort for models that reason (set by the router from Settings when left out). */
+  reasoning?: ReasoningEffort;
   signal?: AbortSignal;
   onText?: (delta: string) => void;
 }
@@ -48,6 +61,8 @@ export interface ChatResult {
   usage: { input: number; output: number };
   provider: ProviderId;
   model: string;
+  /** Hand back on the assistant message so the next call can use it (see ProviderState). */
+  providerState?: ProviderState;
 }
 
 export interface Provider {
