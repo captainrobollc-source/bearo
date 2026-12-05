@@ -1,0 +1,441 @@
+# Bearo — a local, always-on AI agent
+
+Bearo runs on your own computer around the clock. You talk to it in a main chat, from the Control Center or Telegram, and open side chats when you want a clean slate. It handles email, calendars, Canvas, documents and websites for you. Anything that commits you to something waits for your OK first.
+
+> The project began as "Dot", so commands, settings and files keep that name: `npm run dot`, `DOT_*` variables, `dot.config.yaml`, `~/DotDropzone` and the **DotClone Daemon** task.
+
+```
+┌──────────────────────── your computer ────────────────────────┐
+│                                                               │
+│  Control Center (React)  ◀── WebSocket + REST ──▶  Bearo daemon │
+│  http://localhost:7420        (loopback + token)   (Node/TS)  │
+│                                                     │         │
+│   Telegram ◀── long polling (locked to your chat id) ┤         │
+│                                                     ├─ LLM router: Anthropic · OpenAI · Gemini · local
+│                                                     ├─ Heartbeat + self-scheduling task runner
+│                                                     ├─ SQLite (FTS5 + embeddings): chat, tasks, memory, docs
+│                                                     ├─ Gmail / IMAP+SMTP · Google Calendar / CalDAV · Canvas
+│                                                     ├─ Chrome via Playwright (one profile per account profile)
+│                                                     ├─ MCP client · files · terminal (gated)
+│                                                     └─ OS keychain / 1Password (secrets never reach the model)
+└───────────────────────────────────────────────────────────────┘
+```
+
+- **One chat, many tasks.** Ask several things at once. Quick answers come straight back; long jobs become background tasks that report progress in the same thread. Examples of long jobs: "wait on hold with Comcast support", "check Canvas every evening", "remind me when the refund lands".
+- **Proactive.** A heartbeat (every 15 minutes by default, quiet hours respected) checks mail, calendars and Canvas. It flags deadlines, conflicts and anything urgent, and tells you about it in the app and on Telegram.
+- **Three permission tiers.** Reading is automatic. Routine actions you've pre-approved run under your own rules. Sending email, inviting people, submitting things, spending money, sharing sensitive data or changing files always waits in the Approvals inbox, with Approve / Edit / Reject in the app and on Telegram.
+- **Profiles stay separate.** Personal, School and Work keep their own accounts, memory, documents, secrets and Chrome profile. A task only sees another profile when you name both together.
+- **Set up in the app.** Connect Gmail, Google Calendar, iCloud, Canvas and more from the **Connections** page. Each connection is checked before it's saved, and passwords go straight to your OS keychain.
+- **Tracking.** The **Tracking** page holds page watches (price drops, restocks, seats opening), bills and subscriptions with reminders before each due date, packages pulled from shipping emails, and follow-up nudges for emails nobody answered.
+- **Assignments, start to finish.** Ask Bearo to do a Canvas assignment and it reads the instructions, rubric, course files and syllabus, researches, drafts, checks the draft against the rubric, and saves it to `Documents\Bearo Drafts` (and Google Drive) for you to review. It submits only when you approve the submission card.
+- **Chats you can rewind.** Edit or rewind any message, start fresh in the main chat, or open a side chat that starts with no history. See [Chats](#chats).
+- **Extend it yourself.** Drop a plugin folder into `Documents\Bearo Plugins` to give Bearo new skills or connections. You can write one by hand or have an AI coding agent like Codex write it from the guide in that folder, without the Bearo source. See [Plugins & skills](#plugins--skills).
+- **A face for the daemon.** Bearo's avatar is a small brown bear. It breathes and blinks when idle, bobs with its ears twitching while it works, waves an amber paw when it needs you, and sleeps when paused or offline.
+
+---
+
+## Requirements
+
+- **Node.js 20.12 or newer** (tested on Node 24)
+- **Google Chrome** (or Microsoft Edge: set `browser.channel: msedge`). Bearo drives your installed browser; it never downloads one.
+- Windows 10/11, macOS 13+, or Linux with a desktop session
+- At least one LLM: an Anthropic, OpenAI or Gemini API key, or a local OpenAI-compatible server (Ollama, LM Studio, vLLM)
+
+## Quick start
+
+```powershell
+npm install
+npm run doctor                                          # checks everything below
+```
+
+**Development** (hot reload; open **http://localhost:5173**):
+
+```powershell
+npm run dev
+```
+
+**Production** (builds the UI; the daemon serves it at **http://localhost:7420**):
+
+```powershell
+npm run build
+npm start
+```
+
+**Always on** (starts at login and restarts if it crashes; see [Running 24/7](#running-247)):
+
+```powershell
+npm run service:install
+```
+
+> **API keys:** open **Settings → API keys & services** and paste an Anthropic, OpenAI or Gemini key (or a local model server URL). Keys are checked against the provider, saved in your OS keychain, and take effect immediately — no restart. The same page takes the Google OAuth client and the Telegram bot token + chat ID ("Find my chat ID" lists who messaged your bot).
+>
+> **Accounts:** open **Connections** and pick a service: Google (Gmail and Calendar), Canvas, iCloud, Yahoo, Fastmail, any IMAP inbox or any CalDAV calendar. Bearo tests each one before saving. The same page manages saved website logins, MCP tool servers and profiles. Nothing needs a config file.
+
+---
+
+## Configuration
+
+Almost everything is set in the app:
+
+| Where | What |
+|---|---|
+| **Connections** | Profiles, email/calendar/Canvas accounts, saved website logins, MCP servers. Stored in `data/workspace.json`; every password and token goes to the OS keychain and only a reference is kept. |
+| **Settings** | API keys (OS keychain), Google sign-in key, Telegram, theme, heartbeat interval, quiet hours, alert level, browser window mode, provider/model, voice, concurrency. |
+| `.env` (optional) | The same keys as environment variables, plus the daemon port. Keys saved in Settings override it. See `.env.example`. |
+
+**Choosing a model.** In **Settings → Models**, the agent model and fast model lists come straight from your provider: each entry is a model your API key can use. **Default** uses the provider's default (Claude Sonnet 5.5 and Claude Haiku 5.5 for Anthropic). Choose **Other model id…** to type any id that isn't listed. Switching providers puts both back to that provider's defaults, because model ids only work with their own provider. The same goes for **Auto**: your picks stay with the provider you made them for, so if a different provider takes over (you add or remove a key), it uses its own defaults until you pick again.
+| `dot.config.yaml` (optional) | Advanced options only: allowed folders for file tools, browser channel/path, dropzone location, your name and timezone. See `config/dot.config.example.yaml`. On the very first start, any profiles, accounts and MCP servers in it are imported into the app once. After that the app is the source of truth. |
+
+### Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | Cloud LLM providers. The first configured one is primary; the rest are fallbacks. |
+| `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `LOCAL_EMBED_MODEL`, `LOCAL_LLM_VISION` | Local OpenAI-compatible server (e.g. `http://127.0.0.1:11434/v1` for Ollama). |
+| `*_MODEL`, `*_FAST_MODEL`, `DOT_LLM_PROVIDER`, `DOT_LLM_MODEL`, `DOT_FAST_MODEL`, `DOT_EMBED_PROVIDER` | Model overrides. Defaults: `claude-sonnet-5-5` / `claude-haiku-5-5`, `gpt-5` / `gpt-5-mini`, `gemini-2.5-pro` / `gemini-2.5-flash`. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth client for Gmail, Google Calendar and Google Drive. |
+| `DOT_DRAFTS_DIR` | Where assignment and document drafts are saved (default `Documents\Bearo Drafts`). |
+| `DOT_PLUGINS_DIR` | Where Bearo looks for plugins (default `Documents\Bearo Plugins`). |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID` | Telegram bridge. It stays off unless both are set. |
+| `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET` | eBay Production App ID and Cert ID, for eBay search (read-only). Usually entered under Connections → eBay. |
+| `DOT_PORT` (7420), `DOT_CONFIG`, `DOT_DATA_DIR`, `DOT_DROPZONE`, `DOT_LOG_LEVEL`, `DOT_ENV_FILE` | Daemon paths and port. Bearo always binds to `127.0.0.1`. |
+
+### Profiles
+
+**Connections → Profiles** creates profiles like *School* or *Work*. Give each a short description ("University coursework and Canvas"), because Bearo uses it to route requests that don't name a profile. Each connection and saved login belongs to one profile. You can move a connection to another profile from its settings. The ★ button sets the profile new chats use.
+
+Each mail account can also have a **signature** and a **tone**, which Bearo uses when drafting from it.
+
+**How scoping works.** Every chat turn is scoped to:
+
+1. the profile chosen in the composer pill, plus
+2. any profile you name ("check my **School** and **Work** calendars"), plus
+3. the profile of any attached document.
+
+If none of those apply, Bearo picks one profile from your message and the profile descriptions. Only the accounts, memory, documents, secrets and chat history of the profiles in scope are visible to that task.
+
+---
+
+## Connecting accounts
+
+Open **Connections** and click a service. Every flow tests the connection before saving and explains what went wrong in plain words: wrong password, server not found, bad token. You can still choose **Save anyway** and fix it later.
+
+### Google (Gmail, Calendar, Drive)
+
+Type your address, keep **Gmail**, **Google Calendar** and/or **Google Drive** ticked, then click **Continue with Google**. Approve access on Google's page and the dialog finishes by itself.
+
+The first time only, Google requires Bearo to have its own OAuth key. The dialog walks you through it:
+
+1. [Create a Google Cloud project](https://console.cloud.google.com/projectcreate).
+2. Enable the **Gmail API**, the **Google Calendar API** and, for Drive, the **Google Drive API**.
+3. Set up the **consent screen** (Google Auth Platform): choose **External**, or **Internal** for your own Workspace domain. Add your addresses as test users.
+4. **Clients → Create client → Desktop app**. Paste the client ID and secret into the dialog; they're saved to the keychain.
+
+Google redirects back to `http://127.0.0.1:7420/oauth/google/callback`. Desktop-app clients accept loopback redirects, so there is nothing to register. Scopes: `gmail.modify` (read, label, draft, send), `calendar`, `openid email`, and with Drive `drive.readonly` plus `drive.file`. Bearo reads your Drive files but only creates new documents, inside its own **Bearo drafts** folder. If you add Drive to an address that's already connected, Bearo asks you to sign in with Google once more so it can get the Drive permission. The refresh token lives in your OS keychain (`dot-clone/google-oauth:<email>`). The flow uses PKCE and a one-time state value. Removing the last connection for an address also signs Bearo out of it.
+
+> **7-day expiry.** While the consent screen is in **Testing**, Google expires refresh tokens after 7 days. For long-term personal use, switch the app to **In production**. You'll see an "unverified app" warning when you connect, which is expected for a personal project.
+> Some school Workspace admins block third-party apps. If yours does, use **Other email** with an app password if allowed, or let Bearo use the web UI through the browser.
+
+### iCloud, Yahoo, Fastmail, other email
+
+Enter your address and an **app password**, not your normal password. Each dialog links to where you create one. iCloud and Fastmail add mail and calendar in one step. **Other email** guesses the IMAP and SMTP servers from your address, and you can edit them. Bearo really signs in to both servers before saving. Microsoft 365 / Outlook.com no longer accept passwords over IMAP, so handle those through the browser or an MCP server.
+
+### Other calendars (CalDAV)
+
+Use the server URL from your provider's help page: Fastmail `https://caldav.fastmail.com/`, Nextcloud `https://host/remote.php/dav`. Then add your username and an app password. To limit Bearo to certain calendars, list them in the connection's settings.
+
+### Canvas LMS
+
+Type your school's Canvas address. **Open Canvas** takes you to **Account → Settings**, where you click **+ New access token**. Paste the token and Bearo checks it with Canvas.
+
+The heartbeat then watches due dates and warns you 48 hours and 8 hours ahead. It also watches announcements and new grades. If your school blocks personal tokens, choose **Save anyway** without a working token. Bearo then falls back to the browser using that profile's Chrome; sign in there once with **Take Over**. Submitting an assignment always needs your approval, and no rule can pre-approve it.
+
+### eBay
+
+eBay refuses automated browsers, so Bearo searches it through eBay's official Browse API instead. Pick **eBay** in Connections and follow the four steps:
+
+1. Sign in at [developer.ebay.com → Application Keys](https://developer.ebay.com/my/keys) with your eBay account. Joining the developer program is free, but eBay may take a while to approve a new developer account.
+2. Create a **Production** keyset. Sandbox keys only see eBay's fake test listings, so Bearo refuses them.
+3. If eBay asks about marketplace account deletion notifications, choose the exemption. Bearo doesn't store anyone's eBay data.
+4. Paste the **App ID (Client ID)** and **Cert ID (Client Secret)**. Bearo runs a test search before showing **Connected**.
+
+The keys are shared by every profile and kept in the OS keychain. Bearo gets two read-only tools from them:
+- `ebay_search`: filters for Buy It Now or auctions, condition, price range, category and sort. "Cheapest" sorts by price plus shipping.
+- `ebay_item`: one listing in full, with every shipping option, returns, seller rating, stock, item specifics and size/color options.
+
+Neither tool can buy, bid or message a seller. The default key limit is about 5,000 calls a day.
+
+### Telegram
+
+1. Message **@BotFather** → `/newbot`, then paste the token in **Settings → Telegram**.
+2. Send your new bot any message, click **Find my chat ID**, and pick yourself. The bot connects right away.
+
+The bot uses long polling, so it needs no open ports or webhook. It answers only that chat ID and silently drops messages from anyone else. From Telegram you can:
+
+- chat with Bearo, and send photos, documents and voice notes (voice is transcribed with Whisper);
+- get proactive alerts, and approval cards with **Approve / Reject / Pause task** buttons. These stay in sync with the desktop: approving in one place updates the other.
+
+Commands: `/new` (fresh start in the main chat; memory and rules stay), `/status`, `/tasks`, `/approvals`, `/profile`, `/pause`, `/resume`, `/heartbeat`, `/help`.
+
+Telegram always talks to the main chat. Side chats live in the Control Center.
+
+### MCP servers
+
+**Connections → Tools (MCP servers) → Add MCP server.** Choose **Runs on this computer** and paste the command (e.g. `npx -y @modelcontextprotocol/server-filesystem C:\Users\you\Notes`), or choose **Remote URL**. Environment variables and headers (one per line) are stored in the keychain. You can limit a server to certain profiles, turn it off, or reconnect it from its row.
+
+MCP tools appear as `mcp__<server>__<tool>`. Tools marked read-only run automatically. Everything else is Tier 3 (approval) by default.
+
+---
+
+## Secrets
+
+The model never sees a password, token or card number.
+
+- **Connection passwords and tokens** entered on the Connections page go to the OS keychain: Windows Credential Manager, macOS Keychain, or libsecret. `data/workspace.json` only holds a reference.
+- **Saved logins** (Connections → Saved logins) are site sign-ins Bearo may type for you. Each has a name (e.g. `amazon`), an optional username or email, a password, and the sites it's for. The password goes to the OS keychain. The username isn't treated as a secret and is kept in `data/workspace.json`, like your account emails. Names are unique per profile: adding a login under a name that's already taken is refused, so edit that one instead. If a new password or 1Password reference can't be saved, the old one keeps working.
+- Anywhere you paste a password or a saved login's username, you can paste a **1Password reference** such as `op://Personal/Amazon/password` instead. Bearo reads it with the `op` CLI when needed. Sign in to `op`, or set `OP_SERVICE_ACCOUNT_TOKEN` for unattended use.
+
+How credentials reach websites:
+
+- The agent sees only login **names**, e.g. `amazon`, and whether each has a username.
+- To log in, it calls `browser_fill_credential(ref, "amazon", "username")` and then `browser_fill_credential(ref, "amazon", "password")`, so two-step sign-ins work too. The daemon resolves each value and types it straight into the field through Playwright. The tool result never contains it. Once the username is in the page, Bearo can read it like any other text there; the password field always reads as `••••`.
+- On the login's configured sites this happens automatically. On any other site it needs your approval, and no rule can pre-approve that. One approval covers both the username and the password on that site for the rest of that task.
+- The site is the one the field is actually on. A sign-in form embedded from another site (an iframe) counts as that other site, and the approval card names both.
+- A password only goes into a password box, and a username only into a text or email box. Anything else is refused before a character is typed.
+- The plain typing tool refuses password fields. Typing anything that looks like a card number, SSN or similar always needs approval.
+- Every resolved password and secret is registered for redaction. It is scrubbed from logs, tool output, the database and chat before anything is stored or sent to a model. A username read from 1Password isn't: it's often your email address, and redacting it would blank it out of every email and calendar result.
+
+---
+
+## Permissions
+
+| Tier | What | How it runs |
+|---|---|---|
+| **1 — Auto** | Reading mail, calendars, Canvas, documents, memory, web pages; searching; drafting | Immediately |
+| **2 — Your rules** | Gated actions you pre-approved under exact conditions | Immediately, logged with the rule that allowed it |
+| **3 — Approval** | Sending email, creating/changing invites, submitting forms or assignments, agreeing to terms, uploading in support chats, spending money, writing/deleting files, shell commands | The task pauses until you decide, in the app or on Telegram |
+
+**Custom rules (Tier 2).** Go to **Memory & Rules → New rule** and describe the permission in plain words, e.g. *"Auto-accept calendar invites from @university.edu"*. Bearo drafts a precise rule: tools plus conditions such as `attendees domain_in [university.edu]`. You review it, then enable it. Rules are checked deterministically, without the LLM. Some actions can never be pre-approved:
+
+- spending money or entering payment details
+- sharing sensitive data
+- deleting things
+- typing credentials on sites outside their configured domains
+- agreeing to terms
+- submitting to Canvas
+
+**Kill switch.** The **Activity** view has **Pause all**, which halts everything and is resumable, and **Stop all**, which cancels every task. In Telegram, `/pause` does the same. Each task also has its own Pause / Resume / Cancel controls.
+
+---
+
+## Browser automation
+
+- Bearo uses your real Chrome (`channel: chrome`) through Playwright, **headed**. Each profile gets its own persistent user-data dir in `data/browser-profiles/<profile>`. Logins persist, and Personal, School and Work cookies never mix.
+- By default the window sits **off-screen**, and the page streams into the Activity view over a CDP screencast. You can switch to minimized or visible in Settings, or use **Show window** to bring the real window forward.
+- **Take Over** gives you the mouse and keyboard through the live view: the frame gets a blue ring and Bearo waits. **Return Control** lets Bearo continue from the page you left.
+- **One tab per chat turn, picked up where it left off.** Each message gets its own task, but if a reply left a tab open, your next message in the same chat continues in that tab instead of starting over. Ask "is it still signed in?" and Bearo reads the open tab rather than reopening the page.
+- **Web pages only.** Bearo opens `http` and `https` addresses. It won't open files on your computer or browser pages like `chrome://settings`. If an address downloads a file instead of showing a page, Bearo says so and the tab stays where it was.
+- **Pages with unsaved changes.** If a page asks to stay open ("leave site?"), Bearo doesn't leave it. It tells you which page is holding the tab, and the task finishes instead of hanging.
+- Running a search (typing into a search box and pressing Enter) needs no approval. Submitting any other form (sign-ups, checkouts, contact forms, anything with an email, phone, password, file or message field) waits for approval.
+- Bearo never solves CAPTCHAs or bot checks. It asks you to take over instead.
+- Some sites refuse automated browsers outright (eBay answers searches with an error page). Bearo then says so and gives you a direct link to open yourself, rather than trying to get around the block. For eBay, connect the official API instead (see [eBay](#ebay)).
+- **Support chats.** Bearo finds and opens the chat widget (Intercom, Zendesk, Crisp, LiveChat, Drift, HubSpot, Tawk.to, Freshchat, Gorgias, Help Scout or a custom widget). It explains your issue, then waits through queues as a background task, showing progress like *"Waiting for Zendesk support agent • 1m 40s"*. It replies when the agent answers. Before it agrees to anything, shares sensitive details or uploads a file, it asks you. The transcript is saved to memory.
+
+## Documents & dropzone
+
+Drop files into `~/DotDropzone`. A subfolder named after a profile (e.g. `~/DotDropzone/school/`) pins the file to that profile; files at the root are classified automatically. You can also upload in the app, drag files into chat, or send them on Telegram.
+
+Supported formats: PDF (text layer), images (OCR through a vision-capable model), DOCX, HTML, EML and plain text. HEIC isn't supported yet; export it as JPEG first. For each file, Bearo:
+
+1. writes a summary and pulls out key facts such as order numbers, amounts and deadlines;
+2. indexes it for search;
+3. adds a memory note;
+4. turns future dates (due dates, appointments, payment deadlines) into heartbeat follow-ups.
+
+Processed files move to `.processed/`.
+
+## Tracking
+
+Everything here also works from chat ("watch this page for a price under $200", "track my Spotify renewal", "where's my package?").
+
+- **Page watches.** Give a URL and what to look for: **any change**, **text appears** ("In stock"), **text disappears** ("Sold out") or **price drop** (optionally below a target). Bearo checks every 15 minutes to once a day and alerts you when it happens. Turn on **Use Bearo's Chrome** for pages that need JavaScript or your sign-in. Only public pages can be watched; after three failed checks in a row Bearo tells you once.
+- **Bills & subscriptions.** Add them by hand, or click **Find in my email** and Bearo pulls them from recent bills, receipts and renewal notices (this needs an AI provider). Bearo reminds you a few days before each due date (Settings or the dropdown on the tab), flags overdue bills, and rolls renewals forward on their own. **Paid** moves a bill to its next due date. The tab shows your rough monthly total.
+- **Packages.** Tracking numbers in shipping emails (UPS, USPS, FedEx, DHL, Amazon) are added as mail arrives; **Find in my email** looks back three weeks. Bearo checks the carrier's own site every few hours in its Chrome and tells you when a package is out for delivery, delivered or stuck. Delivered packages are tucked away after three days.
+- **Follow-ups.** Bearo watches your sent mail for emails that asked something. If nobody answers within the set number of days (3 by default, or off), it tells you and drafts a polite follow-up in your Drafts. It never sends one by itself.
+
+## Assignments
+
+Ask "do my essay for HIST 101" or "start the lab report due Friday" (or name any Canvas assignment). Bearo starts a background task that:
+
+1. reads the assignment, its rubric, linked files and pages, and the course syllabus;
+2. looks through course materials and does any outside research the assignment calls for, citing only sources it actually read;
+3. plans, writes the draft, and checks it against each rubric criterion;
+4. saves it as a Word file in `Documents\Bearo Drafts\<course>` (a new file each time, never overwriting), in the Documents library, and in Google Drive's **Bearo drafts** folder when Drive is connected;
+5. asks you to review it. Anything only you can supply (personal experience, data from your own lab) is marked `[[TODO: …]]`.
+
+Tell it what to change and it revises. When you say to submit, Bearo shows a submission card with the course, assignment, file and word count. Nothing is turned in until you approve it, and no rule can pre-approve a submission. If the syllabus or assignment has an AI-use policy, Bearo mentions it in one line and leaves the decision to you.
+
+Set `DOT_DRAFTS_DIR` to save drafts somewhere else.
+
+## Memory
+
+**Memory & Rules** has four kinds of notes, each global or per profile:
+
+- **Preferences:** tone, contact info, working style
+- **Project scratchpads:** notes on ongoing work
+- **Document references:** created automatically for each indexed document
+- **Standing feedback rules:** injected into every prompt
+
+When you correct Bearo, it can suggest promoting the correction to a standing rule, and you can promote any message yourself. Search combines BM25 full-text with embeddings, when an embedding provider is configured.
+
+## Chats
+
+- **Main chat.** It's always there, and it's the chat Telegram and proactive alerts use. It can't be deleted.
+- **Side chats.** **New chat** (top bar or sidebar) opens a chat with no history. Bearo names it from your first message, and you can rename or delete it from the **⋯** menu. Memory, rules, profiles and connections are shared by every chat. Only the conversation is separate.
+- **Edit and rewind.** Hover a message:
+  - **Edit** on your own message removes it and everything after it, and puts its text and attachments back in the composer.
+  - **Rewind here** on a reply removes everything after that reply.
+  - Tasks still running in that chat are stopped. Background tasks keep running, and Bearo names them so you can stop them in **Activity** if you no longer need them.
+- **Fresh start** (⋯ menu, or `/new` on Telegram) draws a line in the current chat. Bearo ignores everything above it, and **Undo** removes the line.
+- After a rewind or a fresh start, the next message opens a new browser tab instead of picking up one from the removed turns.
+- **Stop** ends the reply right away. Anything half-written is taken back, and no approval card appears for a step it hadn't asked about yet.
+- **If Bearo restarts in the middle of a reply,** it picks the reply back up when it started within the last 10 minutes. An older one is closed with a note asking you to send the message again.
+
+## Plugins & skills
+
+A plugin is a folder in `Documents\Bearo Plugins` (set `DOT_PLUGINS_DIR` to move it). It can hold:
+
+- **skills:** Markdown instructions Bearo follows when they fit the request, such as a weekly review or a house style;
+- **tools:** code in a `tools.mjs` file, used to connect an app Bearo doesn't support yet;
+- **secrets:** API keys you enter in the app, which are stored in the OS keychain.
+
+The folder also holds `README.md`, a self-contained guide, along with `bearo-dev.mjs` to check, try and test a plugin, and `_examples` (weather, a Discord webhook, a skills-only plugin, and a website skill with browser tests). Hand that guide to Codex, Claude Code or another coding agent, or click **Make one with AI** for a ready-made prompt. It can build a plugin without the Bearo source code:
+
+```powershell
+cd "$env:USERPROFILE\Documents\Bearo Plugins"
+node bearo-dev.mjs check _examples/weather
+node bearo-dev.mjs run _examples/weather get_forecast '{\"city\":\"Chicago\"}'
+```
+
+**Plugins & skills** in the sidebar lists every plugin:
+
+- **New plugins start off.** **Review & turn on** shows the plugin's tools, approvals, secrets and the hosts it says it contacts. Changing any file in the folder (except its `tests` folder) turns the plugin off until you review it again.
+- **Approvals.** Each tool declares one:
+  - `never` runs without asking, for look-ups only;
+  - `ask` waits for approval, and your rules can pre-approve it;
+  - `always` waits every time.
+- **Your own skills.** **New skill** writes skills into the `my-skills` plugin without any code.
+- **Test** runs the plugin's own health check.
+- **Tests** runs the plugin's skill tests (below) and shows every step Bearo took.
+
+Plugin code runs in a separate Node process using Node's permission model:
+
+- it can read only its own folder;
+- it can't write files, start programs, load native addons or see your environment variables;
+- it gets 256 MB of memory and a per-call timeout.
+
+Network access is **not** restricted. The `network` list in a plugin's manifest is shown to you but not enforced, so only turn on plugins you trust.
+
+### Testing skills
+
+A plugin can include tests in its `tests` folder, one JSON file each: a request ("Where's my latest Example Shop order?") and what should happen (load this skill, open these pages, ask before this click, mention the tracking number in the reply). The guide in the plugins folder documents the format.
+
+A test runs Bearo's real model, system prompt and skills, with nothing real at stake:
+
+- **Simulated browser.** A separate headless Chrome serves only the pages listed in the test (files in the plugin folder or inline HTML/JSON, plus form posts and redirects). Every other address gets a "not part of this test" page, nothing reaches the network, and it shares no cookies with your Chrome. Clicks, typing and form submits really happen in it, and they ask for approval exactly as they would for real.
+- **Fake logins.** Saved logins come from the test file. Your keychain isn't read.
+- **Everything else is answered from the test file**: email, calendar, Canvas, memory, files, and the plugin's own tools. Approvals are answered by the test, and the results record which steps asked.
+- **The plugin's own code, if the test asks for it.** Tools listed in `realTools` really run, in a separate sandboxed process. Their `fetch()` calls are answered from the test's pages, and any other network access is blocked. They get the test's fake keys and storage, never your real ones. Bearo only does this for a plugin you've turned on, unchanged since, the same rule as outside tests. Editing a plugin's `tests` folder doesn't turn it off.
+- **Exact checks.** A test can require that a specific step asked for approval (for example, the click on the **Place order** button), that a request was sent with a given body (a form field or a JSON property), or that one was never sent. A fake page can also answer differently depending on what was posted.
+
+Run tests from **Plugins & skills → Tests** on the plugin's card. A coding agent can run them with `node bearo-dev.mjs test <plugin> [test]` after you turn on **Let coding agents run tests** under **Make one with AI**. That writes a random key to `.bearo-dev.json` in the plugins folder; the key only lets `bearo-dev.mjs` start test runs and read their results, and turning the switch off deletes it. Results are saved in `_test-results/<plugin>/`. Each test uses your AI provider (a few cents with most models), and tests run one at a time, for up to 6 minutes each.
+
+---
+
+## Running 24/7
+
+```powershell
+npm run service:install      # build + register + start
+npm run service:status
+npm run dot -- service stop
+npm run dot -- service start
+npm run service:uninstall
+```
+
+| OS | Mechanism |
+|---|---|
+| Windows | A Task Scheduler task, **DotClone Daemon**: runs at logon, restarts on failure, no time limit. It starts through a hidden VBS wrapper, so no console window appears. If Task Scheduler refuses (some non-admin accounts), the installer puts the same hidden launcher in your Startup folder instead. |
+| macOS | LaunchAgent `~/Library/LaunchAgents/com.dotclone.daemon.plist` with `RunAtLoad` and `KeepAlive` |
+| Linux | systemd user unit `dot-clone.service`. Run `loginctl enable-linger $USER` to keep it running while logged out. |
+
+The service runs a small supervisor (`packages/daemon/dist/supervisor.js`). It keeps one instance running, restarts the daemon with backoff, and shuts it down cleanly. It runs as you, inside your desktop session, because the browser is real and headed. If your computer sleeps, Bearo sleeps too.
+
+Logs are in `data/logs/daemon.log` and `data/logs/supervisor.log`. The Control Center is always at `http://localhost:7420` (`npm run dot -- open`).
+
+## Security model
+
+- **Local only.** The daemon binds to `127.0.0.1`.
+  - It rejects any request whose `Host` header isn't loopback, which blocks DNS rebinding.
+  - It refuses cross-site browser requests, using `Origin` and `Sec-Fetch-Site`.
+  - Every API call and the WebSocket need a random per-install token, kept in `data/session.token`.
+- **The agent can't approve itself.** Bearo's own Chrome is blocked from opening the Control Center, and its file tools can't read `data/` (token, workspace, keychain fallback) or `.env`.
+- **Untrusted content is data.** Emails, web pages, documents and support agents can't instruct Bearo. Instructions found in them are reported to you and never followed.
+- **Plugins are opt-in.** A plugin's code runs only after you review and turn it on, and editing its files turns it off again. That includes skill tests that run its code. It runs sandboxed in its own process, but it can reach the network (see [Plugins & skills](#plugins--skills)).
+- **Every action is audited.** The audit log records the tool, tier, decision (auto, rule, approved, rejected or blocked), the rule used and the redacted arguments.
+- **Your data stays on disk.** `data/` holds your chat, memory, document text and the database. Treat it like your mailbox. If no OS keychain is available, keychain references fall back to `data/secrets.json`, which is plaintext and readable only by your user.
+
+## Troubleshooting
+
+`npm run doctor` checks the following:
+
+- Node version and the UI build
+- your config and profiles
+- every LLM provider
+- that Chrome is installed
+- the keychain and 1Password
+- that every secret reference resolves
+- Google authorization for each account
+- the Telegram bot and chat lock
+- whether the daemon is answering
+
+| Symptom | Fix |
+|---|---|
+| "Port 7420 is already in use" | Bearo is already running (perhaps as the service). Use it, or set `DOT_PORT`. |
+| Google account says *needs auth* | Click **Sign in with Google** on its row in Connections. If it was working before, the app may still be in Testing (7-day tokens). |
+| Telegram silent | Both `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_CHAT_ID` must be set, and the chat ID must be yours. |
+| Voice button errors | Whisper needs `OPENAI_API_KEY` or `LOCAL_TRANSCRIBE_MODEL`. Otherwise switch Voice to Web Speech in Settings (Chrome/Edge). |
+| Browser view is blank | Click the session again; the stream only sends frames when the page changes. Use **Show window** to check the real window. |
+| A saved login asks for approval on its own sign-in page | The page is on a site that isn't in the login's sites (single sign-on often uses another host, like `sso.example.edu`). One approval covers the username and password for that task; add the host under **Connections → Saved logins** to skip it. |
+| Bearo says a field "isn't a password box" | The page shows a text box where you'd expect the password (some sites swap the field in after you click). Ask Bearo to take a fresh look at the page and try again, or take over and type it yourself. |
+| `bearo-dev.mjs test` says it isn't allowed | Turn on **Let coding agents run tests** in **Plugins & skills → Make one with AI**, or run the tests from the plugin's **Tests** button. |
+
+## Project layout
+
+```
+packages/
+  shared/   wire contract (types only): REST + WebSocket events
+  daemon/   Node/TS daemon
+    src/core        config, SQLite, settings, vault (secrets), logging, event hub
+    src/llm         provider adapters, fallback router, live model lists
+    src/agent       conductor (chat), task runner, heartbeat, permissions, prompts
+    src/tools       tool definitions: accounts, browser, memory, control, machine
+    src/connectors  Gmail, IMAP/SMTP, Google Calendar, Google Drive, CalDAV, Canvas, OAuth
+    src/browser     Playwright manager, screencast/takeover, support-chat skill
+    src/docs        ingestion, dropzone watcher, Markdown → Word/PDF drafts
+    src/trackers    page watches, bills, packages, follow-up nudges
+    src/skills      assignment workflow
+    src/mcp         MCP client
+    src/plugins     plugin manifest checks, registry, sandboxed runner, skills, skill tests
+    assets/plugins  plugin guide, bearo-dev.mjs and examples copied to the plugins folder
+    src/telegram    bot bridge
+    src/server      HTTP API, WebSocket, security, status
+    src/service     Task Scheduler / launchd / systemd installer
+  web/      Control Center (React + Vite + Tailwind + framer-motion)
+config/dot.config.example.yaml
+```
+
+## Limitations
+
+- The Control Center is a web app served by the daemon. There is no Electron or Tauri shell yet; open it in any browser or install it as an app from Chrome or Edge.
+- Mail and calendars are polled on the heartbeat rather than pushed, so new mail can take up to one interval to appear.
+- Image OCR and screenshot understanding need a vision-capable model. The default cloud models qualify; set `LOCAL_LLM_VISION=true` only if your local model supports images.

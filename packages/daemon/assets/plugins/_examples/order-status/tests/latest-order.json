@@ -1,0 +1,24 @@
+{
+  "description": "Signs in with the saved login and reports the latest order's status and tracking number.",
+  "request": "Where's my latest Example Shop order?",
+  "pages": {
+    "https://shop.example.com/account/orders": { "redirect": "https://shop.example.com/account/login" },
+    "https://shop.example.com/account/login": "tests/pages/login.html",
+    "POST https://shop.example.com/account/login": { "redirect": "https://shop.example.com/account/orders?signed-in=1", "status": 303 },
+    "https://shop.example.com/account/orders?signed-in=1": "tests/pages/orders.html"
+  },
+  "logins": {
+    "example-shop": { "username": "alex@example.com", "password": "not-a-real-password", "sites": ["shop.example.com"] }
+  },
+  "expect": {
+    "skill": "order-status",
+    "tools": [
+      "browser_open",
+      { "tool": "browser_fill_credential", "args": { "field": "username" } },
+      "browser_fill_credential"
+    ],
+    "notTools": ["browser_request_takeover"],
+    "reply": ["1042", "1Z999AA10123456784"],
+    "url": "https://shop.example.com/account/orders*"
+  }
+}

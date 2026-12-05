@@ -1,0 +1,754 @@
+import type { TaskStatus } from '@dot/shared';
+import { kvGet, kvSet } from '../core/db.js';
+import { hub } from '../core/hub.js';
+import { logger } from '../core/log.js';
+import { getSettings } from '../core/settings.js';
+import { redact } from '../core/vault.js';
+import { AbortError, errMsg, isAbort, now, truncate } from '../core/util.js';
+import { llm, NoProviderError } from '../llm/router.js';
+import type { Part, ToolCall } from '../llm/types.js';
+import { cancelApprovalsForTask, getApproval, saveApproval, type ApprovalRecord } from '../store/approvals.js';
+import { addMessage, StreamingMessage, updateActivity, startActivity, getActivity } from '../store/messages.js';
+import { audit, rules } from '../store/misc.js';
+import { addStep, dueSleepers, getTask, holdStatus, liveTasks, markRunning, nextWakeAt, saveTask, type TaskRecord } from '../store/tasks.js';
+import { authorize } from './permissions.js';
+import { dynamicContext, systemPrompt } from './prompts.js';
+import { getTool, permittedFor, specs, toolsFor, type Args, type ToolContext, type ToolDef, type ToolResult } from './tools.js';
+
+const log = logger('runner');
+const MAX_ITERATIONS_FOREGROUND = 24;
+const MAX_ITERATIONS_BACKGROUND = 120;
+const COMPACT_AT_CHARS = 160_000;
+
+type StepOutcome = 'done' | 'suspend' | 'complete';
+
+const TERMINAL: TaskStatus[] = ['done', 'failed', 'cancelled'];
+/** A chat reply cut off by a restart is picked up again only if it was moving this recently. */
+const RESUME_REPLY_WITHIN_MS = 10 * 60_000;
+
+class PausedError extends Error {
+  constructor() {
+    super('Paused');
+    this.name = 'PausedError';
+  }
+}
+
+export class Runner {
+  private running = new Map<string, AbortController>();
+  private queue: string[] = [];
+  private globalPaused = kvGet<boolean>('daemon.paused', false);
+  private wakeTimer: NodeJS.Timeout | null = null;
+  /** Abort reasons, so the catch block knows what happened. */
+  private abortReason = new Map<string, 'cancel' | 'pause' | 'global'>();
+
+  // ─── lifecycle ────────────────────────────────────────────────────────────
+
+  start() {
+    // Tasks interrupted mid-run by a restart are resumed from their saved state.
+    for (const t of liveTasks()) {
+      if (t.status === 'running' && t.foreground && now() - t.updatedAt > RESUME_REPLY_WITHIN_MS) {
+        // Resuming it now would act on a request the user may have moved on from.
+        const text = 'Bearo restarted in the middle of this reply, so I stopped there. Send the message again if you still want it.';
+        addMessage({ role: 'assistant', text, profileIds: t.profileIds, source: t.replyChannel === 'telegram' ? 'telegram' : 'app', chatId: t.chatId });
+        this.finish(t, 'failed', text);
+        continue;
+      }
+      if (t.status === 'running') {
+        t.status = 'queued';
+        saveTask(t, { silent: true });
+      }
+      if (t.status === 'queued') this.queue.push(t.id);
+    }
+    this.scheduleWake();
+    this.pump();
+  }
+
+  get paused() {
+    return this.globalPaused;
+  }
+
+  isRunning(taskId: string) {
+    return this.running.has(taskId);
+  }
+
+  activeCount() {
+    return this.running.size;
+  }
+
+  backgroundRunning() {
+    let n = 0;
+    for (const id of this.running.keys()) if (!getTask(id)?.foreground) n++;
+    return n;
+  }
+
+  foregroundBusy() {
+    for (const id of this.running.keys()) if (getTask(id)?.foreground) return true;
+    return false;
+  }
+
+  setGlobalPaused(paused: boolean) {
+    this.globalPaused = paused;
+    kvSet('daemon.paused', paused);
+    if (paused) {
+      for (const [id, ac] of this.running) {
+        this.abortReason.set(id, 'global');
+        ac.abort(new AbortError('Paused'));
+      }
+      hub.notice({ level: 'warning', title: 'Bearo is paused', body: 'All background work is halted until you resume.' });
+    } else {
+      for (const t of liveTasks()) if (t.status === 'queued') this.enqueue(t.id);
+      hub.notice({ level: 'success', title: 'Bearo resumed' });
+    }
+    hub.emit('status.dirty');
+  }
+
+  stopAll() {
+    for (const t of liveTasks()) this.cancel(t.id, 'Stopped by kill switch');
+    hub.emit('status.dirty');
+  }
+
+  enqueue(taskId: string) {
+    if (!this.queue.includes(taskId) && !this.running.has(taskId)) this.queue.push(taskId);
+    this.pump();
+  }
+
+  private pump() {
+    if (this.globalPaused) return;
+    const max = getSettings().maxConcurrentTasks;
+    const remaining: string[] = [];
+    for (const id of this.queue) {
+      const t = getTask(id);
+      if (!t || TERMINAL.includes(t.status) || this.running.has(id)) continue;
+      if (t.foreground || this.backgroundRunning() < max) void this.run(id);
+      else remaining.push(id);
+    }
+    this.queue = remaining;
+  }
+
+  // ─── controls ─────────────────────────────────────────────────────────────
+
+  cancel(taskId: string, reason = 'Cancelled') {
+    const t = getTask(taskId);
+    if (!t || TERMINAL.includes(t.status)) return t;
+    const ac = this.running.get(taskId);
+    if (ac) {
+      this.abortReason.set(taskId, 'cancel');
+      holdStatus(taskId, 'cancelled');
+      ac.abort(new AbortError(reason));
+    }
+    this.queue = this.queue.filter((x) => x !== taskId);
+    t.status = 'cancelled';
+    t.summary = t.summary ?? reason;
+    t.wakeAt = null;
+    t.state.waiting = null;
+    saveTask(t);
+    addStep(taskId, 'info', reason);
+    cancelApprovalsForTask(taskId);
+    hub.emit('task.cancelled', t);
+    hub.emit('status.dirty');
+    return getTask(taskId);
+  }
+
+  pause(taskId: string) {
+    const t = getTask(taskId);
+    if (!t || TERMINAL.includes(t.status)) return t;
+    const ac = this.running.get(taskId);
+    if (ac) {
+      this.abortReason.set(taskId, 'pause');
+      holdStatus(taskId, 'paused');
+      ac.abort(new AbortError('Paused'));
+    }
+    this.queue = this.queue.filter((x) => x !== taskId);
+    t.status = 'paused';
+    saveTask(t);
+    addStep(taskId, 'info', 'Paused by you');
+    hub.emit('status.dirty');
+    return getTask(taskId);
+  }
+
+  resume(taskId: string) {
+    const t = getTask(taskId);
+    if (!t || t.status !== 'paused') return t;
+    holdStatus(taskId, null);
+    const w = t.state.waiting;
+    if (w && !t.state.resolution) {
+      t.status = w.type === 'approval' ? 'waiting_approval' : 'waiting_human';
+      saveTask(t);
+    } else if (t.wakeAt && t.wakeAt > now()) {
+      t.status = 'sleeping';
+      saveTask(t);
+      this.scheduleWake();
+    } else {
+      t.status = 'queued';
+      saveTask(t);
+      this.enqueue(taskId);
+    }
+    addStep(taskId, 'info', 'Resumed');
+    hub.emit('status.dirty');
+    return getTask(taskId);
+  }
+
+  /** Wake a sleeping task now (e.g. an event it was waiting on happened). */
+  wake(taskId: string, reason: string) {
+    const t = getTask(taskId);
+    if (!t || t.status !== 'sleeping') return;
+    t.state.messages.push({ role: 'user', content: `⏰ Woke up early (${reason}). Current time: ${new Date().toLocaleString()}. Continue the task.` });
+    t.status = 'queued';
+    t.wakeAt = null;
+    saveTask(t);
+    addStep(taskId, 'wake', `Woke up: ${reason}`);
+    this.enqueue(taskId);
+  }
+
+  scheduleWake() {
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    const next = nextWakeAt();
+    if (next == null) return;
+    const delay = Math.max(250, Math.min(next - now(), 2 ** 31 - 1));
+    this.wakeTimer = setTimeout(() => this.wakeDue(), delay);
+  }
+
+  private wakeDue() {
+    for (const t of dueSleepers()) {
+      t.state.messages.push({
+        role: 'user',
+        content: `⏰ Scheduled wake-up. Current time: ${new Date().toLocaleString()}. Continue the task from where you left off.`,
+      });
+      t.status = 'queued';
+      t.wakeAt = null;
+      saveTask(t);
+      addStep(t.id, 'wake', 'Woke up on schedule');
+      this.enqueue(t.id);
+    }
+    this.scheduleWake();
+  }
+
+  // ─── resolutions (approval / human reply / takeover) ──────────────────────
+
+  decideApproval(id: string, decision: 'approve' | 'reject', via: 'app' | 'telegram', edited?: Record<string, unknown>, note?: string): ApprovalRecord | null {
+    const a = getApproval(id);
+    if (!a || a.status !== 'pending') return a;
+    const tool = getTool(a.tool);
+    a.status = decision === 'approve' ? 'approved' : 'rejected';
+    a.decidedAt = now();
+    a.decidedVia = via;
+    a.note = note ?? null;
+    if (decision === 'approve' && edited) {
+      const allowed: Record<string, unknown> = {};
+      for (const k of a.editableFields) if (k in edited) allowed[k] = edited[k];
+      a.payload = { ...a.payload, ...allowed };
+      a.args = applyEdits(tool, a.args, a.payload, a.editableFields);
+    }
+    saveApproval(a);
+    hub.emit('approval.decided', a);
+
+    const t = a.taskId ? getTask(a.taskId) : null;
+    if (t && t.state.waiting?.type === 'approval' && t.state.waiting.approvalId === a.id) {
+      t.state.resolution = { type: 'approval', approved: decision === 'approve', args: a.args, note: note ?? null };
+      if (t.status !== 'paused' && !TERMINAL.includes(t.status)) {
+        t.status = 'queued';
+        saveTask(t);
+        this.enqueue(t.id);
+      } else saveTask(t);
+    }
+    hub.emit('status.dirty');
+    return a;
+  }
+
+  replyToTask(taskId: string, text: string): boolean {
+    const t = getTask(taskId);
+    if (!t || t.state.waiting?.type !== 'human') return false;
+    t.state.resolution = { type: 'human', text };
+    addStep(taskId, 'message', `You replied: ${truncate(text, 140)}`);
+    if (t.status !== 'paused') {
+      t.status = 'queued';
+      saveTask(t);
+      this.enqueue(taskId);
+    } else saveTask(t);
+    hub.emit('status.dirty');
+    return true;
+  }
+
+  takeoverReleased(sessionId: string, info: { url: string; title: string }) {
+    for (const t of liveTasks()) {
+      const w = t.state.waiting;
+      if (w?.type === 'takeover' && w.sessionId === sessionId) {
+        t.state.resolution = { type: 'takeover', text: `The user returned control of the browser. Current page: ${info.title} — ${info.url}` };
+        addStep(t.id, 'browser', 'You returned control of the browser');
+        if (t.status !== 'paused') {
+          t.status = 'queued';
+          saveTask(t);
+          this.enqueue(t.id);
+        } else saveTask(t);
+      }
+    }
+    hub.emit('status.dirty');
+  }
+
+  // ─── the loop ─────────────────────────────────────────────────────────────
+
+  async run(taskId: string): Promise<void> {
+    if (this.running.has(taskId)) return;
+    const ac = new AbortController();
+    this.running.set(taskId, ac);
+    markRunning(taskId, true);
+    const task = getTask(taskId);
+    /** The reply being streamed into the chat right now, if any. */
+    let stream: StreamingMessage | null = null;
+    try {
+      if (!task || TERMINAL.includes(task.status)) return;
+      if (task.state.waiting && !task.state.resolution) return; // still waiting on a human
+      task.status = 'running';
+      task.wakeAt = null;
+      saveTask(task);
+      hub.emit('status.dirty');
+
+      if (task.state.waiting && task.state.resolution) {
+        const r = await this.applyResolution(task, ac.signal);
+        if (r !== 'done') return;
+      }
+
+      const maxIter = task.foreground ? MAX_ITERATIONS_FOREGROUND : MAX_ITERATIONS_BACKGROUND;
+      while (true) {
+        if (ac.signal.aborted) throw new AbortError();
+        if (this.globalPaused) throw new PausedError();
+
+        if (task.state.pending) {
+          const r = await this.processPending(task, ac.signal);
+          if (r !== 'done') return;
+        }
+
+        if (task.state.iterations >= maxIter) {
+          this.finish(task, 'failed', `Stopped after ${maxIter} steps without finishing.`);
+          return;
+        }
+        task.state.iterations++;
+        await this.compact(task, ac.signal);
+
+        const tools = toolsFor(task);
+        const live = task.foreground ? new StreamingMessage(task.profileIds, null, task.replyChannel === 'telegram' ? 'telegram' : 'app', task.chatId) : null;
+        stream = live;
+        const lastUser = [...task.state.messages].reverse().find((m) => m.role === 'user');
+        const query = `${task.goal}\n${typeof lastUser?.content === 'string' ? lastUser.content : ''}`.slice(0, 2000);
+        const result = await llm.chat({
+          system: systemPrompt(task),
+          systemDynamic: await dynamicContext(task, query),
+          messages: task.state.messages,
+          tools: specs(tools),
+          signal: ac.signal,
+          onText: live ? (d) => live.delta(d) : undefined,
+        });
+        const text = result.text.trim();
+        stream?.finish(result.text);
+        stream = null;
+        task.state.messages.push({ role: 'assistant', content: result.text, toolCalls: result.toolCalls.length ? result.toolCalls : undefined });
+        if (text && !task.foreground) addStep(task.id, 'thought', truncate(text, 600));
+
+        if (!result.toolCalls.length) {
+          if (!task.foreground && task.origin !== 'heartbeat' && text) this.postTaskMessage(task, text);
+          this.finish(task, 'done', truncate(text, 400) || 'Done');
+          return;
+        }
+        task.state.pending = { calls: result.toolCalls, index: 0 };
+        saveTask(task, { silent: true });
+      }
+    } catch (e) {
+      // Otherwise a half-written reply stays "typing" in the chat and the chat stays busy.
+      stream?.discard();
+      const t = getTask(taskId);
+      if (!t) return;
+      const reason = this.abortReason.get(taskId);
+      if (e instanceof PausedError || reason === 'global') {
+        if (!TERMINAL.includes(t.status) && t.status !== 'paused') {
+          t.status = t.state.waiting && !t.state.resolution ? (t.state.waiting.type === 'approval' ? 'waiting_approval' : 'waiting_human') : 'queued';
+          saveTask(t);
+        }
+      } else if (reason === 'cancel' || reason === 'pause' || TERMINAL.includes(t.status) || t.status === 'paused') {
+        // cancel()/pause() already set the status.
+      } else {
+        // Anything else, including an abort nobody asked for, must not leave the task "running" forever.
+        log.error(`task ${taskId} failed`, e);
+        const msg = e instanceof NoProviderError ? e.message : `Something went wrong: ${errMsg(e)}`;
+        if (t.foreground) addMessage({ role: 'assistant', text: msg, profileIds: t.profileIds, source: t.replyChannel === 'telegram' ? 'telegram' : 'app', chatId: t.chatId });
+        else hub.notice({ level: 'warning', title: `Task failed: ${t.title}`, body: truncate(errMsg(e), 200), taskId: t.id });
+        this.finish(t, 'failed', truncate(msg, 400), errMsg(e));
+      }
+    } finally {
+      this.running.delete(taskId);
+      markRunning(taskId, false);
+      this.abortReason.delete(taskId);
+      // The loop's own copy of the task is gone, so nothing can overwrite a Stop or Pause any more.
+      holdStatus(taskId, null);
+      // Paused and resumed while this loop was still finishing a tool: resume() couldn't queue it then.
+      if (getTask(taskId)?.status === 'queued' && !this.queue.includes(taskId)) this.queue.push(taskId);
+      hub.emit('status.dirty');
+      this.pump();
+    }
+  }
+
+  private finish(task: TaskRecord, status: 'done' | 'failed', summary: string, error?: string) {
+    task.status = status;
+    task.summary = summary;
+    task.error = error ?? null;
+    task.state.pending = null;
+    task.state.waiting = null;
+    task.state.resolution = undefined;
+    saveTask(task);
+    addStep(task.id, status === 'done' ? 'info' : 'error', status === 'done' ? 'Finished' : summary);
+    hub.emit('task.finished', task);
+  }
+
+  private postTaskMessage(task: TaskRecord, text: string) {
+    addMessage({
+      role: 'assistant',
+      text,
+      profileIds: task.profileIds,
+      taskId: task.id,
+      source: task.replyChannel === 'telegram' ? 'telegram' : 'task',
+      chatId: task.chatId,
+    });
+  }
+
+  private async processPending(task: TaskRecord, signal: AbortSignal): Promise<StepOutcome> {
+    const p = task.state.pending!;
+    while (p.index < p.calls.length) {
+      if (signal.aborted) throw new AbortError();
+      if (this.globalPaused) throw new PausedError();
+      const call = p.calls[p.index]!;
+      const r = await this.executeCall(task, call, signal);
+      if (r === 'suspend' || r === 'complete') return r;
+      p.index++;
+      saveTask(task, { silent: true });
+    }
+    task.state.pending = null;
+    saveTask(task, { silent: true });
+    return 'done';
+  }
+
+  /** Remaining calls after a sleep/complete still need a tool_result each. */
+  private skipRemaining(task: TaskRecord, reason: string) {
+    const p = task.state.pending;
+    if (!p) return;
+    for (let i = p.index + 1; i < p.calls.length; i++) {
+      const c = p.calls[i]!;
+      task.state.messages.push({ role: 'tool', toolCallId: c.id, name: c.name, content: `Skipped: ${reason}` });
+    }
+    task.state.pending = null;
+  }
+
+  private ctxFor(task: TaskRecord, activityId: string, signal: AbortSignal, profile: string): ToolContext {
+    return {
+      task,
+      profiles: task.profileIds,
+      profile,
+      signal,
+      activityId,
+      step: (text, kind = 'tool', detail) => addStep(task.id, kind, text, detail),
+      progress: (summary) => updateActivity(activityId, { summary }),
+      setBrowserSession: (id) => {
+        task.browserSessionId = id;
+        saveTask(task);
+        updateActivity(activityId, { browserSessionId: id });
+      },
+    };
+  }
+
+  private profileFor(task: TaskRecord, args: Args): string {
+    const p = typeof args.profile === 'string' ? args.profile : null;
+    if (p && task.profileIds.includes(p)) return p;
+    return task.profileIds[0] ?? getSettings().defaultProfileId;
+  }
+
+  private inChat(tool: ToolDef, task: TaskRecord) {
+    if (tool.inChat === 'foreground') return task.foreground;
+    if (tool.inChat === undefined) return task.foreground;
+    return tool.inChat;
+  }
+
+  private async executeCall(task: TaskRecord, call: ToolCall, signal: AbortSignal): Promise<StepOutcome> {
+    const tool = getTool(call.name);
+    const allowed = tool && toolsFor(task).some((t) => t.name === tool.name);
+    if (!tool || !allowed) {
+      task.state.messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: `Unknown or unavailable tool "${call.name}".`, isError: true });
+      return 'done';
+    }
+    const args = (call.args ?? {}) as Args;
+    if (typeof args.profile === 'string' && !task.profileIds.includes(args.profile)) {
+      task.state.messages.push({
+        role: 'tool',
+        toolCallId: call.id,
+        name: call.name,
+        content: `Profile "${args.profile}" is outside this task's scope (${task.profileIds.join(', ')}). Profile isolation forbids it.`,
+        isError: true,
+      });
+      return 'done';
+    }
+    const profile = this.profileFor(task, args);
+    let title = call.name;
+    try {
+      title = tool.title(args);
+    } catch {
+      /* keep name */
+    }
+    const act = startActivity({
+      taskId: task.id,
+      tool: tool.name,
+      title,
+      input: args,
+      profileId: profile,
+      tier: 1,
+      inChat: this.inChat(tool, task),
+      browserSessionId: tool.group === 'browser' ? task.browserSessionId : null,
+    });
+    const ctx = this.ctxFor(task, act.id, signal, profile);
+
+    let decision;
+    try {
+      decision = await authorize(tool, args, ctx);
+    } catch (e) {
+      updateActivity(act.id, { status: 'error', summary: truncate(errMsg(e), 120) });
+      task.state.messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: errMsg(e), isError: true });
+      return 'done';
+    }
+
+    // Stopped while the permission check was running (it can take a screenshot): don't post an approval card or run.
+    if (signal.aborted) {
+      updateActivity(act.id, { status: 'error', summary: 'Stopped' });
+      throw new AbortError();
+    }
+
+    if (decision.kind === 'approval') {
+      const { createApproval } = await import('../store/approvals.js');
+      const g = decision.gate;
+      const approval = createApproval({
+        taskId: task.id,
+        profileId: g.profileId ?? profile,
+        tool: tool.name,
+        kind: g.kind,
+        title: g.title,
+        summary: g.summary,
+        reason: g.reason,
+        payload: g.payload,
+        editableFields: g.editable,
+        toolCallId: call.id,
+        // A gate may fix the exact arguments the user approves (e.g. the full text of a submission).
+        args: g.args ?? args,
+        activityId: act.id,
+      });
+      updateActivity(act.id, { status: 'waiting_approval', tier: 3, approvalId: approval.id, summary: 'Waiting for your approval' });
+      task.state.waiting = { type: 'approval', approvalId: approval.id, callId: call.id };
+      task.state.resolution = undefined;
+      task.status = 'waiting_approval';
+      saveTask(task);
+      addStep(task.id, 'approval', `Waiting for approval: ${g.title}`, { approvalId: approval.id });
+      hub.notice({ level: 'warning', title: 'Approval needed', body: g.title, taskId: task.id, profileId: profile });
+      hub.emit('status.dirty');
+      return 'suspend';
+    }
+
+    if (decision.kind === 'rule') {
+      rules.touch(decision.rule.id);
+      addStep(task.id, 'info', `Pre-approved by your rule “${decision.rule.name}”`);
+      updateActivity(act.id, { tier: 2 });
+    }
+    const runArgs = decision.kind === 'rule' ? (decision.gate.args ?? args) : args;
+    return this.invoke(task, tool, call, runArgs, act.id, ctx, decision.tier, decision.kind === 'rule' ? decision.rule.id : null, decision.kind === 'rule' ? 'rule' : 'auto');
+  }
+
+  private async invoke(
+    task: TaskRecord,
+    tool: ToolDef,
+    call: ToolCall,
+    args: Args,
+    activityId: string,
+    ctx: ToolContext,
+    tier: 1 | 2 | 3,
+    ruleId: string | null,
+    decision: 'auto' | 'rule' | 'approved',
+  ): Promise<StepOutcome> {
+    let result: ToolResult;
+    // The task's own tool list holds even for an approved or rule-approved call.
+    if (!permittedFor(task, tool.name)) {
+      updateActivity(activityId, { status: 'error', summary: 'Not available to this task' });
+      task.state.messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: `Tool "${tool.name}" isn't available to this task.`, isError: true });
+      return 'done';
+    }
+    updateActivity(activityId, { status: 'running', tier, summary: tier === 3 ? 'Approved — running' : null });
+    try {
+      result = await tool.run(args, ctx);
+    } catch (e) {
+      // Only a real stop (cancel, pause, kill switch) aborts the task. An error that merely says
+      // "aborted" (Chrome's net::ERR_ABORTED, a cancelled fetch) is an ordinary tool error the agent can handle.
+      if (ctx.signal.aborted) {
+        updateActivity(activityId, { status: 'error', summary: 'Stopped' });
+        throw e;
+      }
+      log.warn(`tool ${tool.name} threw`, e);
+      result = { content: `Error: ${errMsg(e)}`, isError: true, summary: truncate(errMsg(e), 100) };
+    }
+    audit({
+      taskId: task.id,
+      profileId: ctx.profile,
+      tool: tool.name,
+      tier,
+      decision: result.isError ? 'error' : decision,
+      ruleId,
+      args,
+      result: typeof result.content === 'string' ? result.content : result.content.map((p) => (p.type === 'text' ? p.text : '[image]')).join('\n'),
+    });
+
+    const c = result.control;
+    if (c?.type === 'wait_human') {
+      updateActivity(activityId, { status: 'waiting_human', summary: result.summary ?? 'Waiting for your reply' });
+      task.state.waiting = { type: 'human', callId: call.id, question: c.question, messageId: c.messageId };
+      task.state.resolution = undefined;
+      task.status = 'waiting_human';
+      saveTask(task);
+      hub.emit('status.dirty');
+      return 'suspend';
+    }
+    if (c?.type === 'wait_takeover') {
+      updateActivity(activityId, { status: 'waiting_human', summary: result.summary ?? 'Waiting for you in the browser' });
+      task.state.waiting = { type: 'takeover', callId: call.id, sessionId: c.sessionId };
+      task.state.resolution = undefined;
+      task.status = 'waiting_human';
+      saveTask(task);
+      addStep(task.id, 'browser', `Handed the browser to you: ${c.reason}`);
+      hub.emit('status.dirty');
+      return 'suspend';
+    }
+
+    task.state.messages.push({
+      role: 'tool',
+      toolCallId: call.id,
+      name: tool.name,
+      content: redactContent(result.content),
+      isError: result.isError,
+    });
+    updateActivity(activityId, {
+      status: result.isError ? 'error' : 'done',
+      summary: result.summary ?? (result.isError ? 'Failed' : null),
+      output: result.data ?? (typeof result.content === 'string' ? truncate(result.content, 4000) : '[content with images]'),
+    });
+    const act = getActivity(activityId);
+    if (tool.group !== 'control' && tool.group !== 'memory') {
+      addStep(task.id, tool.group === 'browser' ? 'browser' : result.isError ? 'error' : 'tool', `${act?.title ?? tool.name}${result.summary ? ` — ${result.summary}` : ''}`);
+    }
+
+    if (c?.type === 'sleep') {
+      this.skipRemaining(task, 'task went to sleep');
+      task.status = 'sleeping';
+      task.wakeAt = c.wakeAt;
+      saveTask(task);
+      addStep(task.id, 'sleep', `Sleeping until ${new Date(c.wakeAt).toLocaleString()} — ${c.reason}`);
+      this.scheduleWake();
+      hub.emit('status.dirty');
+      return 'suspend';
+    }
+    if (c?.type === 'complete') {
+      this.skipRemaining(task, 'task completed');
+      // Heartbeat tasks speak only through notify_user; everything else reports back in chat.
+      if (!task.foreground && task.origin !== 'heartbeat') this.postTaskMessage(task, c.summary);
+      this.finish(task, 'done', c.summary);
+      return 'complete';
+    }
+    return 'done';
+  }
+
+  private async applyResolution(task: TaskRecord, signal: AbortSignal): Promise<StepOutcome> {
+    const w = task.state.waiting!;
+    const r = task.state.resolution!;
+    const call = task.state.pending?.calls[task.state.pending.index];
+    task.state.waiting = null;
+    task.state.resolution = undefined;
+    if (!call || call.id !== w.callId) {
+      log.warn(`resolution for ${task.id} has no matching pending call`);
+      saveTask(task, { silent: true });
+      return 'done';
+    }
+    let outcome: StepOutcome = 'done';
+    if (w.type === 'approval' && r.type === 'approval') {
+      const approval = getApproval(w.approvalId);
+      const tool = getTool(call.name);
+      if (r.approved && tool && approval) {
+        const profile = approval.profileId ?? this.profileFor(task, approval.args);
+        const actId = approval.activityId ?? startActivity({ taskId: task.id, tool: tool.name, title: tool.title(approval.args) }).id;
+        const ctx = this.ctxFor(task, actId, signal, profile);
+        addStep(task.id, 'approval', `Approved: ${approval.title}`);
+        outcome = await this.invoke(task, tool, call, approval.args, actId, ctx, 3, null, 'approved');
+      } else {
+        const note = r.note ? ` Their note: "${r.note}"` : '';
+        task.state.messages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          name: call.name,
+          content: `The user REJECTED this action. Do not retry it or work around it.${note}`,
+          isError: true,
+        });
+        if (approval?.activityId) updateActivity(approval.activityId, { status: 'rejected', summary: r.note ? `Rejected — ${truncate(r.note, 80)}` : 'Rejected' });
+        audit({ taskId: task.id, profileId: approval?.profileId ?? null, tool: call.name, tier: 3, decision: 'rejected', ruleId: null, args: approval?.args ?? {}, result: r.note ?? null });
+        addStep(task.id, 'approval', `Rejected: ${approval?.title ?? call.name}`);
+      }
+    } else if ((w.type === 'human' || w.type === 'takeover') && (r.type === 'human' || r.type === 'takeover')) {
+      task.state.messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: w.type === 'human' ? `The user replied: ${r.text}` : r.text });
+      const acts = (await import('../store/messages.js')).activitiesForTasks([task.id]);
+      const pending = [...acts].reverse().find((a) => a.status === 'waiting_human');
+      if (pending) updateActivity(pending.id, { status: 'done', summary: w.type === 'human' ? 'You replied' : 'You returned control' });
+    }
+    if (outcome !== 'done') return outcome;
+    if (task.state.pending) task.state.pending.index++;
+    saveTask(task, { silent: true });
+    return 'done';
+  }
+
+  /** Summarize older turns when the context grows too large. */
+  private async compact(task: TaskRecord, signal: AbortSignal) {
+    const msgs = task.state.messages;
+    const size = JSON.stringify(msgs).length;
+    if (size < COMPACT_AT_CHARS || msgs.length < 16) return;
+    let split = -1;
+    for (let i = msgs.length - 12; i > 1; i--) {
+      if (msgs[i]!.role === 'assistant') {
+        split = i;
+        break;
+      }
+    }
+    if (split <= 1) return;
+    const older = msgs.slice(1, split);
+    const transcript = older
+      .map((m) => {
+        if (m.role === 'assistant') return `ASSISTANT: ${m.content}${m.toolCalls?.length ? ` [called ${m.toolCalls.map((t) => t.name).join(', ')}]` : ''}`;
+        const text = typeof m.content === 'string' ? m.content : m.content.map((p) => (p.type === 'text' ? p.text : '[image]')).join(' ');
+        return `${m.role === 'tool' ? `TOOL ${m.name}` : 'USER'}: ${text}`;
+      })
+      .join('\n')
+      .slice(-60_000);
+    let summary = '';
+    try {
+      summary = await llm.text(
+        'Summarize this agent work log so the agent can continue the task. Keep every concrete fact it will need: ids, URLs, order/ticket numbers, names, dates, what was already tried, what was decided, current state. Be dense.',
+        transcript,
+        { signal, maxTokens: 1500 },
+      );
+    } catch (e) {
+      if (signal.aborted) throw e;
+      summary = transcript.slice(-6000);
+    }
+    task.state.messages = [msgs[0]!, { role: 'user', content: `[Summary of earlier progress]\n${summary}` }, ...msgs.slice(split)];
+    addStep(task.id, 'info', 'Compressed earlier context');
+  }
+}
+
+function redactContent(c: string | Part[]): string | Part[] {
+  if (typeof c === 'string') return redact(c);
+  return c.map((p) => (p.type === 'text' ? { ...p, text: redact(p.text) } : p));
+}
+
+function applyEdits(tool: ToolDef | undefined, args: Args, payload: Record<string, unknown>, editable: string[]): Args {
+  if (tool?.applyEdits) return tool.applyEdits(args, payload);
+  const next = { ...args };
+  for (const k of editable) if (k in payload) next[k] = payload[k];
+  return next;
+}
+
+export const runner = new Runner();

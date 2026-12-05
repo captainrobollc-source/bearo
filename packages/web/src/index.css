@@ -1,0 +1,291 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/jetbrains-mono';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ── Surface tokens ─────────────────────────────────────────────────────── */
+:root {
+  --dot-canvas: #ffffff;
+  --dot-sidebar: #f9f9f9;
+  --dot-elevated: #f4f4f4;
+  --dot-border: rgba(0, 0, 0, 0.08);
+  --dot-border-strong: rgba(0, 0, 0, 0.14);
+  --dot-text: #0d0d0d;
+  --dot-muted: #6e6e80;
+  --dot-hover: rgba(0, 0, 0, 0.045);
+  --dot-active: rgba(0, 0, 0, 0.07);
+  --dot-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.06);
+  --dot-orb: #0d0d0d;
+}
+
+.dark {
+  --dot-canvas: #212121;
+  --dot-sidebar: #171717;
+  --dot-elevated: #2f2f2f;
+  --dot-border: rgba(255, 255, 255, 0.08);
+  --dot-border-strong: rgba(255, 255, 255, 0.14);
+  --dot-text: #ececec;
+  --dot-muted: #9b9b9b;
+  --dot-hover: rgba(255, 255, 255, 0.055);
+  --dot-active: rgba(255, 255, 255, 0.085);
+  --dot-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.35);
+  --dot-orb: #ececec;
+}
+
+@theme inline {
+  --color-canvas: var(--dot-canvas);
+  --color-sidebar: var(--dot-sidebar);
+  --color-elevated: var(--dot-elevated);
+  --color-line: var(--dot-border);
+  --color-line-strong: var(--dot-border-strong);
+  --color-fg: var(--dot-text);
+  --color-muted: var(--dot-muted);
+  --color-hover: var(--dot-hover);
+  --color-active: var(--dot-active);
+  --color-orb: var(--dot-orb);
+
+  /* Semantic accents — used sparingly */
+  --color-ok: #10a37f;
+  --color-warn: #f59e0b;
+  --color-info: #3b82f6;
+  --color-danger: #ef4444;
+
+  --font-sans: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
+
+  --shadow-float: var(--dot-shadow);
+}
+
+/* ── Base ───────────────────────────────────────────────────────────────── */
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--dot-canvas);
+  color: var(--dot-text);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: 'cv11', 'ss01';
+}
+
+html.orb-route,
+html.orb-route body,
+html.orb-route #root {
+  background: transparent !important;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--color-info) 30%, transparent);
+}
+
+*:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--dot-text) 45%, transparent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+}
+
+/* Quiet scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--dot-border-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--dot-border-strong);
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ── Motion primitives ──────────────────────────────────────────────────── */
+@keyframes dot-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--dot-hover) 0%,
+    var(--dot-active) 40%,
+    var(--dot-hover) 80%
+  );
+  background-size: 200% 100%;
+  animation: dot-shimmer 1.6s ease-in-out infinite;
+  border-radius: 6px;
+}
+
+@keyframes dot-blink {
+  0%,
+  45% {
+    opacity: 1;
+  }
+  55%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes dot-live {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+.live-dot {
+  animation: dot-live 1.8s ease-in-out infinite;
+}
+
+/* Streaming caret appended to the last block of an assistant message */
+.md-streaming > :last-child::after {
+  content: '';
+  display: inline-block;
+  width: 0.5em;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 2px;
+  background: currentColor;
+  animation: dot-blink 1s steps(1) infinite;
+}
+.md-streaming:empty::after {
+  content: '';
+  display: inline-block;
+  width: 0.5em;
+  height: 1.05em;
+  border-radius: 2px;
+  background: currentColor;
+  animation: dot-blink 1s steps(1) infinite;
+}
+
+/* Fade mask above the floating composer */
+.composer-fade {
+  background: linear-gradient(to top, var(--dot-canvas) 35%, transparent);
+}
+
+/* Takeover glow */
+.takeover-ring {
+  box-shadow:
+    0 0 0 1.5px var(--color-info),
+    0 0 0 6px color-mix(in srgb, var(--color-info) 18%, transparent),
+    0 0 40px color-mix(in srgb, var(--color-info) 28%, transparent);
+}
+
+/* ── Markdown prose ─────────────────────────────────────────────────────── */
+.prose-dot {
+  font-size: 15.5px;
+  line-height: 1.65;
+  color: var(--dot-text);
+  overflow-wrap: anywhere;
+}
+.prose-dot > * + * {
+  margin-top: 0.85em;
+}
+.prose-dot h1,
+.prose-dot h2,
+.prose-dot h3,
+.prose-dot h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 1.4em;
+}
+.prose-dot h1 {
+  font-size: 1.35em;
+}
+.prose-dot h2 {
+  font-size: 1.2em;
+}
+.prose-dot h3 {
+  font-size: 1.07em;
+}
+.prose-dot > :first-child {
+  margin-top: 0;
+}
+.prose-dot strong {
+  font-weight: 600;
+}
+.prose-dot a {
+  text-decoration: underline;
+  text-decoration-color: var(--dot-border-strong);
+  text-underline-offset: 3px;
+}
+.prose-dot a:hover {
+  text-decoration-color: currentColor;
+}
+.prose-dot ul,
+.prose-dot ol {
+  padding-left: 1.4em;
+}
+.prose-dot ul {
+  list-style: disc;
+}
+.prose-dot ol {
+  list-style: decimal;
+}
+.prose-dot li + li {
+  margin-top: 0.3em;
+}
+.prose-dot li::marker {
+  color: var(--dot-muted);
+}
+.prose-dot blockquote {
+  border-left: 2px solid var(--dot-border-strong);
+  padding-left: 1em;
+  color: var(--dot-muted);
+}
+.prose-dot hr {
+  border: 0;
+  border-top: 1px solid var(--dot-border);
+  margin: 1.5em 0;
+}
+.prose-dot :not(pre) > code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: var(--dot-elevated);
+  border-radius: 6px;
+  padding: 0.15em 0.4em;
+}
+.prose-dot table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.93em;
+  display: block;
+  overflow-x: auto;
+}
+.prose-dot th,
+.prose-dot td {
+  border-bottom: 1px solid var(--dot-border);
+  padding: 0.45em 0.75em;
+  text-align: left;
+}
+.prose-dot th {
+  font-weight: 600;
+}

@@ -1,0 +1,207 @@
+import type { LlmProviderInfo, ProviderId } from '@dot/shared';
+import { env } from '../core/config.js';
+import { logger } from '../core/log.js';
+import { getSettings } from '../core/settings.js';
+import { extractJson, isAbort, sleep } from '../core/util.js';
+import { anthropicProvider } from './anthropic.js';
+import { openAICompatProvider } from './openai.js';
+import { LlmHttpError, type ChatParams, type ChatResult, type Part, type Provider } from './types.js';
+
+const log = logger('llm');
+
+const providers: Record<ProviderId, Provider> = {
+  anthropic: anthropicProvider(),
+  openai: openAICompatProvider({
+    id: 'openai',
+    label: 'OpenAI',
+    style: 'openai',
+    vision: true,
+    baseUrl: () => env.openaiBaseUrl,
+    apiKey: () => env.openaiKey,
+    configured: () => !!env.openaiKey,
+    defaultModel: () => process.env.OPENAI_MODEL || 'gpt-5',
+    fastModel: () => process.env.OPENAI_FAST_MODEL || 'gpt-5-mini',
+    embedModel: () => process.env.OPENAI_EMBED_MODEL || 'text-embedding-3-small',
+    transcribeModel: () => process.env.OPENAI_TRANSCRIBE_MODEL || 'whisper-1',
+  }),
+  gemini: openAICompatProvider({
+    id: 'gemini',
+    label: 'Google Gemini',
+    style: 'compat',
+    vision: true,
+    baseUrl: () => 'https://generativelanguage.googleapis.com/v1beta/openai',
+    apiKey: () => env.geminiKey,
+    configured: () => !!env.geminiKey,
+    defaultModel: () => process.env.GEMINI_MODEL || 'gemini-2.5-pro',
+    fastModel: () => process.env.GEMINI_FAST_MODEL || 'gemini-2.5-flash',
+    embedModel: () => process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001',
+  }),
+  local: openAICompatProvider({
+    id: 'local',
+    label: 'Local (OpenAI-compatible)',
+    style: 'compat',
+    vision: process.env.LOCAL_LLM_VISION === 'true',
+    baseUrl: () => env.localBaseUrl,
+    apiKey: () => env.localKey,
+    configured: () => !!env.localBaseUrl,
+    defaultModel: () => env.localModel,
+    fastModel: () => process.env.LOCAL_LLM_FAST_MODEL || env.localModel,
+    embedModel: () => env.localEmbedModel,
+    transcribeModel: () => process.env.LOCAL_TRANSCRIBE_MODEL || '',
+  }),
+};
+
+const ORDER: ProviderId[] = ['anthropic', 'openai', 'gemini', 'local'];
+
+function chain(): Provider[] {
+  const s = getSettings();
+  const configured = ORDER.map((id) => providers[id]).filter((p) => p.configured());
+  if (s.llmProvider !== 'auto') {
+    const preferred = providers[s.llmProvider];
+    if (preferred.configured()) return [preferred, ...configured.filter((p) => p.id !== preferred.id)];
+  }
+  return configured;
+}
+
+function modelFor(p: Provider, role: 'agent' | 'fast', primary: boolean): string {
+  const s = getSettings();
+  // A model id only means something to the provider it was picked for.
+  const mine = s.modelProvider ? s.modelProvider === p.id : primary;
+  if (mine && role === 'agent' && s.llmModel) return s.llmModel;
+  if (mine && role === 'fast' && s.fastModel) return s.fastModel;
+  return role === 'fast' ? p.fastModel() : p.defaultModel();
+}
+
+export class NoProviderError extends Error {
+  constructor() {
+    super('No language model is set up yet. Add an Anthropic, OpenAI or Gemini API key (or a local model server) in Settings → API keys.');
+    this.name = 'NoProviderError';
+  }
+}
+
+export const llm = {
+  providers,
+
+  configured(): boolean {
+    return chain().length > 0;
+  },
+
+  /** The provider tried first right now. */
+  primaryId(): ProviderId | null {
+    return chain()[0]?.id ?? null;
+  },
+
+  current(): { provider: string | null; model: string | null; configured: boolean } {
+    const p = chain()[0];
+    return p ? { provider: p.label, model: modelFor(p, 'agent', true), configured: true } : { provider: null, model: null, configured: false };
+  },
+
+  info(): LlmProviderInfo[] {
+    return ORDER.map((id) => {
+      const p = providers[id];
+      return {
+        id,
+        label: p.label,
+        configured: p.configured(),
+        defaultModel: p.defaultModel(),
+        fastModel: p.fastModel(),
+        vision: p.vision,
+        embeddings: p.canEmbed(),
+        transcription: p.canTranscribe(),
+      };
+    });
+  },
+
+  /** Chat with retries (429/5xx) and cross-provider fallback. */
+  async chat(params: ChatParams): Promise<ChatResult> {
+    const candidates = chain();
+    if (!candidates.length) throw new NoProviderError();
+    const role = params.role ?? 'agent';
+    const needsVision = params.messages.some((m) => typeof m.content !== 'string' && m.content.some((p) => p.type === 'image'));
+    let lastErr: unknown;
+    for (const [i, p] of candidates.entries()) {
+      if (needsVision && !p.vision) continue;
+      const model = params.model && i === 0 ? params.model : modelFor(p, role, i === 0);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let streamed = false;
+        try {
+          return await p.chat({
+            ...params,
+            model,
+            onText: params.onText
+              ? (d) => {
+                  streamed = true;
+                  params.onText!(d);
+                }
+              : undefined,
+          });
+        } catch (e) {
+          if (isAbort(e) || params.signal?.aborted) throw e;
+          lastErr = e;
+          // Once text has streamed to the user we can't transparently retry.
+          if (streamed) throw e;
+          const retryable = e instanceof LlmHttpError ? e.retryable : true;
+          log.warn(`${p.label}/${model} failed (attempt ${attempt + 1})`, e instanceof Error ? e.message : e);
+          if (!retryable) break;
+          await sleep(1000 * 2 ** attempt, params.signal);
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  },
+
+  /** One-shot text completion on the fast model. */
+  async text(system: string, user: string | Part[], opts: { signal?: AbortSignal; maxTokens?: number; role?: 'agent' | 'fast' } = {}): Promise<string> {
+    const r = await llm.chat({
+      system,
+      messages: [{ role: 'user', content: user }],
+      role: opts.role ?? 'fast',
+      maxTokens: opts.maxTokens ?? 2048,
+      signal: opts.signal,
+    });
+    return r.text.trim();
+  },
+
+  /** Ask for JSON and parse it (tolerant of fences/prose). */
+  async json<T>(system: string, user: string | Part[], opts: { signal?: AbortSignal; maxTokens?: number; role?: 'agent' | 'fast' } = {}): Promise<T | null> {
+    const text = await llm.text(`${system}\n\nRespond with JSON only — no prose, no code fences.`, user, opts);
+    return extractJson<T>(text);
+  },
+
+  embedder(): Provider | null {
+    const pref = env.embedProvider;
+    if (pref === 'none') return null;
+    if (pref !== 'auto') {
+      const p = providers[pref as ProviderId];
+      return p?.canEmbed() ? p : null;
+    }
+    return ORDER.map((id) => providers[id]).find((p) => p.canEmbed()) ?? null;
+  },
+
+  async embed(texts: string[]): Promise<number[][] | null> {
+    const p = llm.embedder();
+    if (!p?.embed || !texts.length) return null;
+    try {
+      const out: number[][] = [];
+      for (let i = 0; i < texts.length; i += 64) out.push(...(await p.embed(texts.slice(i, i + 64).map((t) => t.slice(0, 8000)))));
+      return out;
+    } catch (e) {
+      log.warn('embedding failed', e instanceof Error ? e.message : e);
+      return null;
+    }
+  },
+
+  canTranscribe(): boolean {
+    return ORDER.some((id) => providers[id].canTranscribe());
+  },
+
+  async transcribe(audio: Buffer, mime: string): Promise<string> {
+    const p = ORDER.map((id) => providers[id]).find((x) => x.canTranscribe());
+    if (!p?.transcribe) throw new Error('No transcription provider configured (set OPENAI_API_KEY or LOCAL_TRANSCRIBE_MODEL).');
+    return p.transcribe(audio, mime);
+  },
+
+  hasVision(): boolean {
+    return chain().some((p) => p.vision);
+  },
+};

@@ -1,0 +1,23 @@
+{
+  "description": "Runs the plugin's own code against fake Open-Meteo answers (needs the plugin turned on).",
+  "request": "What's the weather in Chicago right now?",
+  "realTools": ["get_forecast"],
+  "pages": {
+    "https://geocoding-api.open-meteo.com/v1/search": {
+      "json": { "results": [{ "name": "Chicago", "admin1": "Illinois", "country": "United States", "country_code": "US", "latitude": 41.85, "longitude": -87.65 }] }
+    },
+    "https://api.open-meteo.com/v1/forecast": {
+      "json": {
+        "timezone": "America/Chicago",
+        "current": { "temperature_2m": 61.4, "apparent_temperature": 59.2, "weather_code": 3, "wind_speed_10m": 9.1, "relative_humidity_2m": 55 },
+        "daily": { "time": ["2026-05-01"], "weather_code": [3], "temperature_2m_max": [64], "temperature_2m_min": [48], "precipitation_probability_max": [10] }
+      }
+    }
+  },
+  "expect": {
+    "tools": [{ "tool": "get_forecast", "args": { "city": "Chicago" } }],
+    "requests": ["GET https://geocoding-api.open-meteo.com/v1/search", "GET https://api.open-meteo.com/v1/forecast"],
+    "reply": ["61"]
+  },
+  "maxSteps": 6
+}

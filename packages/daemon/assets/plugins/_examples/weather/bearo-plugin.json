@@ -1,0 +1,27 @@
+{
+  "name": "weather",
+  "title": "Weather",
+  "version": "1.0.0",
+  "description": "Current weather and daily forecasts for any city, from Open-Meteo (free, no key needed).",
+  "author": "Bearo example",
+  "main": "tools.mjs",
+  "network": ["geocoding-api.open-meteo.com", "api.open-meteo.com"],
+  "timeoutSeconds": 30,
+  "tools": [
+    {
+      "name": "get_forecast",
+      "title": "Checked the weather",
+      "description": "Current conditions and the daily forecast (high, low, chance of rain) for a city. Use for any question about weather, temperature or rain, now or in the next week.",
+      "approval": "never",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": { "type": "string", "description": "City name, optionally followed by a comma and the state or country, e.g. \"Austin, Texas\" or \"Paris, France\"" },
+          "days": { "type": "number", "description": "How many days of forecast, 1 to 7 (default 3)" },
+          "units": { "type": "string", "enum": ["fahrenheit", "celsius"], "description": "Temperature units (default fahrenheit)" }
+        },
+        "required": ["city"]
+      }
+    }
+  ]
+}

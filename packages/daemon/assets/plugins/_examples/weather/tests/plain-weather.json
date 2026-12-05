@@ -1,0 +1,12 @@
+{
+  "description": "A plain weather question gets the forecast without the packing skill.",
+  "request": "Is it going to rain in Austin tomorrow?",
+  "tools": {
+    "get_forecast": "Austin, Texas, United States (fahrenheit)\nNow: 78°F, sunny\nTomorrow: high 84°F, low 66°F, 0% chance of rain"
+  },
+  "expect": {
+    "tools": [{ "tool": "get_forecast", "args": { "city": "Austin" } }],
+    "notReply": ["umbrella"]
+  },
+  "maxSteps": 6
+}

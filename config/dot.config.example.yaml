@@ -1,0 +1,131 @@
+# OPTIONAL. You don't need this file: profiles, accounts, saved logins and MCP servers are
+# set up in the Control Center → Connections (stored in data/workspace.json + your OS keychain).
+# Use it only for advanced options (machine.allowedRoots, browser, dropzone, userName, timezone).
+# Profiles / accounts / mcp below are imported ONCE, on the first start without data/workspace.json.
+
+# Bearo — example configuration
+#
+# Copy to the project root as dot.config.yaml (or point DOT_CONFIG at it) and edit.
+# Secrets are never written here in plain text. Every password or token is a REFERENCE:
+#   env:NAME                    → value of an environment variable (e.g. from .env)
+#   keychain:service/account    → OS keychain (Windows Credential Manager / macOS Keychain / libsecret)
+#   keychain:account            → shorthand for keychain:dot-clone/account
+#   op://vault/item/field       → 1Password CLI (`op read`), needs `op` signed in
+# Store keychain values with:  npm run secret:set -- <name> --profile <profile>
+
+userName: Alex                 # how Bearo addresses you
+# timezone: America/New_York   # defaults to the system timezone
+defaultProfile: personal
+
+# Where uploads, the database, logs and the Chrome profiles live (relative to the project root).
+dataDir: data
+
+# Drop files here (or into a profile subfolder, e.g. ~/DotDropzone/school) to have them
+# read, summarized, indexed and scanned for due dates. Processed files move to .processed/.
+dropzone: ~/DotDropzone
+
+# Files and shell: Bearo may read inside these folders; every write, delete or command
+# still needs your approval (Tier 3). Set shell: false to remove the terminal tool entirely.
+machine:
+  allowedRoots: [~/Documents, ~/Downloads, ~/Desktop]
+  shell: true
+
+browser:
+  channel: chrome              # chrome | msedge | chromium (uses your installed browser)
+  # executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe"
+  width: 1280
+  height: 820
+
+# ─── Profiles ────────────────────────────────────────────────────────────────
+# Each profile is an isolation boundary: its accounts, secrets, memory, documents and
+# Chrome profile are only visible to tasks scoped to it. A single request spans more
+# than one profile only when you name them together ("compare my School and Work calendars").
+
+profiles:
+  - id: personal
+    name: Personal
+    description: Personal life — family, errands, shopping, bills, travel, health
+    accounts:
+      - id: personal-gmail
+        type: gmail                      # Gmail API (OAuth, see README → Google)
+        email: alex@gmail.com
+        signature: "— Alex"
+        tone: warm and brief
+      - id: personal-gcal
+        type: gcal                       # Google Calendar (same OAuth grant as Gmail)
+        email: alex@gmail.com
+        calendars: [primary]
+      - id: icloud-cal
+        type: caldav                     # iCloud / Fastmail / Nextcloud … via CalDAV
+        serverUrl: https://caldav.icloud.com
+        username: alex@icloud.com
+        password: keychain:dot-clone/personal.icloud   # an app-specific password
+        # calendars: [Home, Family]      # display names; omit for all
+    # Named secrets the browser may type into login fields. The model only ever sees the
+    # NAME; the value is injected straight into the page. On the listed domains it fills
+    # automatically, anywhere else it asks you first.
+    secrets:
+      amazon_password:
+        ref: keychain:dot-clone/personal.amazon_password
+        domains: [amazon.com]
+      comcast_password:
+        ref: op://Personal/Xfinity/password
+        domains: [xfinity.com, comcast.net]
+
+  - id: school
+    name: School
+    description: University coursework, Canvas, professors, TAs, financial aid
+    accounts:
+      - id: school-mail
+        type: gmail                      # Google Workspace school account
+        email: alex.r@university.edu
+        signature: "Alex Rivera\nB.S. Computer Science, 2027"
+        tone: polite and concise
+      - id: school-cal
+        type: gcal
+        email: alex.r@university.edu
+      - id: canvas
+        type: canvas                     # Canvas LMS REST API (Playwright fallback if no token)
+        baseUrl: https://university.instructure.com
+        token: keychain:dot-clone/school.canvas_token
+    secrets:
+      sso_password:
+        ref: keychain:dot-clone/school.sso_password
+        domains: [university.edu, instructure.com]
+
+  - id: work
+    name: Work
+    description: Part-time job — shifts, manager, payroll, coworkers
+    accounts:
+      - id: work-mail
+        type: imap                       # any IMAP/SMTP provider (Fastmail, Outlook app password, Proton Bridge…)
+        email: alex@company.com
+        imap: { host: imap.fastmail.com, port: 993, secure: true }
+        smtp: { host: smtp.fastmail.com, port: 465, secure: true }
+        username: alex@company.com
+        password: env:WORK_MAIL_PASSWORD
+      - id: work-cal
+        type: caldav
+        serverUrl: https://caldav.fastmail.com/dav/
+        username: alex@company.com
+        password: env:WORK_MAIL_PASSWORD
+    # Optional: use a specific Chrome user-data dir for this profile instead of data/browser-profiles/work
+    # browser:
+    #   userDataDir: ~/DotChrome/work
+
+# ─── MCP servers ─────────────────────────────────────────────────────────────
+# Tools from these servers appear to the agent as mcp__<name>__<tool>.
+# Tools marked readOnlyHint run automatically; everything else is Tier 3 unless overridden.
+mcp:
+  servers:
+    - name: notes
+      enabled: false                     # flip to true after setting the folder below
+      command: npx                       # stdio transport (args are passed as-is: use full paths)
+      args: ["-y", "@modelcontextprotocol/server-filesystem", "C:/Users/you/Documents/Notes"]
+      defaultTier: 3
+      toolTiers: { read_file: 1, list_directory: 1, search_files: 1 }
+    # - name: linear                     # streamable HTTP transport
+    #   url: https://mcp.linear.app/mcp
+    #   headers:
+    #     Authorization: env:LINEAR_AUTH_HEADER   # header values are secret references too
+    #   profiles: [work]                 # only offered to tasks scoped to these profiles

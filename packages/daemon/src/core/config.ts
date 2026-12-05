@@ -1,0 +1,302 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import YAML from 'yaml';
+
+/** Repo root (works from src/ under tsx and from dist/ after build). */
+export const ROOT = path.resolve(fileURLToPath(new URL('../../../../', import.meta.url)));
+export const VERSION = '0.1.0';
+
+const envFile = process.env.DOT_ENV_FILE || path.join(ROOT, '.env');
+if (fs.existsSync(envFile)) {
+  try {
+    process.loadEnvFile(envFile);
+  } catch (e) {
+    console.error(`Could not load ${envFile}:`, e);
+  }
+}
+
+export function expandHome(p: string): string {
+  if (!p) return p;
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+const resolvePath = (p: string, base = ROOT) => path.resolve(base, expandHome(p));
+
+// ─── Config shapes (dot.config.yaml) ────────────────────────────────────────
+
+export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive';
+
+export interface AccountConfig {
+  id: string;
+  type: AccountType;
+  label?: string;
+  /** gmail/gcal/gdrive: the Google account; imap: From address. */
+  email?: string;
+  /** Mail tone/signature used when drafting from this account. */
+  signature?: string;
+  tone?: string;
+  /** imap/smtp */
+  imap?: { host: string; port?: number; secure?: boolean };
+  smtp?: { host: string; port?: number; secure?: boolean };
+  username?: string;
+  /** Secret reference: env:NAME | keychain:service/account | op://vault/item/field */
+  password?: string;
+  /** gcal: calendar ids to watch (default ["primary"]); caldav: calendar display names (default all). */
+  calendars?: string[];
+  /** caldav server, e.g. https://caldav.icloud.com */
+  serverUrl?: string;
+  /** canvas */
+  baseUrl?: string;
+  token?: string;
+  enabled?: boolean;
+}
+
+export interface SecretConfig {
+  /** env:NAME | keychain:service/account | op://vault/item/field */
+  ref: string;
+  /** Username or email that goes with this password (plain text, or an op:// reference). */
+  username?: string;
+  /** Hostnames where the browser may auto-fill this secret without approval. */
+  domains?: string[];
+}
+
+export interface ProfileConfig {
+  id: string;
+  name: string;
+  color?: string;
+  description?: string;
+  accounts?: AccountConfig[];
+  /** Secret name -> reference. Names are shown to the agent; values never are. */
+  secrets?: Record<string, string | SecretConfig>;
+  browser?: { userDataDir?: string; startUrl?: string };
+}
+
+export interface McpServerConfig {
+  name: string;
+  /** stdio transport */
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  /** streamable HTTP transport */
+  url?: string;
+  headers?: Record<string, string>;
+  /** Restrict to these profiles (omit = all). */
+  profiles?: string[];
+  /** Tier for tools without readOnlyHint (default 3). */
+  defaultTier?: 1 | 3;
+  /** Per-tool overrides. */
+  toolTiers?: Record<string, 1 | 3>;
+  enabled?: boolean;
+}
+
+export interface DotConfig {
+  defaultProfile: string;
+  dataDir: string;
+  dropzone: string;
+  profiles: ProfileConfig[];
+  mcp: { servers: McpServerConfig[] };
+  machine: { allowedRoots: string[]; shell: boolean };
+  browser: {
+    channel: 'chrome' | 'msedge' | 'chromium';
+    executablePath?: string;
+    width: number;
+    height: number;
+  };
+  userName: string;
+  timezone: string;
+}
+
+export const PALETTE = ['#10A37F', '#3B82F6', '#A855F7', '#F59E0B', '#EC4899', '#14B8A6'];
+
+/**
+ * Profiles, accounts, saved logins and MCP servers are managed from the Control Center and
+ * stored in data/workspace.json (secrets themselves live in the OS keychain). On first run
+ * anything defined in dot.config.yaml is imported once; after that the app is the source of truth.
+ */
+interface WorkspaceFile {
+  version: 1;
+  defaultProfile: string;
+  profiles: ProfileConfig[];
+  mcpServers: McpServerConfig[];
+}
+
+function normalizeProfiles(profiles: ProfileConfig[]) {
+  profiles.forEach((p, i) => {
+    if (!/^[a-z0-9][a-z0-9_-]*$/i.test(p.id)) throw new Error(`Invalid profile id "${p.id}"`);
+    p.color ??= PALETTE[i % PALETTE.length];
+    p.accounts ??= [];
+    p.secrets ??= {};
+  });
+  const ids = new Set<string>();
+  for (const p of profiles)
+    for (const a of p.accounts ?? []) {
+      if (ids.has(a.id)) throw new Error(`Duplicate account id "${a.id}"`);
+      ids.add(a.id);
+    }
+}
+
+function loadConfig(): { config: DotConfig; path: string; exists: boolean; workspacePath: string; imported: boolean } {
+  const cfgPath = resolvePath(process.env.DOT_CONFIG || 'dot.config.yaml');
+  let raw: Partial<DotConfig> & { profiles?: ProfileConfig[] } = {};
+  const exists = fs.existsSync(cfgPath);
+  if (exists) {
+    raw = (YAML.parse(fs.readFileSync(cfgPath, 'utf8')) ?? {}) as typeof raw;
+  }
+  const dataDir = resolvePath(process.env.DOT_DATA_DIR || raw.dataDir || 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const workspacePath = path.join(dataDir, 'workspace.json');
+  let ws: WorkspaceFile | null = null;
+  if (fs.existsSync(workspacePath)) {
+    ws = JSON.parse(fs.readFileSync(workspacePath, 'utf8')) as WorkspaceFile;
+  }
+  const imported = !ws;
+  if (!ws) {
+    const profiles: ProfileConfig[] =
+      raw.profiles && raw.profiles.length ? raw.profiles : [{ id: 'personal', name: 'Personal', accounts: [], secrets: {} }];
+    ws = {
+      version: 1,
+      defaultProfile: raw.defaultProfile && profiles.some((p) => p.id === raw.defaultProfile) ? raw.defaultProfile : profiles[0]!.id,
+      profiles,
+      mcpServers: raw.mcp?.servers ?? [],
+    };
+  }
+  if (!ws.profiles?.length) ws.profiles = [{ id: 'personal', name: 'Personal', accounts: [], secrets: {} }];
+  normalizeProfiles(ws.profiles);
+
+  const config: DotConfig = {
+    defaultProfile: ws.profiles.some((p) => p.id === ws.defaultProfile) ? ws.defaultProfile : ws.profiles[0]!.id,
+    dataDir,
+    dropzone: resolvePath(process.env.DOT_DROPZONE || raw.dropzone || path.join(os.homedir(), 'DotDropzone')),
+    profiles: ws.profiles,
+    mcp: { servers: ws.mcpServers ?? [] },
+    machine: {
+      allowedRoots: (raw.machine?.allowedRoots ?? ['~/Documents', '~/Downloads', '~/Desktop']).map((r) => resolvePath(r)),
+      shell: raw.machine?.shell ?? true,
+    },
+    browser: {
+      channel: raw.browser?.channel ?? 'chrome',
+      executablePath: raw.browser?.executablePath,
+      width: raw.browser?.width ?? 1280,
+      height: raw.browser?.height ?? 820,
+    },
+    userName: raw.userName ?? process.env.DOT_USER_NAME ?? os.userInfo().username,
+    timezone: raw.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+  };
+  return { config, path: cfgPath, exists, workspacePath, imported };
+}
+
+const loaded = loadConfig();
+export const config = loaded.config;
+export const configPath = loaded.path;
+export const configExists = loaded.exists;
+export const workspacePath = loaded.workspacePath;
+/** True when this boot created data/workspace.json (from dot.config.yaml or defaults). */
+export const workspaceImported = loaded.imported;
+
+/** Persist profiles / accounts / logins / MCP servers (atomic write). */
+export function saveWorkspace() {
+  const out: WorkspaceFile = {
+    version: 1,
+    defaultProfile: config.defaultProfile,
+    profiles: config.profiles,
+    mcpServers: config.mcp.servers,
+  };
+  const tmp = `${workspacePath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, workspacePath);
+}
+if (workspaceImported) saveWorkspace();
+
+export const paths = {
+  data: config.dataDir,
+  db: path.join(config.dataDir, 'dot.db'),
+  files: path.join(config.dataDir, 'files'),
+  logs: path.join(config.dataDir, 'logs'),
+  browserProfiles: path.join(config.dataDir, 'browser-profiles'),
+  tmp: path.join(config.dataDir, 'tmp'),
+  token: path.join(config.dataDir, 'session.token'),
+  webDist: path.join(ROOT, 'packages', 'web', 'dist'),
+};
+
+for (const d of [paths.data, paths.files, paths.logs, paths.browserProfiles, paths.tmp, config.dropzone]) {
+  fs.mkdirSync(d, { recursive: true });
+}
+for (const p of config.profiles) fs.mkdirSync(path.join(config.dropzone, p.id), { recursive: true });
+
+/**
+ * Environment-backed settings. Credential fields are getters so keys saved from the
+ * Control Center (applied to process.env at runtime) take effect without a restart.
+ */
+const e = (name: string, fallback = '') => process.env[name] || fallback;
+export const env = {
+  port: Number(process.env.DOT_PORT || 7420),
+  host: process.env.DOT_HOST || '127.0.0.1',
+  publicUrl: () => `http://127.0.0.1:${env.port}`,
+  get anthropicKey() { return e('ANTHROPIC_API_KEY'); },
+  get openaiKey() { return e('OPENAI_API_KEY'); },
+  get openaiBaseUrl() { return e('OPENAI_BASE_URL', 'https://api.openai.com/v1'); },
+  get geminiKey() { return e('GEMINI_API_KEY') || e('GOOGLE_API_KEY'); },
+  get localBaseUrl() { return e('LOCAL_LLM_BASE_URL'); },
+  get localKey() { return e('LOCAL_LLM_API_KEY', 'local'); },
+  get localModel() { return e('LOCAL_LLM_MODEL', 'llama3.1'); },
+  get localEmbedModel() { return e('LOCAL_EMBED_MODEL'); },
+  get llmProvider() { return e('DOT_LLM_PROVIDER', 'auto'); },
+  get llmModel() { return e('DOT_LLM_MODEL'); },
+  get fastModel() { return e('DOT_FAST_MODEL'); },
+  get embedProvider() { return e('DOT_EMBED_PROVIDER', 'auto'); },
+  get googleClientId() { return e('GOOGLE_CLIENT_ID'); },
+  get googleClientSecret() { return e('GOOGLE_CLIENT_SECRET'); },
+  get telegramToken() { return e('TELEGRAM_BOT_TOKEN'); },
+  get telegramChatId() { return e('TELEGRAM_ALLOWED_CHAT_ID'); },
+};
+
+export function getProfile(id: string): ProfileConfig | undefined {
+  return config.profiles.find((p) => p.id === id);
+}
+
+export function profileName(id: string | null | undefined): string {
+  if (!id) return 'Global';
+  return getProfile(id)?.name ?? id;
+}
+
+export function accountsOf(profileIds: string[], type?: AccountType | AccountType[]): Array<AccountConfig & { profileId: string }> {
+  const types = type ? (Array.isArray(type) ? type : [type]) : null;
+  return config.profiles
+    .filter((p) => profileIds.includes(p.id))
+    .flatMap((p) => (p.accounts ?? []).map((a) => ({ ...a, profileId: p.id })))
+    .filter((a) => a.enabled !== false && (!types || types.includes(a.type)));
+}
+
+export function findAccount(id: string): (AccountConfig & { profileId: string }) | undefined {
+  for (const p of config.profiles) {
+    const a = p.accounts?.find((x) => x.id === id);
+    if (a) return { ...a, profileId: p.id };
+  }
+  return undefined;
+}
+
+export function secretConfigs(profileId: string): Record<string, SecretConfig> {
+  const raw = getProfile(profileId)?.secrets ?? {};
+  const out: Record<string, SecretConfig> = {};
+  for (const [k, v] of Object.entries(raw)) out[k] = typeof v === 'string' ? { ref: v } : v;
+  return out;
+}
+
+/**
+ * Profiles a piece of user text explicitly references (by id or display name).
+ * This is the only way a single task may span more than one profile.
+ */
+export function mentionedProfiles(text: string): string[] {
+  const t = text.toLowerCase();
+  return config.profiles
+    .filter((p) => {
+      const names = new Set([p.id.toLowerCase(), p.name.toLowerCase()]);
+      return [...names].some((n) => new RegExp(`(^|[^a-z0-9])[@#]?${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`, 'i').test(t));
+    })
+    .map((p) => p.id);
+}

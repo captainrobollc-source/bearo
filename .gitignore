@@ -1,0 +1,9 @@
+node_modules/
+dist/
+data/
+.env
+.env.local
+dot.config.yaml
+*.log
+.DS_Store
+packages/desktop/node_modules/

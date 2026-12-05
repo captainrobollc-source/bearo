@@ -1,0 +1,31 @@
+{
+  "name": "discord-webhook",
+  "title": "Discord webhook",
+  "version": "1.0.0",
+  "description": "Post messages to one Discord channel through a webhook you create in that server.",
+  "author": "Bearo example",
+  "main": "tools.mjs",
+  "network": ["discord.com"],
+  "secrets": [
+    {
+      "key": "WEBHOOK_URL",
+      "label": "Discord webhook URL",
+      "help": "In Discord: Server Settings → Integrations → Webhooks → New Webhook, pick the channel, then Copy Webhook URL."
+    }
+  ],
+  "tools": [
+    {
+      "name": "post_message",
+      "title": "Posted to Discord",
+      "description": "Post a message to the user's Discord channel (the one the webhook belongs to). Only when the user asks to post or share something there.",
+      "approval": "always",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "message": { "type": "string", "description": "The message, up to 2000 characters. Discord Markdown works." }
+        },
+        "required": ["message"]
+      }
+    }
+  ]
+}

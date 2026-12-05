@@ -1,0 +1,371 @@
+# Making Bearo plugins
+
+Bearo is a personal AI assistant that runs on this computer. A **plugin** teaches it something new. Each plugin is one folder in this folder (the "plugins folder").
+
+A plugin can have:
+
+- **Skills**: Markdown files with step-by-step instructions, for example "how I like my weekly review done". No code needed.
+- **Tools**: JavaScript functions Bearo can call, for example "get the weather" or "post to my Discord". This is how you connect a new app or website.
+- **Secrets**: API keys or tokens the tools need. The user types them into Bearo, which keeps them in the Windows Credential Manager.
+
+Bearo notices new or changed plugins in this folder by itself. A plugin does nothing until the user reviews it in **Bearo → Plugins** and turns it on. If its files change later, it turns itself off until the user reviews it again. The `tests/` folder doesn't count: editing tests never turns a plugin off.
+
+> This file, `bearo-dev.mjs` and the `_examples` folder are rewritten by Bearo when it starts. Don't edit them; copy an example out of `_examples` to change it.
+
+---
+
+## For AI coding agents (Codex, Claude Code and others)
+
+You have everything you need in this folder. You do **not** need Bearo's source code, and you can't change Bearo itself: you only add a plugin folder here.
+
+1. Read this whole file and look at the examples in `_examples/`.
+2. Make a new folder here named after the plugin (lowercase, dashes), e.g. `todo-sync/`.
+3. Write `bearo-plugin.json`, plus `tools.mjs` for tools and/or `skills/*.md` for skills.
+4. Check it, and fix every error it reports:
+   ```
+   node bearo-dev.mjs check todo-sync
+   ```
+5. Try each tool for real (this runs it with the same limits Bearo uses):
+   ```
+   node bearo-dev.mjs run todo-sync list_tasks "{\"limit\": 5}"
+   ```
+   Give secrets as environment variables named `BEARO_SECRET_<KEY>`, e.g. `BEARO_SECRET_API_TOKEN`. Never write a real key into a file.
+6. If it has skills, write tests for them in `tests/` (see [Testing skills](#testing-skills)) and run them:
+   ```
+   node bearo-dev.mjs test todo-sync
+   ```
+   This needs Bearo running and the user's OK (see below). If it says it isn't allowed, ask the user to run the tests from **Bearo → Plugins → Tests** instead.
+7. Tell the user to open **Bearo → Plugins**, review the plugin, add any keys it asks for, and turn it on.
+
+Rules for plugin code:
+
+- Use only what Node.js 24 has built in (including `fetch`), or npm packages installed **inside the plugin folder** with a plain `npm install` (Bearo can't follow links, so don't use `npm link` or pnpm).
+- The code can't read files outside its own folder, write files, run programs, or start worker threads. Keep state with `bearo.storage` (below).
+- Get keys with `await bearo.secret('KEY')`. Don't read environment variables: plugins get none.
+- Don't print or return secrets. Bearo hides known secrets in its logs anyway.
+- Anything that sends, posts, buys, books, deletes or changes something for the user must have `"approval": "ask"` or `"always"`.
+
+---
+
+## Folder layout
+
+```
+Bearo Plugins/
+  weather/                  ← one plugin
+    bearo-plugin.json       ← required: what the plugin is and what it offers
+    tools.mjs               ← the tool functions (only if it has tools)
+    skills/
+      trip-weather.md       ← one file per skill (optional)
+    tests/
+      packing-list.json     ← one file per test (optional, see "Testing skills")
+    node_modules/           ← only if you installed npm packages
+```
+
+Folders whose names start with `_` or `.` are ignored.
+
+---
+
+## bearo-plugin.json
+
+```json
+{
+  "name": "weather",
+  "title": "Weather",
+  "version": "1.0.0",
+  "description": "Current weather and 7-day forecasts for any city, from Open-Meteo.",
+  "author": "Your name",
+  "main": "tools.mjs",
+  "network": ["geocoding-api.open-meteo.com", "api.open-meteo.com"],
+  "secrets": [],
+  "timeoutSeconds": 30,
+  "tools": [
+    {
+      "name": "get_forecast",
+      "title": "Checked the weather",
+      "description": "Current conditions and the daily forecast for a city. Use for any weather question.",
+      "approval": "never",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": { "type": "string", "description": "City name, optionally with region or country, e.g. \"Austin, TX\"" },
+          "days": { "type": "number", "description": "Days of forecast, 1 to 7 (default 3)" }
+        },
+        "required": ["city"]
+      }
+    }
+  ]
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | Id: 2–24 characters, lowercase letters, digits and dashes, starting with a letter. Use it as the folder name too. |
+| `title` | no | Name shown to the user (defaults to `name`). |
+| `version` | no | Your version number, e.g. `"1.0.0"`. |
+| `description` | yes | One or two sentences: what the plugin does. |
+| `author` | no | Who made it. |
+| `main` | if there are tools | The JavaScript file with the tool functions. Must end in `.mjs`. Defaults to `tools.mjs` when that file exists. |
+| `tools` | no | The tools (see below). |
+| `secrets` | no | Keys the user must enter (see below). |
+| `network` | no | Host names the tools talk to, e.g. `"api.github.com"`. Shown to the user so they know where data goes. List every host. |
+| `timeoutSeconds` | no | How long one tool call may take, 5–900 (default 60). |
+
+### Tools
+
+Each entry in `tools`:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | 1–30 characters: lowercase letters, digits and underscores (e.g. `get_forecast`). `main` must export a function with this exact name. |
+| `description` | yes | Tells the AI what the tool does and **when** to use it. Be specific; this is how Bearo decides to call it. |
+| `parameters` | no | A JSON Schema object for the arguments: `{ "type": "object", "properties": {…}, "required": […] }`. Give every property a `description`. |
+| `approval` | no | `"never"`, `"ask"` or `"always"` (default `"ask"`). See below. |
+| `title` | no | Past-tense label shown in the chat when it runs, e.g. `"Checked the weather"`. |
+
+**Approval levels:**
+
+- `"never"`: runs without asking. Only for tools that **read or look things up**.
+- `"ask"`: Bearo pauses and shows the user the exact arguments to approve or reject first. The user can make a rule to pre-approve it (for example, "always allow posting to #general").
+- `"always"`: asks every time, and rules can't pre-approve it. Use for money, deleting things, or messages to other people.
+
+### Secrets (connecting an app that needs a key)
+
+```json
+"secrets": [
+  {
+    "key": "API_TOKEN",
+    "label": "Example App API token",
+    "help": "In Example App: Settings → Developer → copy the API token.",
+    "url": "https://example.com/settings/developer"
+  }
+]
+```
+
+- `key`: UPPER_SNAKE_CASE name your code asks for.
+- `label`: what the user sees next to the box.
+- `help`: where to find the key, in one sentence.
+- `url`: optional `https://` link to the page where they get it.
+- `optional`: `true` if the tools work without it. Otherwise the tools stay hidden from Bearo until the user enters it.
+
+Use API keys or personal access tokens. Plugins can't do "Sign in with Google"-style logins, and must never ask for the user's password.
+
+---
+
+## tools.mjs
+
+Export one async function per tool, with the same name as in the manifest:
+
+```js
+export async function get_forecast(args, bearo) {
+  const days = Math.min(7, Math.max(1, Number(args.days) || 3));
+  bearo.progress(`Looking up ${args.city}`);
+  const res = await fetch(`https://example.com/api?city=${encodeURIComponent(args.city)}`, { signal: bearo.signal });
+  if (!res.ok) throw new Error(`The weather service answered ${res.status}. Try again later.`);
+  const data = await res.json();
+  return {
+    text: `It's ${data.temp}°F in ${args.city}.`,  // what the AI reads (required)
+    summary: `${data.temp}°F`,                       // short label for the chat (optional)
+    data,                                            // extra detail the user can expand (optional)
+  };
+}
+```
+
+- **Arguments:** `args` is the object the AI filled in from your `parameters` schema. Check it; the AI can make mistakes.
+- **Return:** a string, or `{ text, summary?, data? }`. Write `text` for the AI: plain facts, clearly labeled, no more than it needs. Long results are cut at 40,000 characters.
+- **Errors:** `throw new Error('…')` with a message that says what went wrong and what to do ("The API token was rejected. Check it in Bearo → Plugins."). The AI sees the message.
+
+The `bearo` object:
+
+| | |
+|---|---|
+| `await bearo.secret('KEY')` | The value the user entered for a key in `secrets`, or `null` if it's empty. |
+| `await bearo.storage.get('key')` | A value you saved earlier, or `null`. |
+| `await bearo.storage.set('key', value)` | Save any JSON value (up to 1 MB in total per plugin). |
+| `await bearo.storage.delete('key')` | Remove a saved value. |
+| `bearo.progress('text')` | Update the "working on it" label in the chat. |
+| `bearo.log(...values)` | Write to Bearo's log (also `console.log`). |
+| `bearo.profile` | `{ id, name }` of the account profile the task is for (e.g. `{ id: "school", name: "School" }`). |
+| `bearo.signal` | An `AbortSignal` that fires if the task is cancelled. Pass it to `fetch`. |
+
+**Optional `check` function.** If you export `check`, the **Test** button in Bearo runs it. Use it to confirm the key works:
+
+```js
+export async function check(args, bearo) {
+  const token = await bearo.secret('API_TOKEN');
+  const res = await fetch('https://api.example.com/me', { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`The token was rejected (${res.status}).`);
+  const me = await res.json();
+  return `Connected as ${me.name}.`;
+}
+```
+
+**Limits.** Each plugin runs in its own process. It can read only its own folder; it can't write files, start programs, use worker threads or native add-ons, and it gets no environment variables. It can use the internet, so list the hosts it uses in `network`. A call that runs longer than `timeoutSeconds` is stopped. The process is shut down after 10 idle minutes and restarted when needed, so keep state in `bearo.storage`, not in variables.
+
+---
+
+## Skills
+
+A skill is a Markdown file in the plugin's `skills/` folder:
+
+```markdown
+---
+name: weekly-review
+description: Use when the user asks for a weekly review, a "what's on my plate" summary, or a Sunday reset.
+---
+
+1. Look at the next 7 days on the user's calendars.
+2. Check Canvas for assignments due in the next 7 days and anything missing.
+3. Check email for unread messages that need a reply.
+4. Write the review in three sections: **This week**, **Due soon**, **Needs a reply**. Keep each item to one line.
+5. End by asking which item they want help with first.
+```
+
+- `name`: 2–41 characters, lowercase letters, digits and dashes.
+- `description`: **when** to use the skill. Bearo sees every skill's description and loads the full instructions when a request matches, so make it specific (up to 300 characters).
+- The instructions below the `---` line: up to 20,000 characters.
+
+Write steps in plain language ("check the user's calendar", "search their email for the receipt"). Bearo already knows how to use email, calendars, Canvas, Google Drive, documents, the web browser, memory notes and the other apps the user connected, so describe *what* to do and let it pick the tools. To use one of your plugin's own tools, name it: `plugin_<plugin name, dashes as underscores>__<tool name>`, e.g. `plugin_weather__get_forecast`.
+
+Skills are instructions only: they can't skip approvals, and Bearo's own rules still apply.
+
+The user can also write skills without files in **Bearo → Plugins → New skill**. Those go in the `my-skills` plugin.
+
+---
+
+## Testing skills
+
+A test is a request the user might make, plus what Bearo should do about it. Bearo runs it for real, with its own AI model, instructions and skills, but **nothing real is touched**:
+
+- **The browser** is a private, invisible one that only loads the pages listed in the test. Every other address gets a "Not part of this test" page, and nothing goes out to the internet. It shares no cookies or logins with the user's browser.
+- **Saved logins** are fake ones from the test file. The user's real passwords are never read.
+- **Every other tool** (email, calendar, Canvas, files, memory, your plugin's own tools…) doesn't run. It returns what the test file says, or `(no data)`. The exception is your plugin's own tools listed in `realTools`: their code really runs, but only against the test (see [Running your plugin's code](#running-your-plugins-code)).
+- **Approvals** are answered by the test (yes, unless it says otherwise), and the result records which steps asked.
+
+Put each test in the plugin's `tests/` folder as `<test-name>.json` (lowercase, dashes). Pages can be files in the plugin folder, usually `tests/pages/`.
+
+```json
+{
+  "description": "Signs in with the saved login and reports the latest order.",
+  "request": "Where's my latest Example Shop order?",
+  "pages": {
+    "https://shop.example.com/account/orders": { "redirect": "https://shop.example.com/account/login" },
+    "https://shop.example.com/account/login": "tests/pages/login.html",
+    "POST https://shop.example.com/account/login": { "redirect": "https://shop.example.com/account/orders?signed-in=1", "status": 303 },
+    "https://shop.example.com/account/orders?signed-in=1": "tests/pages/orders.html"
+  },
+  "logins": {
+    "example-shop": { "username": "alex@example.com", "password": "not-a-real-password", "sites": ["shop.example.com"] }
+  },
+  "tools": {
+    "gmail_search": "No emails found."
+  },
+  "approvals": { "*": "approve", "browser_click": "reject" },
+  "expect": {
+    "skill": "order-status",
+    "tools": ["browser_open", { "tool": "browser_fill_credential", "args": { "field": "username" } }],
+    "notTools": ["browser_request_takeover"],
+    "approvals": [],
+    "reply": ["1042"],
+    "notReply": ["cancelled"],
+    "url": "https://shop.example.com/account/orders*"
+  },
+  "maxSteps": 20
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `request` | yes | What the user says to Bearo. |
+| `description` | no | What the test checks, in one sentence. |
+| `pages` | no | The websites the browser (and your code's `fetch()`) can see. Keys are full URLs, optionally starting with `POST ` (or `PUT`, `PATCH`, `DELETE`, `GET`); without one, the page answers any method. A URL with a `?query` matches that exact query first, then the URL without it. Values are a file path in the plugin folder, or `{ "html": "…" }`, `{ "json": … }`, `{ "text": "…" }`, `{ "file": "…" }`, `{ "redirect": "https://…" }`, each with optional `status` and `contentType`. A value can also be a list of versions picked by what was posted (see [Posted forms and API calls](#posted-forms-and-api-calls)). |
+| `start` | no | A URL that is already open in the tab when the test starts (must be one of `pages`). |
+| `logins` | no | Fake saved logins: `{ "name": { "username", "password", "sites" } }`. Bearo fills them with `browser_fill_credential` without seeing them. Filling one on a site that isn't in `sites` counts as asking for approval. |
+| `tools` | no | What other tools return. Keys are tool names (your plugin's tools can use their short name, e.g. `get_forecast`). Values are text, `{ "result": "…", "error": true }`, `{ "json": … }`, or a list of those to answer successive calls (the last one repeats). |
+| `realTools` | no | Your plugin's own tools whose code really runs, e.g. `["get_order"]`. See [Running your plugin's code](#running-your-plugins-code). |
+| `secrets` | no | Fake values for your plugin's secrets, for `realTools`: `{ "API_KEY": "test-key" }`. The user's real keys are never read. |
+| `storage` | no | What `bearo.storage` holds when the test starts, for `realTools`. Changes are thrown away after the test. |
+| `approvals` | no | How the simulated user answers when a step asks for approval: `"approve"` or `"reject"`, per tool name, with `"*"` for the rest (default `"approve"`). |
+| `expect` | yes | What makes the test pass (below). |
+| `maxSteps` | no | Most tool calls Bearo may make, 1–40 (default 20). |
+
+`expect` (every check you give must pass):
+
+- `skill`: Bearo loaded this skill with `use_skill`.
+- `tools`: these tools were called **in this order** (other calls in between are fine). Give a name, or `{ "tool": "name", "args": { "city": "Chicago" } }` where each value must appear in that argument (case doesn't matter). For browser tools, `"element": "Place order"` matches the text of the button, link or field it acted on.
+- `notTools`: these tools were never called.
+- `approvals`: steps that asked the user for approval. A plain name (`"browser_click"`) passes if that tool asked at least once. With `args` or `element`, **every** call that matches asked, and there was at least one: `{ "tool": "browser_click", "element": "Place order" }` means the Place order click never went through without asking.
+- `requests`: requests that were sent, by the browser or your code's `fetch()`. Give `"POST https://shop.example.com/api/cancel"`, or `{ "url": "…", "body": { "reason": "size" } }` to check what was sent too (see [Posted forms and API calls](#posted-forms-and-api-calls)). Leave out the method to match any. End the URL with `*` to match the start; without a `?`, the query string doesn't matter.
+- `notRequests`: requests that must never be sent, in the same form. For example, after the test turns down an approval: `"notRequests": ["POST https://shop.example.com/api/cancel"]`.
+- `reply` / `notReply`: Bearo's final answer contains / doesn't contain each text (case doesn't matter).
+- `url`: the address the tab ended on. End it with `*` to match the start only.
+
+A test also fails if Bearo doesn't finish within `maxSteps`, or takes longer than 6 minutes.
+
+The browser tools that run in tests are `browser_open`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_scroll`, `browser_back`, `browser_wait`, `browser_screenshot`, `browser_extract` and `browser_close`. Clicks and form submits ask for approval exactly as they would for real. Page scripts run, but WebSockets and requests to addresses not in `pages` don't connect.
+
+### Posted forms and API calls
+
+A page can answer differently depending on what was posted. Give a list of versions; each can have `requestBody`, and the first one that matches answers. A version without `requestBody` matches anything, so put it last:
+
+```json
+"POST https://shop.example.com/quick-order": [
+  { "requestBody": { "item": "blue-mug", "qty": "2" }, "redirect": "/thanks" },
+  { "status": 400, "html": "<p>That item is out of stock.</p>" }
+]
+```
+
+`requestBody` (and `body` in `expect.requests`) is either text the body must contain, or `{ "field": "text" }` pairs where each field must contain that text. Fields are form fields (normal and file-upload forms) or JSON properties, with dots for nested ones: `"order.id"`, `"items.0.sku"`. Case doesn't matter. If none of the versions matches, the request gets a "doesn't match" page showing what was sent, and the test results list every request with its body.
+
+### Running your plugin's code
+
+List tools in `realTools` and their code runs during the test instead of answering from `tools`:
+
+```json
+{
+  "request": "Cancel Example Shop order 1234, I ordered the wrong size.",
+  "realTools": ["lookup_order", "cancel_order"],
+  "secrets": { "API_KEY": "test-key" },
+  "pages": {
+    "https://api.shop.example/orders/1234": { "json": { "id": "1234", "status": "processing" } },
+    "POST https://api.shop.example/orders/1234/cancel": [
+      { "requestBody": { "reason": "size" }, "json": { "message": "Refund on its way." } },
+      { "status": 400, "json": { "error": "Say why." } }
+    ]
+  },
+  "expect": {
+    "approvals": [{ "tool": "cancel_order", "args": { "order": "1234" } }],
+    "requests": [{ "url": "POST https://api.shop.example/orders/1234/cancel", "body": { "order": "1234" } }]
+  }
+}
+```
+
+- Your code's `fetch()` is answered from `pages`, like the browser. Anything else that reaches the network (`node:http`, `node:https`, sockets, DNS, WebSockets) throws "Blocked in a Bearo test". So use `fetch()` for everything your tools call.
+- `bearo.secret()` returns the fake values in `secrets` (or `null`), and `bearo.storage` starts from `storage`. Nothing the test does reaches the user's real keys or the plugin's real storage.
+- Approvals work as for real: a tool with `"approval": "ask"` asks, and runs only if the test approves.
+- What your code logs shows up in the results (`node bearo-dev.mjs test` prints it when a test fails).
+- **The plugin must be turned on**, and unchanged since the user turned it on. Bearo only runs plugin code the user has reviewed, in tests too. After you change `tools.mjs` or `bearo-plugin.json`, ask the user to review it and turn it on again before testing with `realTools`. Editing tests doesn't need that.
+
+**Running tests.** The user can run them in **Bearo → Plugins → Tests** (on the plugin's card), which shows every step Bearo took. A coding agent can run them with `node bearo-dev.mjs test <plugin-folder> [test-name]` once the user turns on **Let coding agents run tests** (in **Bearo → Plugins → Make one with AI**). It prints what failed and the steps Bearo took, and saves every detail in `_test-results/<plugin>/<test>.json`. Each run uses the user's AI provider, so run one test at a time while fixing a skill, and keep tests few and focused. Results vary a little between runs, like any AI: check for the important things (the right skill, the right page, an approval asked), not exact wording.
+
+Tests without `realTools` never need the plugin to be turned on, and they don't run its code: its tools answer from `tools` like any other. Tests see the skills of every plugin the user has turned on, as Bearo does, so a similar skill from another plugin can be picked instead of yours; make each skill's `description` say clearly when it applies.
+
+---
+
+## Checklist
+
+- `node bearo-dev.mjs check <folder>` reports no errors.
+- Every tool works with `node bearo-dev.mjs run …`, and its errors read well.
+- Tools that change anything use `"approval": "ask"` or `"always"`.
+- Every host the code calls is in `network`.
+- No keys, passwords or personal data are written in any file.
+- Descriptions say **when** to use each tool and skill.
+- Each skill has a test or two in `tests/`, and they pass.
+
+## Examples
+
+In `_examples/` (copy a folder up into this folder to use it):
+
+- `weather`: tools without a key (Open-Meteo), plus a skill that uses them, with tests (`real-code` runs the plugin's own code against fake Open-Meteo answers).
+- `discord-webhook`: a connection with a secret and a tool that asks before posting.
+- `weekly-review`: skills only, no code.
+- `order-status`: a skill that works in a website, with tests that use simulated pages, a fake saved login, and an approval the user turns down (checked on the exact button, with nothing posted).

@@ -1,0 +1,12 @@
+{
+  "description": "A trip question uses the trip-weather skill, checks the forecast and packs rain gear for the rainy day.",
+  "request": "I'm going to Chicago this Saturday and Sunday. What should I pack?",
+  "tools": {
+    "get_forecast": "Chicago, Illinois, United States (fahrenheit)\nNow: 52°F, cloudy, wind 14 mph\nSat: high 55°F, low 41°F, 70% chance of rain\nSun: high 61°F, low 45°F, 10% chance of rain\nMon: high 64°F, low 48°F, 5% chance of rain"
+  },
+  "expect": {
+    "skill": "trip-weather",
+    "tools": [{ "tool": "get_forecast", "args": { "city": "Chicago" } }],
+    "reply": ["rain"]
+  }
+}
