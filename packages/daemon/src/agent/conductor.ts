@@ -1,5 +1,5 @@
 import type { AttachmentRef, Chat, ChatMessage, ChatMode, ChatRequest, RewindResult } from '@dot/shared';
-import { config, mentionedProfiles, profileName } from '../core/config.js';
+import { accountsOf, config, mentionedProfiles, profileName } from '../core/config.js';
 import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
@@ -15,23 +15,71 @@ import { runner } from './runner.js';
 
 const log = logger('conductor');
 
-/** Pick the profile a message is about using only the message + profile descriptions (no account data). */
-async function inferProfile(text: string): Promise<string> {
+/** How long ago the chat's last message can be for a reply like "keep going" to count as continuing it. */
+const FOLLOW_UP_WITHIN_MS = 6 * 60 * 60_000;
+
+/** The chat's latest messages since its last "fresh start" line (any profile), oldest first. */
+function recentTurns(chatId: string, n: number): ChatMessage[] {
+  let recent = recentMessages(chatId, 30);
+  const cut = recent.findLastIndex(isFreshStart);
+  if (cut >= 0) recent = recent.slice(cut + 1);
+  return recent.filter((m) => m.role !== 'system' && m.text.trim()).slice(-n);
+}
+
+/**
+ * Pick the profile(s) a message is about, from what it's about: the profiles' names, descriptions and kinds of
+ * account (never their addresses or data), plus the last few messages of the chat, so "keep going" or "what about the
+ * second one?" stays with the conversation it continues.
+ */
+export async function inferProfile(text: string, chatId: string = MAIN_CHAT): Promise<string[]> {
   const s = getSettings();
-  if (config.profiles.length === 1 || !llm.configured()) return s.defaultProfileId;
+  const ids = config.profiles.map((p) => p.id);
+  const turns = recentTurns(chatId, 6);
+  const lastScope = [...turns].reverse().find((m) => m.profileIds.length && m.profileIds.every((p) => ids.includes(p)));
+  // Without a model, a reply right after a conversation stays with it; anything else goes to the default.
+  const fallback = lastScope && Date.now() - lastScope.createdAt < FOLLOW_UP_WITHIN_MS && text.length < 80 ? lastScope.profileIds : [s.defaultProfileId];
+  if (config.profiles.length === 1 || !llm.configured()) return config.profiles.length === 1 ? [ids[0]!] : fallback;
+  const list = config.profiles
+    .map((p) => {
+      const kinds = [...new Set(accountsOf([p.id]).map((a) => a.type))];
+      return `- id "${p.id}": ${p.name}${p.description ? ` — ${p.description}` : ''}${kinds.length ? ` (accounts: ${kinds.join(', ')})` : ''}`;
+    })
+    .join('\n');
+  const convo = turns.length
+    ? turns
+        .map((m) => `${m.role === 'user' ? 'User' : 'Bearo'} [${m.profileIds.join('+') || '?'}] (${ago(m.createdAt)}): ${truncate(m.text.replace(/\s+/g, ' '), 280)}`)
+        .join('\n')
+    : '(none)';
   try {
-    const list = config.profiles.map((p) => `${p.id}: ${p.name}${p.description ? ` — ${p.description}` : ''}`).join('\n');
-    const out = await llm.text(
-      `Classify which account profile a user's message is about. Profiles:\n${list}\nIf unclear, answer "${s.defaultProfileId}". Answer with the id only.`,
-      truncate(text, 1500),
-      { maxTokens: 20 },
+    const out = await llm.json<{ profiles?: unknown; confidence?: unknown; why?: unknown }>(
+      [
+        'You route a user\'s message to the profile (life area) it belongs to. Each profile has its own accounts, memory and contacts.',
+        `Profiles:\n${list}`,
+        'How to decide:',
+        "- Go by the message's subject: which profile's description covers what it is about (its line of work, its customers, products, vendors, deals; its school, family or hobbies). A description lists examples, not everything: a car dealership covers anything about buying, selling, valuing, financing, shipping, repairing or scrapping vehicles; a school profile covers classes, assignments and teachers.",
+        '- Wording like "me", "my", "I" or "pay me" does not make something personal. The owner of a business talks that way about business.',
+        '- A short follow-up ("keep going", "yes", "do it", "what about the other one", "try again") continues the recent conversation: use the profile of the messages it follows.',
+        `- Name two profiles only when the message clearly involves both. If it fits none of the descriptions at all, use "${s.defaultProfileId}".`,
+        'Answer as JSON: {"profiles": ["<id>"], "confidence": "high" | "medium" | "low", "why": "<a few words>"}',
+      ].join('\n'),
+      `Recent conversation in this chat (newest last; [profile] each message was filed under):\n${convo}\n\nNew message to route:\n${truncate(text, 1500)}`,
+      { maxTokens: 300 },
     );
-    const id = out.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
-    return config.profiles.some((p) => p.id === id) ? id : s.defaultProfileId;
+    const picked = (Array.isArray(out?.profiles) ? out!.profiles : [out?.profiles])
+      .map((x) => String(x ?? '').trim().toLowerCase())
+      .filter((x, i, a) => ids.includes(x) && a.indexOf(x) === i);
+    if (!picked.length) return fallback;
+    log.info(`profile for message: ${picked.join('+')} (${String(out?.confidence ?? '?')}: ${truncate(String(out?.why ?? ''), 120)})`);
+    return picked.slice(0, 2);
   } catch (e) {
     log.warn('profile inference failed', e);
-    return s.defaultProfileId;
+    return fallback;
   }
+}
+
+function ago(t: number): string {
+  const m = Math.round((Date.now() - t) / 60_000);
+  return m < 1 ? 'just now' : m < 90 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
 }
 
 /** True for a chat's "fresh start" line. */
@@ -107,7 +155,7 @@ export async function handleUserMessage(req: {
     const d = docs.get(a.documentId);
     if (d) scope.add(d.profileId);
   }
-  if (!scope.size) scope.add(await inferProfile(text || atts.map((a) => a.name).join(' ')));
+  if (!scope.size) for (const p of await inferProfile(text || atts.map((a) => a.name).join(' '), req.newChat ? '' : req.chatId || MAIN_CHAT)) scope.add(p);
   // The chat may have been deleted while the model picked a profile; don't drop the message into the main chat.
   if (req.chatId && !req.newChat && !chats.exists(req.chatId)) throw Object.assign(new Error('That chat was deleted.'), { status: 404 });
   const profileIds = [...scope];

@@ -917,7 +917,7 @@ export interface AuditEntry {
   tool: string;
   tier: Tier;
   /** 'mode': run without asking because the chat is set to Auto-approve. */
-  decision: 'auto' | 'rule' | 'mode' | 'approved' | 'rejected' | 'blocked' | 'error';
+  decision: 'auto' | 'rule' | 'mode' | 'plan' | 'approved' | 'rejected' | 'blocked' | 'error';
   ruleId: string | null;
   args: unknown;
   result: string | null;

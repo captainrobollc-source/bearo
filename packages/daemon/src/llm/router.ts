@@ -5,6 +5,7 @@ import { getSettings } from '../core/settings.js';
 import { extractJson, isAbort, sleep } from '../core/util.js';
 import { anthropicProvider } from './anthropic.js';
 import { openAICompatProvider } from './openai.js';
+import { anthropicSearch, geminiSearch, openaiSearch, type SearchAnswer, type SearchOptions } from './search.js';
 import { LlmHttpError, type ChatParams, type ChatResult, type Part, type Provider, type ReasoningEffort } from './types.js';
 
 const log = logger('llm');
@@ -220,4 +221,42 @@ export const llm = {
   hasVision(): boolean {
     return chain().some((p) => p.vision);
   },
+
+  /** Can any configured provider search the web with its own search tool? */
+  canSearch(): boolean {
+    return chain().some((p) => p.id in SEARCHERS);
+  },
+
+  /**
+   * Search the web with the provider's own search tool: the fast model first, the main model if the fast one can't
+   * use it. Null when no configured provider offers search.
+   */
+  async search(query: string, opts: SearchOptions = {}): Promise<SearchAnswer | null> {
+    const candidates = chain().filter((p) => p.id in SEARCHERS);
+    if (!candidates.length) return null;
+    let lastErr: unknown;
+    for (const [i, p] of candidates.entries()) {
+      const fn = SEARCHERS[p.id as keyof typeof SEARCHERS];
+      const models = [...new Set([modelFor(p, 'fast', i === 0), modelFor(p, 'agent', i === 0)])];
+      for (const model of models) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const r = await fn(query, model, opts);
+            if (r.text || r.sources.length) return r;
+            lastErr = new Error(`${p.label} search returned nothing`);
+            break;
+          } catch (e) {
+            if (isAbort(e) || opts.signal?.aborted) throw e;
+            lastErr = e;
+            log.warn(`${p.label}/${model} search failed (attempt ${attempt + 1})`, e instanceof Error ? e.message : e);
+            if (!(e instanceof LlmHttpError) || !e.retryable) break;
+            await sleep(1500, opts.signal);
+          }
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  },
 };
+
+const SEARCHERS = { openai: openaiSearch, anthropic: anthropicSearch, gemini: geminiSearch } as const;

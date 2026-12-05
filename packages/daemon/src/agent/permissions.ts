@@ -1,7 +1,11 @@
 import type { ChatMode, CustomRule, RuleCondition } from '@dot/shared';
-import { getPath, hostMatches, luhn } from '../core/util.js';
+import { getPath, hostMatches, hostOf, luhn } from '../core/util.js';
 import { rules } from '../store/misc.js';
+import type { TaskRecord } from '../store/tasks.js';
 import type { Args, Gate, ToolContext, ToolDef } from './tools.js';
+
+/** How long an approved outreach plan lasts (tools/outreach.ts). */
+export const PLAN_TTL_MS = 6 * 60 * 60_000;
 
 /**
  * 3-tier permission engine.
@@ -25,6 +29,8 @@ export type Decision =
   | { kind: 'rule'; tier: 2; rule: CustomRule; gate: Gate }
   /** Run without asking because the chat is set to Auto-approve. */
   | { kind: 'mode'; tier: 2; gate: Gate }
+  /** Run without asking: a form step on a site in the outreach plan the user approved for this task. */
+  | { kind: 'plan'; tier: 2; gate: Gate }
   | { kind: 'approval'; tier: 3; gate: Gate }
   /** Not run: the chat is Read-only. `tier` is what it would have been. */
   | { kind: 'refused'; tier: 1 | 3; reason: string };
@@ -93,8 +99,22 @@ export async function authorize(tool: ToolDef, args: Args, ctx: ToolContext): Pr
     const rule = matchRule(tool.name, { ...known, ...gate.payload }, gate.profileId ?? ctx.profile);
     if (rule) return { kind: 'rule', tier: 2, rule, gate };
     if (mode === 'auto') return { kind: 'mode', tier: 2, gate };
+    if (planCovers(ctx.task, gate)) return { kind: 'plan', tier: 2, gate };
   }
   return { kind: 'approval', tier: 3, gate };
+}
+
+/**
+ * Is this gated action a browser step on a site in the outreach plan the user approved for this task (plan_outreach)?
+ * Only browser clicks, typing and key presses there: never a saved login, an email, a file or anything else, and only
+ * what a rule could pre-approve (the caller checks whitelistable).
+ */
+export function planCovers(task: TaskRecord | undefined, gate: Gate): boolean {
+  const plan = task?.state?.plan;
+  if (!plan || gate.kind !== 'browser_action') return false;
+  if (!(Date.now() - plan.approvedAt < PLAN_TTL_MS)) return false;
+  const host = hostOf(String(gate.payload?.url ?? ''));
+  return !!host && hostMatches(host, plan.hosts);
 }
 
 export const ASK_FIRST_REASON = 'This chat is set to Ask first, so Bearo checks with you before changing anything.';

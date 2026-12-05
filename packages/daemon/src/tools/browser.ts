@@ -4,7 +4,7 @@ import { profileName } from '../core/config.js';
 import { hub } from '../core/hub.js';
 import { resolveProfileSecret, resolveProfileUsername, secretConfig, secretNames } from '../core/vault.js';
 import { hostMatches, hostOf, sleep, truncate, uid } from '../core/util.js';
-import { HARD_FLAGS, sensitiveFlags } from '../agent/permissions.js';
+import { authorize, HARD_FLAGS, sensitiveFlags } from '../agent/permissions.js';
 import { register, S, ok, fail, type Args, type Gate, type ToolContext, type ToolDef, type ToolResult } from '../agent/tools.js';
 import { browser, type FocusInfo, type Session } from '../browser/manager.js';
 import { assertChatPage, attachToChat, chatState, endChat, openChat, PROVIDERS, sendChat, transcript, waitForReply } from '../browser/support-chat.js';
@@ -12,7 +12,7 @@ import { connectors } from '../connectors/registry.js';
 import { isLocalHost } from '../core/net.js';
 import { MAIN_CHAT } from '../store/chats.js';
 import { createNote } from '../store/memory.js';
-import { docs } from '../store/misc.js';
+import { audit, docs, rules } from '../store/misc.js';
 import { getTask, isRunningNow } from '../store/tasks.js';
 
 const FINISHED = new Set(['done', 'failed', 'cancelled']);
@@ -123,6 +123,9 @@ async function pageSummary(s: Session, withText = true): Promise<string> {
 const MONEY = /\b(pay|payment|purchase|buy|place (your |my |an? )?(order|bid)|bid now|order now|pre-?order|checkout|check out|complete (order|purchase|booking|reservation)|confirm (booking|reservation)|subscribe|upgrade|donate|transfer|send money|withdraw (funds|money|cash)|confirm (payment|purchase|order)|add (a )?(payment|card)|start (free )?trial|book now|reserve now|rent now|paypal|venmo|cash ?app|klarna|affirm|afterpay|zelle|apple pay|google pay|shop ?pay)\b/i;
 const DESTRUCTIVE = /\b(delete|remove|erase|trash|empty( the)? (trash|bin|folder|spam|cart)|clear (all|history|everything)|permanently|wipe|purge|factory reset|revoke|withdraw|cancel (my |this )?(account|subscription|order|membership|plan|booking|reservation)|close (my )?account|deactivate|unsubscribe|discard)\b/i;
 const TERMS = /\b(i agree|agree( and continue)?|accept( all| terms| and continue)?|consent|i understand)\b/i;
+/** Taking an offer, selling, booking a pickup or signing: getting a quote is fine, committing to it is the user's call. */
+const COMMITS =
+  /\b(accept( (this|the|my|your|our))? (offer|quote|bid|price|deal)|sell (it|my|your|this|now)|schedule (a |my |the |your )?(pick-?up|appointment|inspection|tow(ing)?|drop-?off|test drive)|lock (in )?(my |the |this |your )?(offer|price|quote|rate)|confirm (the |my |your )?(sale|pick-?up|appointment|offer)|i'?ll take it|sign (the )?(contract|title|bill of sale|agreement|paperwork))\b/i;
 /** A cookie banner's privacy answers: the whole label, so "Decline offer" or "Reject and send" isn't one. */
 const PRIVACY_CHOICE =
   /^((reject|decline|refuse|deny)( all)?( (cookies|optional cookies|non-essential( cookies)?|tracking))?|(use )?(strictly )?(necessary|essential)( cookies)? only|only (allow |use )?(necessary|essential)( cookies)?|manage (preferences|cookies|cookie settings)|cookie (settings|preferences))$/i;
@@ -135,6 +138,10 @@ const SAFE_NAV =
   /^((sign|log) ?in( with [\w .'-]{1,30})?|continue( with (google|apple|microsoft|facebook|github|linkedin|x|twitter|email|phone|sso|your (school|work|organization) account)| as [\w .@'-]{1,40})?|next|verify|search|go|ok(ay)?|back|close|dismiss|got it|show more|load more|see more|view( all| more)?|details|expand|collapse|menu|skip( for now)?|not now|no,? thanks|maybe later|remind me later|use another account|(show|see|view) results)$/i;
 const SUBMITTY =
   /\b(submit|send|post|publish|confirm|apply|sign ?up|register|save( changes)?|update|request|file (a )?claim|start (a )?return|report|turn in|hand in|reply|comment|tweet|retweet|repost|share|invite|enrol+|join|rsvp|book|reserve|bid|mark as (done|complete|completed|finished)|archive|leave( (the )?(group|team|channel|chat|class|course))?|block|reset|follow)\b/i;
+/** What moves a multi-step form on (and so sends what's been typed so far). */
+const FORWARD = /^(continue|next( step)?|done|finish|proceed|go|get started|submit|send)\b/i;
+/** "Get my offer", "See your quote", "Show my price": asks the site to work out a number from what was entered. */
+const OFFERISH = /\b(get|see|show|view|reveal|calculate|unlock|check)\b.{0,20}\b(offer|quote|price|estimate|valuation|value)s?\b/i;
 /** Words that still ask even in a form that only loads a page. */
 const SENDS = /\b(submit|send|post|publish|confirm|sign ?up|register|save|request|report|file (a )?claim|start (a )?return)\b/i;
 /** "Apply" / "Show 240 results" / "Done" in a filter or sort panel: it only changes what the page shows. */
@@ -204,6 +211,10 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
   if (MONEY.test(text) || intent === 'purchase' || intent === 'pay') {
     hard = true;
     reason = 'Looks like it spends money or starts a paid commitment.';
+  } else if (COMMITS.test(text) && !opensPage(d.href, s.page.url())) {
+    // (A "Sell your car" link only opens the page with the quote form.)
+    hard = true;
+    reason = 'Commits you to a sale, an offer or an appointment.';
   } else if (DESTRUCTIVE.test(text) || DESTRUCTIVE.test(hrefPath) || intent === 'delete') {
     hard = true;
     reason = 'Looks destructive (delete / cancel / remove).';
@@ -214,6 +225,16 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
     // "OK" on "Permanently delete 120 messages?" is the delete.
     hard = true;
     reason = `Confirms: “${truncate(dialog, 120)}”`;
+  } else if (
+    d.personalFilled &&
+    !onSignInPage(s.page.url()) &&
+    !opensPage(d.href, s.page.url()) &&
+    !DECLINE.test(label) &&
+    (d.isSubmit || SUBMITTY.test(text) || FORWARD.test(label) || OFFERISH.test(text))
+  ) {
+    // A name, email or phone number typed on this page goes out with whatever moves on from it, even a "Continue"
+    // that's only a <div>. (An approved outreach plan covers this on its sites.)
+    reason = 'Sends the personal details typed on this page (name, email, phone or address).';
   } else if (
     (ctx.chatMode === 'ask' || ctx.chatMode === 'readonly') &&
     !DECLINE.test(label) &&
@@ -433,14 +454,133 @@ const browserSelect: ToolDef = {
   group: 'browser',
   tier: 1,
   inChat: false,
-  description: 'Choose an option in a <select> by visible label or value; or set a checkbox/radio by clicking it with browser_click.',
-  parameters: S.obj({ ref: S.str('Select ref'), option: S.str('Option label or value') }, ['ref', 'option']),
+  description:
+    'Choose an option in a dropdown by its text: a native <select>, or a custom one ("Select year" boxes, comboboxes) that opens a list when clicked. For a checkbox, radio or answer card, use browser_click.',
+  parameters: S.obj({ ref: S.str('The dropdown (or its "Select…" box) ref'), option: S.str('Option text') }, ['ref', 'option']),
   title: (a) => `Selected “${truncate(a.option ?? '', 30)}”`,
+  // Picking from a native list changes nothing by itself. A custom one is opened and clicked, which Ask-first and
+  // Read-only chats check like any click that isn't plain navigation.
+  async gate(a, ctx) {
+    if (ctx.chatMode !== 'ask' && ctx.chatMode !== 'readonly') return null;
+    const s = await existing(ctx);
+    if (await browser.isNativeSelect(s, a.ref)) return null;
+    const reason = 'This chat is set to Ask first, and choosing from this list means clicking on the page.';
+    return {
+      kind: 'browser_action',
+      title: `Choose “${truncate(String(a.option ?? ''), 40)}” on ${hostOf(s.page.url())}`,
+      summary: reason,
+      reason,
+      payload: { url: s.page.url(), action: 'choose', target: String(a.option ?? ''), reason, screenshot: await browser.screenshotForModel(s, 45).catch(() => null) },
+      editable: [],
+      whitelistable: true,
+      profileId: s.profileId || ctx.profile,
+    };
+  },
   async run(a, ctx) {
     const s = await existing(ctx);
-    const loc = browser.locator(s, a.ref);
-    await loc.selectOption({ label: a.option }).catch(() => loc.selectOption(a.option));
-    return ok('Selected.');
+    const r = await browser.chooseOption(s, a.ref, String(a.option ?? ''));
+    if (!r.chosen) return fail(`No option says “${a.option}”.${r.seen.length ? ` The list offers: ${r.seen.join(' | ')}` : ' Take a snapshot to see what the list shows.'}`);
+    await settle(s, 1500);
+    return ok(`Selected “${r.chosen}”.\n\n${await pageSummary(s)}`, truncate(r.chosen, 40));
+  },
+};
+
+/** Fill a field, pick an option or click, without re-reading the page (so the other refs in a batch stay valid). */
+type FormStep = { ref: string; value?: string; click?: boolean };
+
+const browserFillForm: ToolDef = {
+  name: 'browser_fill_form',
+  group: 'browser',
+  tier: 1,
+  inChat: 'foreground',
+  description:
+    'Fill in a page in one call: steps run in order, by [ref] from the latest snapshot. {ref, value} types into a field or chooses that option in a dropdown (native or custom); {ref, click: true} clicks (a radio button, an answer card like "Yes" or "Good", a checkbox, "Continue"). Each step gets the same checks as on its own: if one needs approval, the batch stops just before it and says which, and you do that step alone. Returns the page after the last step. Use it whenever a page has two or more things to fill or pick.',
+  parameters: S.obj(
+    {
+      steps: S.arr(
+        { type: 'object', properties: { ref: { type: 'string' }, value: { type: 'string' }, click: { type: 'boolean' } }, required: ['ref'] },
+        'Steps in page order, e.g. [{"ref":"12","value":"169333"},{"ref":"14","value":"91402"},{"ref":"20","click":true}]',
+      ),
+    },
+    ['steps'],
+  ),
+  title: (a) => `Filled in ${Array.isArray(a.steps) ? a.steps.length : 0} field${Array.isArray(a.steps) && a.steps.length === 1 ? '' : 's'}`,
+  async run(a, ctx) {
+    const s = await existing(ctx);
+    const steps = (Array.isArray(a.steps) ? (a.steps as FormStep[]) : []).filter((x) => x && x.ref != null).slice(0, 40);
+    if (!steps.length) return fail('Give at least one step: {ref, value} or {ref, click: true}.');
+    const done: string[] = [];
+    const page = async (head: string) => `${head}\n\n${await pageSummary(s)}`;
+    for (const [i, st] of steps.entries()) {
+      const ref = String(st.ref);
+      const what = st.click || st.value == null ? 'click' : 'fill';
+      let tool: ToolDef;
+      let args: Args;
+      let kind: 'type' | 'select' | 'click' = 'click';
+      // A click that loaded a new page took the old [ref]s with it: say so at once rather than wait for a timeout.
+      if (i > 0 && !(await Promise.resolve().then(() => browser.locator(s, ref).count()).catch(() => 0)))
+        return ok(await page(`Done: ${done.join('; ')}.\nStep ${i + 1}: ref ${ref} is gone (the page changed). Here is the page now; carry on from there.`));
+      if (what === 'click') {
+        tool = browserClick;
+        args = { ref };
+      } else {
+        const el = await browser.describe(s, ref).catch(() => null);
+        if (!el) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1}: ref ${ref} is gone (the page changed). Here is the page now; carry on from there.`));
+        const listy = el.tag === 'select' || (await browser.locator(s, ref).evaluate((x) => /combobox|listbox/.test(x.getAttribute('role') || '') || (!/^(input|textarea)$/i.test(x.tagName) && !(x as HTMLElement).isContentEditable)).catch(() => false));
+        kind = listy ? 'select' : 'type';
+        tool = listy ? browserSelect : browserType;
+        args = listy ? { ref, option: String(st.value) } : { ref, text: String(st.value) };
+      }
+      let decision;
+      try {
+        decision = await authorize(tool, args, ctx);
+      } catch (e) {
+        return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Stopped at step ${i + 1} (ref ${ref}): ${truncate(e instanceof Error ? e.message : String(e), 300)}`));
+      }
+      if (decision.kind === 'approval' || decision.kind === 'refused') {
+        const why = decision.kind === 'refused' ? decision.reason : `it needs the user's approval (${decision.gate.reason})`;
+        return ok(
+          await page(
+            `${done.length ? `Done: ${done.join('; ')}.\n` : ''}Stopped before step ${i + 1} (${what} ref ${ref}): ${why} Do that step on its own with ${tool.name}${decision.kind === 'approval' ? ' (the system will ask the user)' : ''}, then carry on.`,
+          ),
+        );
+      }
+      if (decision.kind !== 'auto') {
+        const by = decision.kind === 'rule' ? `your rule “${decision.rule.name}”` : decision.kind === 'plan' ? 'the plan you approved' : 'Auto-approve';
+        ctx.step(`Covered by ${by}: ${decision.gate.title}`, 'info');
+        if (decision.kind === 'rule') rules.touch(decision.rule.id);
+        audit({ taskId: ctx.task.id, profileId: ctx.profile, tool: tool.name, tier: 2, decision: decision.kind, ruleId: decision.kind === 'rule' ? decision.rule.id : null, args, result: 'in browser_fill_form' });
+      }
+      const run = decision.kind === 'auto' ? args : (decision.gate.args ?? args);
+      const changed = await stillApproved(s, run);
+      if (changed) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Stopped at step ${i + 1}: ${changed}`));
+      try {
+        const loc = browser.locator(s, ref);
+        if (kind === 'click') {
+          await loc.click({ timeout: 8000 });
+          await settle(s, 1200);
+          done.push(`clicked ${ref}`);
+        } else if (kind === 'select') {
+          const r = await browser.chooseOption(s, ref, String(st.value));
+          if (!r.chosen) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1}: no option says “${st.value}”.${r.seen.length ? ` The list offers: ${r.seen.join(' | ')}` : ''}`));
+          await settle(s, 800);
+          done.push(`${ref} = “${truncate(r.chosen, 40)}”`);
+        } else {
+          const editable = await loc.evaluate((el) => (el as HTMLElement).isContentEditable).catch(() => false);
+          if (editable) {
+            await loc.click();
+            await s.page.keyboard.press('Control+A').catch(() => undefined);
+            await s.page.keyboard.insertText(String(st.value));
+          } else await loc.fill(String(st.value), { timeout: 8000 });
+          done.push(`${ref} = “${truncate(String(st.value), 40)}”`);
+        }
+      } catch (e) {
+        const msg = (e instanceof Error ? e.message : String(e)).split('\n')[0]!;
+        return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1} (ref ${ref}) failed: ${truncate(msg, 200)}. Here is the page now.`));
+      }
+    }
+    await settle(s);
+    return ok(await page(`Done: ${done.join('; ')}.`), `${done.length} step${done.length === 1 ? '' : 's'}`);
   },
 };
 
@@ -1048,6 +1188,7 @@ register(
   browserClick,
   browserType,
   browserSelect,
+  browserFillForm,
   browserPress,
   browserScroll,
   browserBack,

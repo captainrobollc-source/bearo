@@ -17,8 +17,17 @@ import { dynamicContext, systemPrompt, withReference } from './prompts.js';
 import { getTool, permittedFor, specs, toolsFor, type Args, type ToolContext, type ToolDef, type ToolResult } from './tools.js';
 
 const log = logger('runner');
-const MAX_ITERATIONS_FOREGROUND = 40;
-const MAX_ITERATIONS_BACKGROUND = 120;
+/**
+ * Safety ceilings only. A task normally ends on its own, or when a progress check (below) finds it has what was asked
+ * for, is stuck, or has drifted from the request, long before these.
+ */
+const MAX_ITERATIONS_FOREGROUND = 150;
+const MAX_ITERATIONS_BACKGROUND = 400;
+/** Progress checks: the first after this many steps, then every so many (sooner when it looks stuck). */
+const CHECK_FIRST = { fg: 20, bg: 30 };
+const CHECK_EVERY = { fg: 15, bg: 25 };
+/** Steps a task still gets after a check says it has done enough, to finish what it's in the middle of. */
+const FINISH_GRACE = 3;
 const COMPACT_AT_CHARS = 160_000;
 
 /**
@@ -334,11 +343,24 @@ export class Runner {
           if (r !== 'done') return;
         }
 
-        if (task.state.iterations >= maxIter) {
-          // In chat, the user is waiting on a reply: say where it got to instead of going quiet.
-          if (task.foreground) await this.stepLimitReply(task, maxIter, ac.signal);
-          this.finish(task, 'failed', `Stopped after ${maxIter} steps without finishing.`);
+        // A progress check decided this should end: once its grace steps are used, one last reply with the results.
+        let w = task.state.wrapUp;
+        if (w && task.state.iterations - w.at >= w.grace) {
+          await this.closingReport(task, w, ac.signal);
           return;
+        }
+        if (task.state.iterations >= maxIter) {
+          // Say where it got to instead of going quiet (in chat the user is waiting on a reply).
+          await this.closingReport(task, { verdict: 'stop', reason: `it reached the most steps one request gets (${maxIter})`, at: task.state.iterations, grace: 0 }, ac.signal, true);
+          return;
+        }
+        if (!w) {
+          await this.progressCheck(task, ac.signal);
+          w = task.state.wrapUp;
+          if (w && w.grace === 0) {
+            await this.closingReport(task, w, ac.signal);
+            return;
+          }
         }
         task.state.iterations++;
         await this.compact(task, ac.signal);
@@ -422,44 +444,119 @@ export class Runner {
     hub.emit('task.finished', task);
   }
 
-  /** Out of steps in chat: one last turn, no tools, to tell the user where things stand. */
-  private async stepLimitReply(task: TaskRecord, maxIter: number, signal: AbortSignal) {
+  /**
+   * Every so often (and as soon as it looks stuck), a quick look at whether the task is still getting somewhere. A
+   * task that keeps producing results keeps going, however long it takes; one that already has what was asked for
+   * wraps up; one that is stuck or doing things nobody asked for gets one warning, then stops and reports.
+   */
+  private async progressCheck(task: TaskRecord, signal: AbortSignal) {
+    const fg = task.foreground;
+    const n = task.state.iterations;
+    const checks = (task.state.checks ??= { nextAt: fg ? CHECK_FIRST.fg : CHECK_FIRST.bg, strikes: 0 });
+    const signals = stuckSignals(task.state.messages);
+    const lastAt = checks.lastAt ?? -Infinity;
+    const due = n >= checks.nextAt || (signals.length > 0 && n >= 6 && n - lastAt >= 5);
+    if (!due) return;
+    checks.lastAt = n;
+    const every = fg ? CHECK_EVERY.fg : CHECK_EVERY.bg;
+    let v: { verdict?: string; progress?: string; reason?: string; advice?: string } | null = null;
+    try {
+      v = await llm.json(
+        [
+          "You check on an AI agent that is working on a user's request. From the request and the agent's recent steps, decide whether it should keep going.",
+          '- "continue": it is getting real results for what the user asked (new facts, prices, answers, forms completed) and more steps would get them more. Long tasks are fine while they keep producing.',
+          '- "finish": it already has what the user asked for, or as much as is reasonably out there, and more steps would add little. It should report now.',
+          '- "stop": it is stuck (repeating the same actions or errors, blocked by a site or a bot check, going in circles) or drifting from the request (doing things nobody asked for, reading pages that don\'t help).',
+          'Judge by results, not effort. Answer as JSON: {"verdict": "continue" | "finish" | "stop", "progress": "<what it has got so far, a few words>", "reason": "<one sentence about the work, not the agent, e.g. \\"every quote site so far blocks automated visits\\">", "advice": "<if continue: the one most useful correction, or empty>"}',
+        ].join('\n'),
+        `The user's request:\n${truncate(requestOf(task), 2500)}\n\nSteps so far: ${n}.${signals.length ? ` Warning signs: ${signals.join('; ')}.` : ''}${
+          checks.last ? `\nThe last check said: ${checks.last}` : ''
+        }\n\nRecent steps (oldest first):\n${workLog(task.state.messages, task.goal)}`,
+        { signal, maxTokens: 600 },
+      );
+    } catch (e) {
+      if (isAbort(e) || signal.aborted) throw e;
+      log.warn('progress check failed', e);
+    }
+    const verdict = v?.verdict === 'finish' || v?.verdict === 'stop' ? v.verdict : 'continue';
+    // Read after "found that…" / "because…": no capital, no closing full stop.
+    const reason =
+      truncate(String(v?.reason ?? '').trim(), 300)
+        .replace(/^[A-Z](?![A-Z])/, (c) => c.toLowerCase())
+        .replace(/[.\s]+$/, '') || signals.join('; ') || 'there was no clear progress';
+    checks.last = `${verdict}: ${reason}`;
+    addStep(task.id, 'info', `Progress check after ${n} steps: ${verdict === 'continue' ? 'on track' : verdict === 'finish' ? 'has enough, wrapping up' : 'stuck or off track'} — ${truncate(reason, 160)}`);
+    const note = (text: string) => task.state.messages.push({ role: 'user', content: `[Bearo progress check] ${text}` });
+    if (verdict === 'continue') {
+      checks.nextAt = n + every;
+      const advice = String(v?.advice ?? '').trim();
+      if (advice) note(`You're on track. ${truncate(advice, 400)}`);
+    } else if (verdict === 'finish') {
+      task.state.wrapUp = { verdict, reason, at: n, grace: FINISH_GRACE };
+      note(
+        `You have what the user asked for (${reason}). Wrap up now: take at most one or two more steps, only if something essential is missing, then ${fg ? 'give the user the result' : 'call task_complete with the result'}.`,
+      );
+    } else if (checks.strikes === 0 && signals.length === 0) {
+      // First sign of trouble with nothing mechanical behind it: one chance to change course.
+      checks.strikes = 1;
+      checks.nextAt = n + 5;
+      note(`This looks stuck or off track: ${reason}. Change approach now and stick to what the user asked. If the next few steps don't produce results, stop and report what you have.`);
+    } else {
+      checks.strikes++;
+      task.state.wrapUp = { verdict, reason, at: n, grace: 0 };
+    }
+    saveTask(task, { silent: true });
+  }
+
+  /**
+   * The last turn of a task a progress check (or the step ceiling) ended: no tools, just the results so far and what
+   * blocked it, said in chat (or posted from the background task).
+   */
+  private async closingReport(task: TaskRecord, w: NonNullable<TaskRecord['state']['wrapUp']>, signal: AbortSignal, ceiling = false) {
+    const instruction =
+      w.verdict === 'finish'
+        ? `[Bearo] Time to report. Do not call any tools. Give the user the result of their request now: what you found (the numbers, names and links that matter), and anything still pending.`
+        : `[Bearo] Stop here: ${ceiling ? w.reason : `a progress check found that ${w.reason}`}. Do not call any tools. Tell the user briefly what you got done (with the numbers, names and links that matter), what stopped you, and what they could do next. They can say "keep going" to have you try again.`;
+    const fallback =
+      w.verdict === 'finish'
+        ? "I've got what I could; ask me for the details and I'll pull them together."
+        : `I stopped because ${w.reason}. Say "keep going" and I'll pick up from here.`;
+    const text = await this.finalReply(task, instruction, fallback, signal);
+    const summary = truncate(text, 400);
+    if (w.verdict === 'finish') this.finish(task, 'done', summary);
+    else this.finish(task, 'failed', ceiling ? `Stopped after ${task.state.iterations} steps: ${summary}` : `Stopped: ${truncate(w.reason, 200)}`);
+  }
+
+  /** One last model turn with no tools: streamed into the chat, or posted as the background task's message. */
+  private async finalReply(task: TaskRecord, instruction: string, fallback: string, signal: AbortSignal): Promise<string> {
     const source = task.replyChannel === 'telegram' ? 'telegram' : 'app';
-    const live = new StreamingMessage(task.profileIds, null, source, task.chatId);
+    const live = task.foreground ? new StreamingMessage(task.profileIds, null, source, task.chatId) : null;
     let text = '';
     try {
       const context = await dynamicContext(task, task.goal);
       const r = await llm.chat({
         system: systemPrompt(task),
         systemDynamic: context.text,
-        messages: [
-          ...withReference(context.reference, task.state.messages),
-          {
-            role: 'user',
-            content: `[Bearo] You've used all ${maxIter} steps this reply gets, so stop here. Do not call any tools. In one or two short sentences, tell the user where you got to and what's left, and that they can say "keep going" to continue.`,
-          },
-        ],
+        messages: [...withReference(context.reference, task.state.messages), { role: 'user', content: instruction }],
+        // Listed (the conversation has tool calls in it) but not run: whatever it asks for is ignored.
         tools: specs(toolsFor(task)),
         signal,
-        onText: (d) => live.delta(d),
+        onText: live ? (d) => live.delta(d) : undefined,
       });
       text = r.text.trim();
     } catch (e) {
-      live.discard();
+      live?.discard();
       if (isAbort(e) || signal.aborted) throw e;
-      log.warn('step-limit reply failed', e);
+      log.warn('closing reply failed', e);
     }
-    if (text) live.finish(text);
-    else {
-      live.discard();
-      addMessage({
-        role: 'assistant',
-        text: `I ran out of steps before finishing (${maxIter} this reply). Say "keep going" and I'll pick up from here.`,
-        profileIds: task.profileIds,
-        source,
-        chatId: task.chatId,
-      });
-    }
+    if (live) {
+      if (text) live.finish(text);
+      else {
+        live.discard();
+        addMessage({ role: 'assistant', text: fallback, profileIds: task.profileIds, source, chatId: task.chatId });
+      }
+    } else if (task.origin !== 'heartbeat') this.postTaskMessage(task, text || fallback);
+    return text || fallback;
   }
 
   private postTaskMessage(task: TaskRecord, text: string) {
@@ -644,7 +741,11 @@ export class Runner {
       addStep(task.id, 'info', `Auto-approved (this chat is set to Auto-approve): ${decision.gate.title}`);
       updateActivity(act.id, { tier: 2 });
     }
-    const runArgs = decision.kind === 'rule' || decision.kind === 'mode' ? (decision.gate.args ?? args) : args;
+    if (decision.kind === 'plan') {
+      addStep(task.id, 'info', `Covered by the plan you approved: ${decision.gate.title}`);
+      updateActivity(act.id, { tier: 2 });
+    }
+    const runArgs = decision.kind === 'rule' || decision.kind === 'mode' || decision.kind === 'plan' ? (decision.gate.args ?? args) : args;
     return this.invoke(task, tool, call, runArgs, act.id, ctx, decision.tier, decision.kind === 'rule' ? decision.rule.id : null, decision.kind === 'auto' ? 'auto' : decision.kind);
   }
 
@@ -657,7 +758,7 @@ export class Runner {
     ctx: ToolContext,
     tier: 1 | 2 | 3,
     ruleId: string | null,
-    decision: 'auto' | 'rule' | 'mode' | 'approved',
+    decision: 'auto' | 'rule' | 'mode' | 'plan' | 'approved',
   ): Promise<StepOutcome> {
     let result: ToolResult;
     // The task's own tool list holds even for an approved or rule-approved call.
@@ -817,6 +918,7 @@ export class Runner {
   /** Summarize older turns when the context grows too large. */
   private async compact(task: TaskRecord, signal: AbortSignal) {
     trimImages(task.state.messages);
+    trimStalePages(task.state.messages);
     const msgs = task.state.messages;
     // The model's saved reasoning (providerState) is opaque and doesn't count toward the size of the conversation,
     // and an image counts as what it costs the model, not as its base64 (one screenshot would otherwise trigger a
@@ -853,6 +955,110 @@ export class Runner {
     }
     task.state.messages = [msgs[0]!, { role: 'user', content: `[Summary of earlier progress]\n${summary}` }, ...msgs.slice(split)];
     addStep(task.id, 'info', 'Compressed earlier context');
+  }
+}
+
+const textOf = (c: string | Part[]) => (typeof c === 'string' ? c : c.map((p) => (p.type === 'text' ? p.text : '[image]')).join(' '));
+
+/** What the user asked this task to do. */
+function requestOf(task: TaskRecord): string {
+  return task.goal || textOf(task.state.messages.find((m) => m.role === 'user')?.content ?? '');
+}
+
+/**
+ * The task's recent work as short lines for a progress check: what the agent said, each tool call and the start of
+ * what it returned. Only this request's work (not the chat history before it), newest kept when it's long.
+ */
+export function workLog(msgs: LlmMessage[], goal = '', maxChars = 7000): string {
+  let start = 0;
+  if (goal) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      if (m.role === 'user' && textOf(m.content) === goal) {
+        start = i + 1;
+        break;
+      }
+    }
+  }
+  const results = new Map<string, { text: string; err: boolean }>();
+  for (const m of msgs) if (m.role === 'tool') results.set(m.toolCallId, { text: textOf(m.content), err: !!m.isError });
+  const lines: string[] = [];
+  const flat = (s: string, n: number) => truncate(s.replace(/\s+/g, ' ').trim(), n);
+  for (const m of msgs.slice(start)) {
+    if (m.role === 'user') {
+      const t = textOf(m.content);
+      if (t.startsWith('[Summary of earlier progress]')) lines.push(`(earlier work) ${flat(t, 1500)}`);
+      else if (t.startsWith('[Bearo')) lines.push(`(note to the agent) ${flat(t, 240)}`);
+      continue;
+    }
+    if (m.role !== 'assistant') continue;
+    if (m.content.trim()) lines.push(`Agent: ${flat(m.content, 240)}`);
+    for (const c of m.toolCalls ?? []) {
+      lines.push(`→ ${c.name} ${flat(JSON.stringify(c.args ?? {}), 160)}`);
+      const r = results.get(c.id);
+      if (r) lines.push(`   ${r.err ? 'ERROR: ' : ''}${flat(r.text, 220)}`);
+    }
+  }
+  const out: string[] = [];
+  let size = 0;
+  for (let i = lines.length - 1; i >= 0 && size < maxChars; i--) {
+    out.unshift(lines[i]!);
+    size += lines[i]!.length + 1;
+  }
+  return out.join('\n') || '(no steps yet)';
+}
+
+/**
+ * Mechanical signs a task is stuck: the same call coming back with the same result again and again, or a run of
+ * failures. (The same call with a different result, like "Next page" or a fresh snapshot after a click, is progress.)
+ */
+export function stuckSignals(msgs: LlmMessage[]): string[] {
+  const results = new Map<string, { text: string; err: boolean }>();
+  for (const m of msgs) if (m.role === 'tool') results.set(m.toolCallId, { text: textOf(m.content), err: !!m.isError });
+  const calls: Array<{ key: string; name: string; err: boolean }> = [];
+  for (const m of msgs) {
+    if (m.role !== 'assistant') continue;
+    for (const c of m.toolCalls ?? []) {
+      const r = results.get(c.id);
+      if (!r) continue;
+      calls.push({ key: `${c.name}\u0000${JSON.stringify(c.args ?? {})}\u0000${r.text.slice(0, 400)}`, name: c.name, err: r.err });
+    }
+  }
+  const out: string[] = [];
+  const recent = calls.slice(-12);
+  const counts = new Map<string, { n: number; name: string }>();
+  for (const c of recent) counts.set(c.key, { n: (counts.get(c.key)?.n ?? 0) + 1, name: c.name });
+  const top = [...counts.values()].sort((a, b) => b.n - a.n)[0];
+  if (top && top.n >= 3) out.push(`the same ${top.name} call got the same result ${top.n} times in the last ${recent.length} steps`);
+  const tail = calls.slice(-5);
+  if (tail.length === 5 && tail.every((c) => c.err)) out.push('the last 5 tool calls all failed');
+  return out;
+}
+
+const ELEMENTS_HEAD = '\n\nInteractive elements (use the [ref] number):\n';
+const TEXT_HEAD = '\n\nVisible text:\n';
+const STALE_NOTE = '\n\n(Element list dropped: this page was read again later, so its [ref] numbers no longer work.)';
+
+/**
+ * Every browser step returns the whole page: its numbered elements and its text. Once a newer page has been read,
+ * an older page's element list is dead weight (the numbers are reassigned on every read) and its text is mostly
+ * repeated, so all but the latest page keep their address, title and the start of their text. On a long form or
+ * a run of sites this is most of what the model would otherwise re-read on every step.
+ */
+export function trimStalePages(msgs: LlmMessage[], keepText = 2500) {
+  let latest = true;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]!;
+    if (m.role !== 'tool' || typeof m.content !== 'string') continue;
+    const at = m.content.indexOf(ELEMENTS_HEAD);
+    if (at < 0) continue;
+    if (latest) {
+      latest = false;
+      continue;
+    }
+    const textAt = m.content.indexOf(TEXT_HEAD, at);
+    const text = textAt >= 0 ? m.content.slice(textAt + TEXT_HEAD.length) : '';
+    msgs[i] = { ...m, content: `${m.content.slice(0, at)}${STALE_NOTE}${text ? `${TEXT_HEAD}${truncate(text, keepText)}` : ''}` };
   }
 }
 

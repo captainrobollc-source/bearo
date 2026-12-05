@@ -31,11 +31,28 @@ export interface RunnerState {
   observationIds?: string[];
   /** A follow-up drafting task's follow-ups, waiting again if it fails (so they're drafted next time, not dropped). */
   followupIds?: string[];
+  /** Sites and details the user approved once for a round of quote or contact forms (plan_outreach). */
+  plan?: OutreachPlan;
+  /** Progress checks: when the next one is due (step count), and how many found the task stuck or drifting. */
+  checks?: { nextAt: number; strikes: number; last?: string; lastAt?: number };
+  /** Set when a progress check decided the task should stop: it gets `grace` more steps, then must report. */
+  wrapUp?: { verdict: 'finish' | 'stop'; reason: string; at: number; grace: number };
+  /** Web searches so far and the sites they found, to say when another search turns up nothing new. */
+  searches?: { n: number; hosts: string[] };
   /** Set when the thing we were waiting on is resolved; consumed by the runner. */
   resolution?:
     | { type: 'approval'; approved: boolean; args: Record<string, unknown>; note: string | null }
     | { type: 'human'; text: string }
     | { type: 'takeover'; text: string };
+}
+
+export interface OutreachPlan {
+  goal: string;
+  /** Sites the plan covers (their subdomains too). */
+  hosts: string[];
+  /** What the user agreed may be entered. */
+  details: string[];
+  approvedAt: number;
 }
 
 export interface TaskRecord extends Task {

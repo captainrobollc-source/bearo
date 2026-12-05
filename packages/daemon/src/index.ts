@@ -15,6 +15,7 @@ import { llm } from './llm/router.js';
 
 // Tool modules register themselves on import.
 import './tools/control.js';
+import './tools/outreach.js';
 import './tools/memory.js';
 import './tools/accounts.js';
 import './tools/browser.js';

@@ -4,9 +4,11 @@ import path from 'node:path';
 import { ROOT, config, configPath, paths } from '../core/config.js';
 import { mimeFor, stripHtml, truncate } from '../core/util.js';
 import { extractFromBuffer } from '../docs/ingest.js';
+import { llm } from '../llm/router.js';
 import type { Part } from '../llm/types.js';
 import { publicFetch, UA } from '../core/net.js';
 import { register, S, ok, fail, type ToolDef } from '../agent/tools.js';
+import type { TaskRecord } from '../store/tasks.js';
 
 // ─── Local filesystem (gated, limited to allowed roots) ────────────────────
 
@@ -247,29 +249,80 @@ const webSearch: ToolDef = {
   group: 'web',
   tier: 1,
   inChat: 'foreground',
-  description: 'Search the web (DuckDuckGo). Returns titles, URLs and snippets.',
+  description:
+    'Search the web. Returns the best results with their URLs and the facts each page gives (prices, offers, phone numbers, addresses, hours). Make the query specific (the thing, the place, the details); several searches can run at once. Open a promising page with web_fetch or the browser.',
   parameters: S.obj({ query: S.str('Search query') }, ['query']),
   title: (a) => `Searched “${truncate(a.query ?? '', 40)}”`,
   async run(a, ctx) {
-    const res = await fetch('https://html.duckduckgo.com/html/', {
-      method: 'POST',
-      headers: { 'user-agent': UA, 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ q: a.query }),
-      signal: ctx.signal,
-    });
-    const html = await res.text();
-    const results: Array<{ title: string; url: string; snippet: string }> = [];
-    const re = /<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(html)) && results.length < 10) {
-      let url = m[1]!;
-      const uddg = url.match(/[?&]uddg=([^&]+)/);
-      if (uddg) url = decodeURIComponent(uddg[1]!);
-      results.push({ title: stripHtml(m[2]!), url, snippet: stripHtml(m[3]!) });
+    const query = String(a.query ?? '').trim();
+    if (!query) return fail('Give a search query.');
+    let note = '';
+    if (llm.canSearch()) {
+      try {
+        const r = await llm.search(query, { signal: ctx.signal });
+        if (r) {
+          const listed = new Set((r.text.match(/https?:\/\/[^\s)\]>]+/g) ?? []).map((u) => u.replace(/[.,;]+$/, '')));
+          const more = r.sources.filter((s) => !listed.has(s.url)).slice(0, 12);
+          const body = `${r.text || '(no write-up)'}${more.length ? `\n\nOther pages the search found:\n${more.map((s) => (s.title && s.title !== s.url ? `- ${s.title} — ${s.url}` : `- ${s.url}`)).join('\n')}` : ''}`;
+          return ok(truncate(body, 12_000) + searchRepeatNote(ctx.task, [...listed, ...r.sources.map((x) => x.url)]), `${Math.max(listed.size, r.sources.length)} results`, { provider: r.provider, model: r.model, sources: r.sources });
+        }
+      } catch (e) {
+        if (ctx.signal.aborted) throw e;
+        note = `The search service failed (${truncate(e instanceof Error ? e.message : String(e), 160)}). `;
+      }
     }
-    if (!results.length) return ok('No results (the search page may be rate-limited; try browser_open on a search engine).', 'No results');
-    return ok(results.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.snippet}`).join('\n'), `${results.length} results`, results);
+    // No provider search: DuckDuckGo's plain HTML page, which often answers automated requests with a bot check.
+    const results = await duckDuckGo(query, ctx.signal).catch(() => []);
+    if (!results.length) {
+      const url = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+      return ok(`${note}No results came back. Search in the browser instead: browser_open ${url}`, 'No results');
+    }
+    return ok(results.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.snippet}`).join('\n') + searchRepeatNote(ctx.task, results.map((r) => r.url)), `${results.length} results`, results);
   },
 };
+
+const SEARCH_HOST_SKIP = /(^|\.)(google|bing|duckduckgo|youtube|facebook|instagram|x|twitter|reddit|pinterest|tiktok)\.com$/;
+
+/**
+ * Models tend to keep searching for one more option long after the results stopped changing. Each task remembers
+ * the sites its searches found; when a search turns up none it hadn't seen, the result says so, so the agent opens
+ * the sites instead of searching again.
+ */
+export function searchRepeatNote(task: TaskRecord, urls: string[]): string {
+  const hosts = new Set<string>();
+  for (const u of urls) {
+    try {
+      const h = new URL(u).hostname.replace(/^www\./, '').toLowerCase();
+      if (!SEARCH_HOST_SKIP.test(h)) hosts.add(h);
+    } catch {
+      /* not a URL */
+    }
+  }
+  const seen = task.state.searches ?? { n: 0, hosts: [] };
+  const fresh = [...hosts].filter((h) => !seen.hosts.includes(h));
+  task.state.searches = { n: seen.n + 1, hosts: [...seen.hosts, ...fresh].slice(-300) };
+  if (seen.n < 2 || !hosts.size || fresh.length) return '';
+  return `\n\n(Every site in these results already came up in this task's earlier searches, so searching again is unlikely to find new ones. Work with the sites you have: open them.)`;
+}
+
+async function duckDuckGo(query: string, signal: AbortSignal): Promise<Array<{ title: string; url: string; snippet: string }>> {
+  const res = await fetch('https://html.duckduckgo.com/html/', {
+    method: 'POST',
+    headers: { 'user-agent': UA, 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ q: query }),
+    signal,
+  });
+  const html = await res.text();
+  const results: Array<{ title: string; url: string; snippet: string }> = [];
+  const re = /<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && results.length < 10) {
+    let url = m[1]!;
+    const uddg = url.match(/[?&]uddg=([^&]+)/);
+    if (uddg) url = decodeURIComponent(uddg[1]!);
+    results.push({ title: stripHtml(m[2]!), url, snippet: stripHtml(m[3]!) });
+  }
+  return results;
+}
 
 register(fsList, fsRead, fsWrite, fsDelete, shellRun, webFetch, webSearch);

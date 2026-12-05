@@ -757,7 +757,17 @@ class BrowserManager {
       // anything. Only an explicit "get" counts (script-driven forms often leave it out and post anyway), and one that
       // holds a password, file, message box or email/phone field is never treated that way.
       const method = form ? (h.getAttribute('formmethod') || form.getAttribute('method') || '').toLowerCase() : '';
-      const personal = !!form?.querySelector('input[type=password], input[type=file], input[type=email], input[type=tel], textarea');
+      // A message box makes a form personal; a search box that happens to be a <textarea> (Google's) or a hidden one
+      // the page keeps for itself doesn't. Password, file, email and phone fields always do, seen or not.
+      const searchBox = (f: Element) =>
+        /^(combobox|searchbox)$/.test(f.getAttribute('role') || '') ||
+        /^(q|query|search|searchterm|search_query|keywords?)$/i.test(f.getAttribute('name') || '') ||
+        /search/i.test(`${f.getAttribute('aria-label') || ''} ${f.getAttribute('placeholder') || ''}`);
+      const personal =
+        !!form &&
+        Array.from(form.querySelectorAll('input[type=password], input[type=file], input[type=email], input[type=tel], textarea')).some(
+          (f) => f.tagName !== 'TEXTAREA' || (f.getClientRects().length > 0 && !searchBox(f)),
+        );
       // "filters" (plural) or a named filter panel: a lone "filter" is a CSS utility class (Tailwind) on anything.
       const FILTERY = /filters|facet|refine|sort-?by|narrow-?by|filter[-_]?(panel|bar|drawer|sidebar|modal|menu|group|list|section|container|form|options|dialog)/i;
       // Only a nearby panel counts (a page-wide wrapper named "filters" would cover everything), and only outside any
@@ -767,10 +777,23 @@ class BrowserManager {
         if (p === document.body || p.tagName === 'MAIN') break;
         inFilters = FILTERY.test([p.id, typeof (p as HTMLElement).className === 'string' ? (p as HTMLElement).className : '', p.getAttribute('aria-label'), p.getAttribute('data-testid')].join(' '));
       }
+      // Personal details typed on this page (in this form, or anywhere on a page without one): a name, an email, a phone
+      // number or an address. Many quote forms send them with a "Continue" that is just a <div>, so whatever moves on
+      // from here sends them.
+      const PERSONAL = /e-?mail|phone|mobile|\btel\b|cell|first.?name|last.?name|full.?name|your.?name|^name$|surname|street|address/i;
+      const personalFilled = Array.from((form ?? document).querySelectorAll('input, textarea')).some((f) => {
+        const i = f as HTMLInputElement;
+        const t = (i.getAttribute('type') || 'text').toLowerCase();
+        if (!i.value || /^(hidden|password|checkbox|radio|submit|button|file|search)$/.test(t) || i.getClientRects().length === 0) return false;
+        if (t === 'email' || t === 'tel') return true;
+        const lbl = Array.from(i.labels ?? []).map((l) => (l as HTMLElement).innerText).join(' ');
+        return PERSONAL.test([i.name, i.id, i.getAttribute('autocomplete'), i.getAttribute('aria-label'), i.getAttribute('placeholder'), lbl].filter(Boolean).join(' '));
+      });
       return {
         tag,
         type,
         text,
+        personalFilled,
         inForm: !!form,
         getForm: method === 'get' && !personal,
         /** In a form that can send something (not one that only loads a page). */
@@ -784,6 +807,124 @@ class BrowserManager {
         href: tag === 'a' ? (h as HTMLAnchorElement).href : null,
       };
     }).then(async (d) => ({ ...d, isSearch: await loc.evaluate(SEARCH_FIELD_FN).catch(() => false) }));
+  }
+
+  /** Is this ref a native <select>? */
+  async isNativeSelect(s: Session, ref: string): Promise<boolean> {
+    return this.locator(s, ref)
+      .evaluate((el) => el.tagName === 'SELECT')
+      .catch(() => false);
+  }
+
+  /**
+   * Choose `option` in the list a ref stands for: a native <select> (by its label, loosely matched), or a custom
+   * dropdown that sites build from <div>s: click it open (or type into it, for a combobox input), then click the
+   * entry that says `option`. Returns what was chosen, or what the open list offered when nothing matched.
+   */
+  async chooseOption(s: Session, ref: string, option: string): Promise<{ chosen: string | null; seen: string[] }> {
+    const loc = this.locator(s, ref);
+    const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
+    const want = option.replace(/\s+/g, ' ').trim();
+    if (tag === 'select') {
+      const opts = await loc.evaluate((el) => Array.from((el as HTMLSelectElement).options).map((o) => ({ label: o.text.replace(/\s+/g, ' ').trim(), value: o.value })));
+      const w = want.toLowerCase();
+      const hit =
+        opts.find((o) => o.label.toLowerCase() === w) ??
+        opts.find((o) => o.value.toLowerCase() === w) ??
+        opts.find((o) => o.label.toLowerCase().startsWith(w)) ??
+        opts.find((o) => o.label.toLowerCase().includes(w));
+      if (!hit) return { chosen: null, seen: opts.map((o) => o.label).slice(0, 40) };
+      await loc.selectOption({ value: hit.value }, { timeout: 10_000 });
+      return { chosen: hit.label, seen: [] };
+    }
+    // Remember what was on screen, so the entries the list shows when it opens can be told from the rest of the page.
+    await loc
+      .evaluate(() => {
+        const shown = new WeakSet<Element>();
+        for (const el of Array.from(document.body.querySelectorAll('*'))) {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 2 && r.height >= 2 && getComputedStyle(el).visibility !== 'hidden') shown.add(el);
+        }
+        (window as unknown as { __dotShown?: WeakSet<Element> }).__dotShown = shown;
+      })
+      .catch(() => undefined);
+    if (tag === 'input' || tag === 'textarea') await loc.fill(want, { timeout: 10_000 });
+    else await loc.click({ timeout: 10_000 });
+    await s.page.waitForTimeout(450);
+    const prefix = /^(\d+):/.exec(String(ref))?.[0] ?? '';
+    const found = await loc
+      .evaluate((trigger, wanted) => {
+        const clean = (x: string | null | undefined) => (x ?? '').replace(/\s+/g, ' ').trim();
+        const w = clean(wanted).toLowerCase();
+        const tr = trigger.getBoundingClientRect();
+        const before = (window as unknown as { __dotShown?: WeakSet<Element> }).__dotShown;
+        const visible = (el: Element) => {
+          const r = el.getBoundingClientRect();
+          if (r.width < 2 || r.height < 2) return false;
+          const cs = getComputedStyle(el);
+          return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05;
+        };
+        let best: Element | null = null;
+        let bestScore = -Infinity;
+        const appeared: string[] = [];
+        const listed: string[] = [];
+        for (const el of Array.from(document.body.querySelectorAll('*'))) {
+          if (el === trigger || el.contains(trigger)) continue;
+          const text = clean((el as HTMLElement).innerText);
+          const t = text.toLowerCase();
+          if (!t || t.length > 80 || !visible(el)) continue;
+          // The innermost element with that text (not the list around it).
+          if (Array.from(el.children).some((c) => clean((c as HTMLElement).innerText).toLowerCase() === t)) continue;
+          const role = el.getAttribute('role') || '';
+          const optionish = /option|menuitem|listitem|treeitem/.test(role) || el.tagName === 'LI' || el.tagName === 'OPTION';
+          // Shown only since the click: almost certainly the list's entries.
+          const fresh = !!before && !before.has(el);
+          if (fresh && appeared.length < 40 && !el.children.length) appeared.push(text);
+          if (optionish && listed.length < 40) listed.push(text);
+          const exact = t === w;
+          if (!exact && !(t.startsWith(w) && t.length - w.length <= 12)) continue;
+          const r = el.getBoundingClientRect();
+          const score =
+            (exact ? 4 : 0) +
+            (fresh ? 5 : 0) +
+            (optionish ? 4 : 0) +
+            (getComputedStyle(el).cursor === 'pointer' ? 2 : 0) +
+            (el.closest('[role=listbox], [role=menu], ul') ? 1 : 0) -
+            Math.min(2, Math.abs(r.top - tr.bottom) / 400);
+          if (score > bestScore) {
+            best = el;
+            bestScore = score;
+          }
+        }
+        const seen = appeared.length ? appeared : listed;
+        if (!best) return { label: null, seen, opened: appeared.length > 0 };
+        document.querySelectorAll('[data-dot-ref="9998"]').forEach((e) => e.removeAttribute('data-dot-ref'));
+        best.setAttribute('data-dot-ref', '9998');
+        return { label: clean((best as HTMLElement).innerText), seen, opened: appeared.length > 0 };
+      }, want)
+      .catch(() => ({ label: null as string | null, seen: [] as string[], opened: false }));
+    if (!found.label) {
+      // Leave the page as it was: an open list would sit over the next thing the agent clicks.
+      await s.page.keyboard.press('Escape').catch(() => undefined);
+      if (tag === 'input' || tag === 'textarea') await loc.fill('', { timeout: 5_000 }).catch(() => undefined);
+      else if (found.opened) {
+        await s.page.waitForTimeout(150);
+        const stillOpen = await loc
+          .evaluate(() => {
+            const before = (window as unknown as { __dotShown?: WeakSet<Element> }).__dotShown;
+            if (!before) return false;
+            return Array.from(document.body.querySelectorAll('*')).some((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width >= 2 && r.height >= 2 && !before.has(el) && getComputedStyle(el).visibility !== 'hidden' && !el.children.length && !!(el as HTMLElement).innerText?.trim();
+            });
+          })
+          .catch(() => false);
+        if (stillOpen) await loc.click({ timeout: 5_000 }).catch(() => undefined);
+      }
+      return { chosen: null, seen: found.seen };
+    }
+    await this.locator(s, `${prefix}9998`).click({ timeout: 10_000 });
+    return { chosen: found.label, seen: [] };
   }
 
   /** The text of the dialog an element sits in ("Permanently delete 120 messages?"), or ''. */
@@ -823,7 +964,16 @@ class BrowserManager {
         const raw = el?.getAttribute('aria-label') || (isField ? el?.getAttribute('placeholder') || el?.getAttribute('name') : el?.innerText || (el as HTMLInputElement | null)?.value) || '';
         const label = raw.replace(/\s+/g, ' ').trim().slice(0, 80);
         const form = el?.closest('form') ?? null;
-        const personal = !!form?.querySelector('input[type=password], input[type=file], input[type=email], input[type=tel], textarea');
+        // As in describe(): a search box that is a <textarea> (Google's) or a hidden textarea doesn't make it personal.
+        const searchBox = (f: Element) =>
+          /^(combobox|searchbox)$/.test(f.getAttribute('role') || '') ||
+          /^(q|query|search|searchterm|search_query|keywords?)$/i.test(f.getAttribute('name') || '') ||
+          /search/i.test(`${f.getAttribute('aria-label') || ''} ${f.getAttribute('placeholder') || ''}`);
+        const personal =
+          !!form &&
+          Array.from(form.querySelectorAll('input[type=password], input[type=file], input[type=email], input[type=tel], textarea')).some(
+            (f) => f.tagName !== 'TEXTAREA' || (f.getClientRects().length > 0 && !searchBox(f)),
+          );
         const base = { inForm: !!form, getForm: !!form && (form.getAttribute('method') || '').toLowerCase() === 'get' && !personal, label, password };
         if (!el || el === document.body || el === document.documentElement) return { ...base, kind: 'none' as const };
         const tag = el.tagName;
@@ -957,9 +1107,13 @@ export const SEARCH_FIELD_FN = (el: Element | null): boolean => {
   const landmark = !!el.closest('[role="search"], search');
   const form = el.closest('form');
   if (!form) return fieldSays || landmark;
-  const others = Array.from(form.querySelectorAll('input, textarea')).filter((f) => f !== el);
+  // Only fields a person can see and fill count: Google's search form carries a hidden <textarea name="csi">, and a
+  // hidden field holds the page's own data, not anything typed.
+  const others = Array.from(form.querySelectorAll('input, textarea')).filter(
+    (f) => f !== el && (f.getAttribute('type') || '').toLowerCase() !== 'hidden' && (f as HTMLElement).getClientRects().length > 0,
+  );
   if (others.some((f) => f.tagName === 'TEXTAREA' || ['password', 'email', 'tel', 'file'].includes((f.getAttribute('type') || '').toLowerCase()))) return false;
-  const visibleText = others.filter((f) => ['', 'text', 'search', 'number', 'url'].includes((f.getAttribute('type') || '').toLowerCase()) && (f as HTMLElement).offsetParent !== null);
+  const visibleText = others.filter((f) => ['', 'text', 'search', 'number', 'url'].includes((f.getAttribute('type') || '').toLowerCase()));
   if (visibleText.length > 1) return false;
   const action = form.getAttribute('action') || '';
   const formSays = landmark || SEARCHY.test(words(form)) || SEARCHY.test(form.getAttribute('aria-label') || '') || /search|\/sch\b|[?&](q|query|k|_nkw)=/i.test(action);
@@ -972,47 +1126,157 @@ const SNAPSHOT_FN = (prefix: string) => {
     'a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[role=switch],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"])';
   document.querySelectorAll('[data-dot-ref]').forEach((e) => e.removeAttribute('data-dot-ref'));
   const out: string[] = [];
-  let n = 0;
+  const clean = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
   const visible = (el: Element) => {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
     const cs = getComputedStyle(el);
     return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05;
   };
-  for (const el of Array.from(document.querySelectorAll(SEL))) {
-    if (n >= 300) break;
-    if (!visible(el)) continue;
+  const pointer = (el: Element | null) => !!el && getComputedStyle(el).cursor === 'pointer';
+
+  // 1. What can be clicked or filled. Besides real controls, the "cards" and "buttons" sites build from plain <div>s
+  // with a click handler (React and friends attach those out of sight): the outermost element showing a pointer
+  // cursor, with a few words in it and no real control inside.
+  const picked: Array<{ h: HTMLElement; clickable: boolean }> = [];
+  const area = innerWidth * innerHeight;
+  for (const el of Array.from(document.body?.querySelectorAll('*') ?? [])) {
+    if (picked.length >= 300) break;
     const h = el as HTMLElement;
-    const id = ++n;
-    h.setAttribute('data-dot-ref', String(id));
+    if (h.matches(SEL)) {
+      if (visible(h)) picked.push({ h, clickable: false });
+      continue;
+    }
+    if (!pointer(h) || pointer(h.parentElement) || h.closest(SEL)) continue;
+    const words = clean(h.innerText);
+    if (!words || words.length > 150 || !visible(h)) continue;
+    const r = h.getBoundingClientRect();
+    if (r.width * r.height > area * 0.4) continue;
+    if (Array.from(h.querySelectorAll(SEL)).some(visible)) continue;
+    picked.push({ h, clickable: true });
+  }
+  picked.forEach((p, i) => p.h.setAttribute('data-dot-ref', String(i + 1)));
+
+  /** The words a person reads as a field's name: its label in any of the ways sites attach one, or the text just before it. */
+  const fieldName = (h: HTMLElement): string => {
+    const by = (h.getAttribute('aria-labelledby') || '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => (document.getElementById(id) as HTMLElement | null)?.innerText ?? '')
+      .join(' ');
+    const labels = [...new Set(Array.from((h as HTMLInputElement).labels ?? []).map((l) => clean((l as HTMLElement).innerText)))].join(' ');
+    const direct = clean(h.getAttribute('aria-label')) || clean(by) || clean(labels);
+    if (direct) return direct;
+    // <div class="label">VIN</div><input>: short text just before the field (or before the box it sits in).
+    let near = '';
+    let nearUp = 9;
+    for (let p: HTMLElement | null = h, up = 0; p && up < 3 && !near; p = p.parentElement, up++) {
+      let sib = p.previousElementSibling as HTMLElement | null;
+      for (let k = 0; sib && k < 2; sib = sib.previousElementSibling as HTMLElement | null, k++) {
+        const t = clean(sib.innerText);
+        if (t && t.length <= 60 && !sib.querySelector('input, select, textarea, button')) {
+          near = t;
+          nearUp = up;
+        }
+        if (t) break;
+      }
+    }
+    const hint = clean(h.getAttribute('placeholder')) || clean(h.getAttribute('title'));
+    // A placeholder like "Start typing" says nothing on its own: put the label beside it when one sits right above.
+    if (hint && near && nearUp <= 1 && !hint.toLowerCase().includes(near.toLowerCase())) return `${near} (${hint})`;
+    return hint || near || clean(h.getAttribute('name')).replace(/[_-]+/g, ' ');
+  };
+
+  /** For a short answer like "Yes" or "Good": the question it answers (a legend, a group label, the heading above). */
+  const questionOf = (h: HTMLElement, label: string): string => {
+    const legend = clean(h.closest('fieldset')?.querySelector('legend')?.textContent);
+    if (legend) return legend;
+    const grp = h.closest('[role=radiogroup], [role=group], [role=listbox]');
+    const g = grp && (clean(grp.getAttribute('aria-label')) || clean(document.getElementById(grp.getAttribute('aria-labelledby') || '')?.textContent));
+    if (g) return g;
+    // The short text just before it or the box it sits in (<div>Make</div><div class="dropdown">…), skipping its
+    // sibling answers; a block with other controls in it belongs to something else.
+    for (let p: HTMLElement | null = h, up = 0; p && up < 3 && p !== document.body; p = p.parentElement, up++) {
+      let sib = p.previousElementSibling as HTMLElement | null;
+      for (let k = 0; sib && k < 4; sib = sib.previousElementSibling as HTMLElement | null, k++) {
+        if (sib.hasAttribute('data-dot-ref') || !visible(sib)) continue;
+        const t = clean(sib.innerText);
+        if (!t) continue;
+        if (t.length <= 80 && !sib.querySelector('[data-dot-ref], input, select, textarea, button')) return t === label ? '' : t;
+        break;
+      }
+    }
+    for (let p = h.parentElement, up = 0; p && up < 5 && p !== document.body; p = p.parentElement, up++) {
+      const w = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+      for (let t = w.nextNode(); t; t = w.nextNode()) {
+        const s = clean(t.textContent);
+        const pe = t.parentElement;
+        if (!s || s.length < 3 || !pe || pe.closest('[data-dot-ref]') || !visible(pe)) continue;
+        return s === label ? '' : s;
+      }
+    }
+    return '';
+  };
+
+  // 2. One line each.
+  const isField = (h: HTMLElement) => {
+    const tag = h.tagName.toLowerCase();
+    const role = h.getAttribute('role');
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || role === 'combobox' || role === 'textbox';
+  };
+  const labelOf = (h: HTMLElement) => {
+    const type = h.getAttribute('type');
+    let label = isField(h) ? fieldName(h) : '';
+    if (!label) label = h.getAttribute('aria-label') || h.getAttribute('title') || h.getAttribute('alt') || '';
+    if (!label && h.tagName === 'INPUT' && (type === 'checkbox' || type === 'radio')) label = fieldName(h);
+    if (!label) label = h.innerText || '';
+    return clean(label).slice(0, 90);
+  };
+  const labelsOf = picked.map((p) => labelOf(p.h));
+  const timesSeen = new Map<string, number>();
+  for (const l of labelsOf) timesSeen.set(l.toLowerCase(), (timesSeen.get(l.toLowerCase()) ?? 0) + 1);
+  for (const [i, { h, clickable }] of picked.entries()) {
+    const id = h.getAttribute('data-dot-ref');
     const tag = h.tagName.toLowerCase();
     const type = h.getAttribute('type');
     const role = h.getAttribute('role');
-    let label = h.getAttribute('aria-label') || h.getAttribute('title') || h.getAttribute('placeholder') || h.getAttribute('alt') || '';
-    if (!label && (tag === 'input' || tag === 'textarea' || tag === 'select') && h.id) {
-      const l = document.querySelector(`label[for="${CSS.escape(h.id)}"]`) as HTMLElement | null;
-      if (l) label = l.innerText;
-    }
-    if (!label) label = h.innerText || '';
-    label = label.replace(/\s+/g, ' ').trim().slice(0, 90);
+    const field = isField(h);
+    const label = labelsOf[i]!;
     let val = '';
     if (tag === 'input' || tag === 'textarea') {
       const v = (h as HTMLInputElement).value || '';
       // A field Bearo filled from a saved login stays hidden even after a "show password" toggle turns it into text.
       val = type === 'password' || h.hasAttribute('data-bearo-cred') ? (v ? '••••' : '') : v.slice(0, 60);
     }
+    let options = '';
     if (tag === 'select') {
       const s = h as HTMLSelectElement;
       val = s.options[s.selectedIndex]?.text ?? '';
+      const all = Array.from(s.options).map((o) => clean(o.text)).filter(Boolean);
+      options = ` options: ${all.slice(0, 25).join(' | ')}${all.length > 25 ? ` … (${all.length} in all)` : ''}`;
     }
+    const cls = typeof h.className === 'string' ? h.className : '';
     const checked = (tag === 'input' && (type === 'checkbox' || type === 'radio') && (h as HTMLInputElement).checked) || h.getAttribute('aria-checked') === 'true';
+    const selected =
+      !checked && (h.getAttribute('aria-selected') === 'true' || h.getAttribute('aria-pressed') === 'true' || /(^|[\s_-])(selected|is-selected|active|is-active|checked)($|[\s_-])/i.test(cls));
+    const disabled = (h as HTMLButtonElement).disabled || h.getAttribute('aria-disabled') === 'true' || /(^|[\s_-])disabled($|[\s_-])/i.test(cls);
+    const required = field && ((h as HTMLInputElement).required || h.getAttribute('aria-required') === 'true');
+    const invalid = h.getAttribute('aria-invalid') === 'true';
+    // Which question a short answer belongs to: "Yes" alone says nothing. Fields have their own names, and a unique
+    // button of a few words ("Get an instant offer") says what it is.
+    const choice = type === 'radio' || type === 'checkbox' || role === 'radio' || role === 'option' || role === 'checkbox' || role === 'menuitemradio';
+    const answer =
+      role !== 'tab' &&
+      label.length <= 30 &&
+      (choice || (!field && (clickable || tag === 'button' || role === 'button') && ((timesSeen.get(label.toLowerCase()) ?? 0) > 1 || label.split(' ').length <= 2)));
+    const q = answer ? questionOf(h, label).slice(0, 80) : '';
     const r = h.getBoundingClientRect();
     const inView = r.top < innerHeight && r.bottom > 0;
     const href = tag === 'a' ? ` → ${(h.getAttribute('href') || '').slice(0, 80)}` : '';
     out.push(
-      `[${prefix}${id}] ${role || tag}${type ? `[${type}]` : ''} "${label}"${val ? ` value="${val}"` : ''}${checked ? ' (checked)' : ''}${
-        (h as HTMLButtonElement).disabled ? ' (disabled)' : ''
-      }${href}${inView ? '' : ' (offscreen)'}`,
+      `[${prefix}${id}] ${clickable ? 'clickable' : role || tag}${type ? `[${type}]` : ''} "${label}"${val ? ` value="${val}"` : ''}${checked ? ' (checked)' : ''}${
+        selected ? ' (selected)' : ''
+      }${disabled ? ' (disabled)' : ''}${required && !val ? ' (required)' : ''}${invalid ? ' (invalid)' : ''}${q ? ` — for "${q}"` : ''}${options}${href}${inView ? '' : ' (offscreen)'}`,
     );
   }
   let text = (document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
