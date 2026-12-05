@@ -293,10 +293,19 @@ export function secretConfigs(profileId: string): Record<string, SecretConfig> {
  */
 export function mentionedProfiles(text: string): string[] {
   const t = text.toLowerCase();
+  // Names like "Personal" or "Business" are everyday words ("business hours", "a personal day"), so a bare word
+  // doesn't count: it takes #name / @name, or the name used for an account ("business inbox", "personal profile").
+  const NOUN = '(profile|account|accounts|email|emails|e-mail|mail|inbox|calendar|cal|canvas|drive|docs|contacts|side|stuff)';
   return config.profiles
     .filter((p) => {
       const names = new Set([p.id.toLowerCase(), p.name.toLowerCase()]);
-      return [...names].some((n) => new RegExp(`(^|[^a-z0-9])[@#]?${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`, 'i').test(t));
+      return [...names].some((n) => {
+        const e = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return (
+          new RegExp(`(^|[^a-z0-9])[@#]${e}([^a-z0-9]|$)`, 'i').test(t) ||
+          new RegExp(`(^|[^a-z0-9])${e}('s)?\\s+${NOUN}([^a-z0-9]|$)`, 'i').test(t)
+        );
+      });
     })
     .map((p) => p.id);
 }

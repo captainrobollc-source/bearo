@@ -122,6 +122,23 @@ export function getPath(obj: unknown, path: string): unknown {
   return cur;
 }
 
+/**
+ * A date or date-time string as a Date. A bare date ("2026-12-05": an all-day event, a day range) is that day in
+ * local time; new Date() would read it as UTC midnight, the evening before anywhere west of Greenwich.
+ */
+export function parseWhen(s: string): Date {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s ?? '').trim());
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(s);
+}
+
+/** When an event starts, for a card or a reply: the day alone for an all-day date. */
+export function fmtWhen(s: string): string {
+  const d = parseWhen(s);
+  if (Number.isNaN(d.getTime())) return String(s);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(s).trim())) return `${d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} (all day)`;
+  return fmtDateTime(d);
+}
+
 export function fmtDateTime(ts: number | Date, withWeekday = true): string {
   const d = ts instanceof Date ? ts : new Date(ts);
   return d.toLocaleString(undefined, {

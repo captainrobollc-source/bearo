@@ -175,6 +175,19 @@ export function secretConfig(profileId: string, name: string): SecretConfig | un
   return secretConfigs(profileId)[name];
 }
 
+/**
+ * Read every saved login's password once at startup so it is redacted from the start, not only after its first use
+ * (an email or page could show it before then). 1Password references are left until used: reading one can prompt.
+ */
+export async function preloadProfileSecrets(profileIds: string[]) {
+  for (const pid of profileIds) {
+    for (const cfg of Object.values(secretConfigs(pid))) {
+      if (!cfg.ref || cfg.ref.startsWith('op://')) continue;
+      await resolveRef(cfg.ref).catch(() => null);
+    }
+  }
+}
+
 /** Resolve a named profile secret (a saved login from Connections). */
 export async function resolveProfileSecret(profileId: string, name: string): Promise<string | null> {
   const cfg = secretConfig(profileId, name);

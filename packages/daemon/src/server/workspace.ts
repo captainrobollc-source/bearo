@@ -26,6 +26,7 @@ import {
   type ProfileConfig,
   type SecretConfig,
 } from '../core/config.js';
+import { kvGet, kvSet } from '../core/db.js';
 import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings, updateSettings } from '../core/settings.js';
@@ -265,7 +266,8 @@ function profileName(v: unknown, exceptId?: string): string {
 
 export function createProfile(input: ProfileInput): Profile {
   const name = profileName(input?.name);
-  const taken = new Set([...config.profiles.map((p) => p.id), ...RESERVED_PROFILE_IDS]);
+  // A deleted profile's id is never given out again: its chats, notes and documents are still stored under it.
+  const taken = new Set([...config.profiles.map((p) => p.id), ...RESERVED_PROFILE_IDS, ...kvGet<string[]>('profiles.retired', [])]);
   const id = uniqueId(slug(name, 24) || 'profile', taken);
   const used = new Set(config.profiles.map((p) => p.color));
   const p: ProfileConfig = {
@@ -300,6 +302,7 @@ export async function deleteProfile(id: string): Promise<void> {
   for (const a of [...(p.accounts ?? [])]) await deleteAccount(a.id, { quiet: true });
   for (const v of Object.values(p.secrets ?? {})) await forgetSecret(typeof v === 'string' ? v : v.ref);
   config.profiles.splice(config.profiles.indexOf(p), 1);
+  kvSet('profiles.retired', [...new Set([...kvGet<string[]>('profiles.retired', []), id])]);
   // Rules scoped to this profile are removed (never widened to "all profiles").
   for (const r of rules.list()) if (r.profileId === id) rules.remove(r.id);
   dropProfileTrackers(id);

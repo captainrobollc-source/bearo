@@ -64,6 +64,14 @@ const components: Components = {
       {children}
     </a>
   ),
+  // Never load a remote image on its own: a reply shaped by an email or web page could carry data out in the URL.
+  // Show a link the user can choose to open instead.
+  img: ({ src, alt }) =>
+    typeof src === 'string' && src ? (
+      <a href={src} target="_blank" rel="noreferrer noopener">
+        {`🖼 ${alt || 'image'}`}
+      </a>
+    ) : null,
 };
 
 export const Markdown = memo(function Markdown({

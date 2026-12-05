@@ -38,6 +38,10 @@ export interface CalendarAccount {
   create(e: NewEvent): Promise<CalEvent>;
   update(id: string, patch: Partial<NewEvent>): Promise<CalEvent>;
   remove(id: string): Promise<void>;
+  /** One event as it is now (to show what a change does), or null if it can't be read. */
+  get(id: string): Promise<CalEvent | null>;
+  /** Whether update() can change who is invited. */
+  readonly canChangeGuests: boolean;
 }
 
 const dateOnly = (iso: string) => iso.slice(0, 10);
@@ -96,9 +100,16 @@ class GoogleCalendar implements CalendarAccount {
   async events(from: Date, to: Date) {
     const out: CalEvent[] = [];
     for (const { id } of await this.calendars()) {
-      const q = new URLSearchParams({ timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: 'true', orderBy: 'startTime', maxResults: '250' });
-      const r = await gfetch<{ items?: GEvent[] }>(this.email, `${GC}/calendars/${encodeURIComponent(id)}/events?${q}`);
-      out.push(...(r.items ?? []).filter((e) => e.status !== 'cancelled').map((e) => this.toEvent(id, e)));
+      // Every page, not just the first 250 (a month of a busy shared calendar), up to a sane limit.
+      let pageToken: string | undefined;
+      for (let page = 0; page < 8; page++) {
+        const q = new URLSearchParams({ timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: 'true', orderBy: 'startTime', maxResults: '250' });
+        if (pageToken) q.set('pageToken', pageToken);
+        const r = await gfetch<{ items?: GEvent[]; nextPageToken?: string }>(this.email, `${GC}/calendars/${encodeURIComponent(id)}/events?${q}`);
+        out.push(...(r.items ?? []).filter((e) => e.status !== 'cancelled').map((e) => this.toEvent(id, e)));
+        pageToken = r.nextPageToken;
+        if (!pageToken) break;
+      }
     }
     return out;
   }
@@ -115,12 +126,22 @@ class GoogleCalendar implements CalendarAccount {
   }
 
   async create(e: NewEvent) {
-    const cal = e.calendar ?? (await this.calendars())[0]!.id;
+    // "default" (what the approval card shows when none was named) is the account's first calendar.
+    const cal = e.calendar && e.calendar !== 'default' ? e.calendar : (await this.calendars())[0]!.id;
     const send = e.attendees?.length ? 'all' : 'none';
     const r = await gfetch<GEvent>(this.email, `${GC}/calendars/${encodeURIComponent(cal)}/events?sendUpdates=${send}`, {
       method: 'POST',
       body: JSON.stringify(this.body(e)),
     });
+    return this.toEvent(cal, r);
+  }
+
+  readonly canChangeGuests = true;
+
+  async get(id: string) {
+    const [cal, eid] = id.split('::') as [string, string];
+    if (!cal || !eid) return null;
+    const r = await gfetch<GEvent>(this.email, `${GC}/calendars/${encodeURIComponent(cal)}/events/${encodeURIComponent(eid)}`);
     return this.toEvent(cal, r);
   }
 
@@ -258,6 +279,7 @@ class CalDavCalendar implements CalendarAccount {
   }
 
   private calFor(name?: string): DAVCalendar {
+    if (name === 'default') name = undefined;
     const cal = name ? this.cals.find((c) => String(c.displayName ?? '').toLowerCase() === name.toLowerCase() || c.url === name) : this.cals[0];
     if (!cal) throw new Error(`Calendar "${name ?? '(default)'}" not found`);
     return cal;
@@ -294,6 +316,29 @@ class CalDavCalendar implements CalendarAccount {
       if (obj) return { c, obj };
     }
     throw new Error('Event not found');
+  }
+
+  /** Guests aren't written back over CalDAV (update() leaves them as they are). */
+  readonly canChangeGuests = false;
+
+  async get(id: string) {
+    const { obj } = await this.findObject(id);
+    const ve = new ICAL.Component(ICAL.parse(obj.data)).getFirstSubcomponent('vevent');
+    if (!ve) return null;
+    const ev = new ICAL.Event(ve);
+    return {
+      id,
+      calendar: '',
+      title: ev.summary || '(busy)',
+      start: ev.startDate.isDate ? ev.startDate.toString().slice(0, 10) : ev.startDate.toJSDate().toISOString(),
+      end: ev.endDate.isDate ? ev.endDate.toString().slice(0, 10) : ev.endDate.toJSDate().toISOString(),
+      allDay: ev.startDate.isDate,
+      location: ev.location || null,
+      description: ev.description || null,
+      attendees: ev.attendees.map((x) => String(x.getFirstValue()).replace(/^mailto:/i, '')),
+      organizer: ev.organizer ? String(ev.organizer).replace(/^mailto:/i, '') : null,
+      busy: ve.getFirstPropertyValue('transp') !== 'TRANSPARENT',
+    };
   }
 
   async update(id: string, patch: Partial<NewEvent>) {

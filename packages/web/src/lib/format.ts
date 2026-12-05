@@ -44,7 +44,7 @@ export function clockTime(ts: number): string {
 }
 
 export function dateTime(ts: number | string): string {
-  const d = typeof ts === 'string' ? new Date(ts) : new Date(ts);
+  const d = typeof ts === 'string' ? parseWhen(ts) : new Date(ts);
   if (Number.isNaN(d.getTime())) return String(ts);
   return d.toLocaleString(undefined, {
     weekday: 'short',
@@ -55,9 +55,18 @@ export function dateTime(ts: number | string): string {
   });
 }
 
+/**
+ * A date or date-time string as a Date. A bare date ("2026-12-05", an all-day event) is that day in local time,
+ * not UTC midnight, which would show the day before anywhere west of UTC.
+ */
+export function parseWhen(s: string): Date {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s ?? '').trim());
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(s);
+}
+
 /** ISO string -> value for <input type="datetime-local"> in local time. */
 export function isoToLocalInput(iso: string): string {
-  const d = new Date(iso);
+  const d = parseWhen(iso);
   if (Number.isNaN(d.getTime())) return '';
   const pad = (x: number) => x.toString().padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;

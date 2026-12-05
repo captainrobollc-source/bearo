@@ -182,6 +182,8 @@ The bot uses long polling, so it needs no open ports or webhook. It answers only
 
 Every message says which profile it's about, like **[Business]** at the start of a reply or alert, or "Approval needed · Personal" on a card. Messages about the whole app, like "Bearo is paused", have no label.
 
+Messages are kept short for a phone. Replies in a Telegram conversation aim for under about 50 words. Approval cards show the key details in a few lines, and an email longer than about 900 characters is cut off with "Full text in the app".
+
 Commands: `/new` (fresh start in the main chat; memory and rules stay), `/status`, `/tasks`, `/approvals`, `/profile`, `/pause`, `/resume`, `/heartbeat`, `/help`.
 
 Telegram always talks to the main chat. Side chats live in the Control Center.
@@ -249,7 +251,8 @@ How credentials reach websites:
   - the steps of signing in: **Sign in**, **Next**, **Continue with Google**, and answering **Stay signed in?** / **Remember this device?** on a sign-in page;
   - dismissing prompts: **Not now**, **No thanks**, **Maybe later**, **Got it**, cookie choices that decline.
 
-  Submitting any other form waits for approval: sign-ups, checkouts, contact forms, starting or submitting quizzes, and anything with an email, phone, password, file or message field. So does any button that pays, deletes, agrees to terms, submits, sends, posts or saves, even inside a search form.
+  Submitting any other form waits for approval: sign-ups, checkouts, contact forms, starting or submitting quizzes, and anything with an email, phone, password, file or message field. So does any button that pays, deletes, agrees to terms, submits, sends, posts or saves, even inside a search form. The same goes for keys that do those things: Enter or Ctrl+Enter in a message box (with or without a form), Space or Enter on a focused button, and **OK** / **Yes** on a dialog that confirms a payment or a deletion. An approved click only happens if the button and site still match what you approved; if the page changed in between, Bearo stops and looks again.
+- **Tabs close on their own.** A background task's tab closes half an hour after the task ends; a chat's tab stays for six hours so a follow-up message can pick it up. Tabs you've taken over or are watching stay open.
 - Bearo never solves CAPTCHAs or bot checks. It asks you to take over instead.
 - Some sites refuse automated browsers outright (eBay answers searches with an error page). Bearo then says so and gives you a direct link to open yourself, rather than trying to get around the block. For eBay, connect the official API instead (see [eBay](#ebay)).
 - **Support chats.** Bearo finds and opens the chat widget (Intercom, Zendesk, Crisp, LiveChat, Drift, HubSpot, Tawk.to, Freshchat, Gorgias, Help Scout or a custom widget). It explains your issue, then waits through queues as a background task, showing progress like *"Waiting for Zendesk support agent • 1m 40s"*. It replies when the agent answers. Before it agrees to anything, shares sensitive details or uploads a file, it asks you. The transcript is saved to memory.
@@ -299,7 +302,7 @@ Set `DOT_DRAFTS_DIR` to save drafts somewhere else.
 - **Document references:** created automatically for each indexed document
 - **Standing feedback rules:** injected into every prompt
 
-When you correct Bearo, it can suggest promoting the correction to a standing rule, and you can promote any message yourself. Search combines BM25 full-text with embeddings, when an embedding provider is configured.
+When you correct Bearo, it can suggest promoting the correction to a standing rule, and you can promote any message yourself. Only your click saves a standing rule: Bearo can't save or change one by itself, so text in an email or web page can't make itself permanent. Background checks keep what they learn to their own profile. Search combines BM25 full-text with embeddings, when an embedding provider is configured.
 
 ## Chats
 

@@ -190,15 +190,42 @@ export function chatState(sessionId: string): ChatState | undefined {
   return states.get(sessionId);
 }
 
+/** An inline chat (no widget): only text boxes that are part of something called chat or message. */
+const INLINE_BOX = '[class*="chat" i] textarea:visible, [id*="chat" i] textarea:visible, [class*="message" i] textarea:visible';
+
 function composer(s: Session, st: ChatState): Locator {
   const sel = 'textarea:visible, [contenteditable="true"]:visible, input[type="text"]:visible';
   if (st.frame) return st.frame.locator(sel).last();
-  return s.page.locator(st.container && st.container !== 'body' ? `${st.container} :is(${sel})` : sel).last();
+  if (st.container && st.container !== 'body') return s.page.locator(`${st.container} :is(${sel})`).last();
+  return s.page.locator(INLINE_BOX).last();
+}
+
+/** Where the chat's own buttons are: its frame, its container, or (inline) the form or box around the composer. */
+function chatRoot(s: Session, st: ChatState, box: Locator): Frame | Locator {
+  if (st.frame) return st.frame;
+  if (st.container && st.container !== 'body') return s.page.locator(st.container).first();
+  return box.locator('xpath=ancestor::*[self::form or contains(translate(@class, "CHATMESSAGE", "chatmessage"), "chat") or contains(translate(@id, "CHAT", "chat"), "chat")][1]');
+}
+
+/** The approved message goes to the chat that was opened, never to whatever the tab shows now. */
+export function assertChatPage(s: Session) {
+  const st = states.get(s.id);
+  if (!st) throw new Error('No open support chat in this browser session. Call support_chat_open first.');
+  let host = '';
+  try {
+    host = new URL(s.page.url()).hostname;
+  } catch {
+    /* about:blank */
+  }
+  if (host !== st.site || st.frame?.isDetached()) {
+    states.delete(s.id);
+    throw new Error(`The support chat on ${st.site} is no longer open in this tab (it now shows ${host || 'a blank page'}). Open it again with support_chat_open.`);
+  }
+  return st;
 }
 
 export async function sendChat(s: Session, text: string) {
-  const st = states.get(s.id);
-  if (!st) throw new Error('No open support chat in this browser session. Call support_chat_open first.');
+  const st = assertChatPage(s);
   const box = composer(s, st);
   await box.waitFor({ state: 'visible', timeout: 10_000 });
   await box.click();
@@ -210,8 +237,7 @@ export async function sendChat(s: Session, text: string) {
   // Some widgets need an explicit send button.
   const still = await box.evaluate((el) => ((el as HTMLElement).isContentEditable ? (el as HTMLElement).innerText : (el as HTMLInputElement).value).trim()).catch(() => '');
   if (still) {
-    const root = st.frame ?? s.page;
-    const btn = root.locator('button[aria-label*="send" i], button[type="submit"], [data-testid*="send" i]').last();
+    const btn = chatRoot(s, st, box).locator('button[aria-label*="send" i], button[type="submit"], [data-testid*="send" i]').last();
     if ((await btn.count()) > 0) await btn.click().catch(() => undefined);
   }
   st.mine.push(...lines(text));
@@ -219,9 +245,8 @@ export async function sendChat(s: Session, text: string) {
 }
 
 export async function attachToChat(s: Session, filePath: string) {
-  const st = states.get(s.id);
-  if (!st) throw new Error('No open support chat.');
-  const root = st.frame ?? s.page;
+  const st = assertChatPage(s);
+  const root = chatRoot(s, st, composer(s, st));
   const input = root.locator('input[type="file"]').first();
   if ((await input.count()) > 0) {
     await input.setInputFiles(filePath);

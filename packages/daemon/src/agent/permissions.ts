@@ -79,21 +79,24 @@ export function evalCondition(v: unknown, c: RuleCondition): boolean {
       return lc(v) === lc(c.value);
     case 'not_equals':
       return lc(v) !== lc(c.value);
+    // Rules only ever approve, so a list passes only when every item does: "to contains @work.com" must not
+    // approve an email that also goes to an outside address.
     case 'contains':
-      return Array.isArray(v) ? v.some((x) => lc(x).includes(lc(c.value))) : lc(v).includes(lc(c.value));
+      return Array.isArray(v) ? v.length > 0 && v.every((x) => lc(x).includes(lc(c.value))) : lc(v).includes(lc(c.value));
     case 'not_contains':
       return Array.isArray(v) ? !v.some((x) => lc(x).includes(lc(c.value))) : !lc(v).includes(lc(c.value));
     case 'matches':
       try {
         const re = new RegExp(String(c.value ?? ''), 'i');
-        return Array.isArray(v) ? v.every((x) => re.test(String(x))) : re.test(String(v ?? ''));
+        return Array.isArray(v) ? v.length > 0 && v.every((x) => re.test(String(x))) : re.test(String(v ?? ''));
       } catch {
         return false;
       }
+    // A missing amount is not zero.
     case 'lte':
-      return Number(v) <= Number(c.value);
+      return !isEmpty && !Array.isArray(v) && Number.isFinite(Number(v)) && Number(v) <= Number(c.value);
     case 'gte':
-      return Number(v) >= Number(c.value);
+      return !isEmpty && !Array.isArray(v) && Number.isFinite(Number(v)) && Number(v) >= Number(c.value);
     case 'in': {
       const set = new Set(list.map((s) => s.toLowerCase()));
       return Array.isArray(v) ? v.length > 0 && v.every((x) => set.has(lc(x))) : set.has(lc(v));

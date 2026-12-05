@@ -8,29 +8,39 @@ import { register, S, ok, fail, type ToolDef } from '../agent/tools.js';
 
 // ─── Local filesystem (gated, limited to allowed roots) ────────────────────
 
-function resolveAllowed(p: string): string {
-  const abs = path.resolve(p.replace(/^~(?=$|[\\/])/, process.env.USERPROFILE || process.env.HOME || '~'));
-  let real = abs;
-  try {
-    real = fs.realpathSync(abs);
-  } catch {
-    // new file: check its parent
+/**
+ * The real, long form of a path: the native resolver expands Windows short names (PROJEC~2) and drops stream
+ * suffixes (::$DATA), which the JS one keeps, and either would get past the checks below. For a path that doesn't
+ * exist yet, its nearest existing folder is resolved and the rest added back.
+ */
+function realPath(abs: string): string {
+  let head = abs;
+  const rest: string[] = [];
+  for (;;) {
     try {
-      real = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs));
+      return path.join(fs.realpathSync.native(head), ...rest);
     } catch {
-      /* keep abs */
+      const up = path.dirname(head);
+      if (up === head) return abs;
+      rest.unshift(path.basename(head));
+      head = up;
     }
   }
+}
+
+function resolveAllowed(p: string): string {
+  const abs = path.resolve(p.replace(/^~(?=$|[\/])/, process.env.USERPROFILE || process.env.HOME || '~'));
+  // A colon past the drive letter names an alternate data stream on Windows.
+  if (process.platform === 'win32' && abs.slice(2).includes(':')) throw new Error(`"${abs}" isn't a valid file path.`);
+  const real = realPath(abs);
   const norm = (x: string) => (process.platform === 'win32' ? x.toLowerCase() : x);
-  const ok = config.machine.allowedRoots.some((root) => {
-    const r = norm(path.resolve(root));
-    const t = norm(real);
-    return t === r || t.startsWith(r + path.sep);
-  });
+  const inside = (t: string, r: string) => t === r || t.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
+  const t = norm(real);
+  const ok = config.machine.allowedRoots.some((root) => inside(t, norm(realPath(path.resolve(root)))));
   if (!ok) throw new Error(`"${abs}" is outside the allowed folders (${config.machine.allowedRoots.join(', ')}). Ask the user to add it to machine.allowedRoots.`);
   // Bearo's own data (session token, workspace, keychain fallback) and .env are never readable by the agent.
-  const denied = [paths.data, path.join(ROOT, '.env')].map((d) => norm(path.resolve(d)));
-  if (denied.some((d) => norm(real) === d || norm(real).startsWith(d + path.sep))) throw new Error(`"${abs}" is Bearo's private data and can't be accessed.`);
+  const denied = [paths.data, path.join(ROOT, '.env')].map((d) => norm(realPath(path.resolve(d))));
+  if (denied.some((d) => inside(t, d))) throw new Error(`"${abs}" is Bearo's private data and can't be accessed.`);
   return real;
 }
 
@@ -93,7 +103,8 @@ const fsWrite: ToolDef = {
       summary: p,
       reason: exists && !a.append ? 'Overwrites an existing file.' : 'Writes to your disk.',
       payload: { path: p, append: !!a.append, exists, content: truncate(String(a.content), 20_000) },
-      editable: ['content'],
+      // A card that shows only part of the file can't be edited: saving it would write the shortened text.
+      editable: String(a.content ?? '').length > 20_000 ? [] : ['content'],
       whitelistable: !(exists && !a.append),
       profileId: ctx.profile,
     };

@@ -1,6 +1,6 @@
 import type { CalendarPayload, EmailPayload } from '@dot/shared';
 import { profileName } from '../core/config.js';
-import { fmtDateTime, safeFileName, truncate } from '../core/util.js';
+import { fmtDateTime, fmtWhen, parseWhen, safeFileName, truncate } from '../core/util.js';
 import { redact } from '../core/vault.js';
 import { register, S, ok, fail, type Args, type Gate, type ToolContext, type ToolDef } from '../agent/tools.js';
 import { connectors } from '../connectors/registry.js';
@@ -163,7 +163,15 @@ const emailSend: ToolDef = {
   available: (p) => connectors.mailFor(p).length > 0,
   title: (a) => `Send “${truncate(a.subject ?? '', 40)}”`,
   gate: (a, ctx) => emailGate(a, ctx),
-  applyEdits: (args, p) => ({ ...args, to: toList(p.to), cc: toList(p.cc), bcc: toList(p.bcc), subject: p.subject, body: p.body }),
+  // Only the fields the user changed come in; everything else stays as the agent wrote it.
+  applyEdits: (args, p) => ({
+    ...args,
+    ...('to' in p ? { to: toList(p.to) } : {}),
+    ...('cc' in p ? { cc: toList(p.cc) } : {}),
+    ...('bcc' in p ? { bcc: toList(p.bcc) } : {}),
+    ...('subject' in p ? { subject: p.subject } : {}),
+    ...('body' in p ? { body: p.body } : {}),
+  }),
   async run(a, ctx) {
     const acct = pick(connectors.mailFor(ctx.profiles), a.account, ctx, 'email');
     const id = await acct.send({ to: toList(a.to), cc: toList(a.cc), bcc: toList(a.bcc), subject: a.subject, body: a.body, inReplyTo: a.in_reply_to });
@@ -212,8 +220,8 @@ const calendarEvents: ToolDef = {
   available: (p) => connectors.calendarsFor(p).length > 0,
   title: () => 'Checked calendar',
   async run(a, ctx) {
-    const from = a.from ? new Date(a.from) : new Date();
-    const to = a.to ? new Date(a.to) : new Date(from.getTime() + (a.days ?? 7) * 86400_000);
+    const from = a.from ? parseWhen(a.from) : new Date();
+    const to = a.to ? endOf(a.to) : new Date(from.getTime() + (a.days ?? 7) * 86400_000);
     const { events, errors } = await eventsInScope(ctx, from, to, a.account);
     return ok(
       [`Events ${from.toDateString()} → ${to.toDateString()}:`, ...events.map((x) => fmtEvent(x.e, x.acct)), ...errors.map((e) => `ERROR ${e}`)].join('\n'),
@@ -242,8 +250,8 @@ const calendarAvailability: ToolDef = {
   available: (p) => connectors.calendarsFor(p).length > 0,
   title: () => 'Checked availability',
   async run(a, ctx) {
-    const from = new Date(a.from);
-    const to = new Date(a.to);
+    const from = parseWhen(a.from);
+    const to = endOf(a.to);
     const { events, errors } = await eventsInScope(ctx, from, to);
     const busy = events
       .filter((x) => x.e.busy && !x.e.allDay)
@@ -302,13 +310,55 @@ function calGate(a: Args, ctx: ToolContext, action: 'create' | 'update' | 'delet
   return {
     kind: 'calendar',
     title: `${action === 'create' ? 'Add' : action === 'update' ? 'Change' : 'Delete'} “${payload.title}”${attendees.length ? ` and invite ${attendees.length}` : ''}`,
-    summary: payload.start ? `${fmtDateTime(Date.parse(payload.start))}` : String(a.event_id ?? ''),
+    summary: payload.start ? fmtWhen(payload.start) : String(a.event_id ?? ''),
     reason: attendees.length ? 'Sends calendar invitations to other people.' : action === 'delete' ? 'Deletes a calendar event.' : 'Changes your calendar.',
     payload: { ...payload, eventId: a.event_id ?? null } as unknown as Record<string, unknown>,
     editable: action === 'delete' ? [] : ['title', 'start', 'end', 'location', 'description', 'attendees'],
     whitelistable: action !== 'delete',
     profileId: acct.cfg.profileId,
   };
+}
+
+/**
+ * A change to an existing event, shown against the event as it is now: its real title and time, and which guests
+ * the new list adds and which it drops (they get cancellations), since "attendees" replaces the whole list.
+ */
+async function calUpdateGate(a: Args, ctx: ToolContext): Promise<Gate> {
+  const g = calGate(a, ctx, 'update');
+  const acct = pick(connectors.calendarsFor(ctx.profiles), a.account, ctx, 'calendar');
+  const list = a.attendees === undefined ? null : toList(a.attendees);
+  if (list && !acct.canChangeGuests) throw new Error("This calendar (CalDAV) can't change who's invited. Leave attendees out, or tell the user to change the guests themself.");
+  const cur = await acct.get(String(a.event_id ?? '')).catch(() => null);
+  if (!cur) {
+    if (list) g.reason = 'Replaces the whole guest list (the current one couldn’t be read): anyone left out gets a cancellation.';
+    return g;
+  }
+  const p = g.payload as Record<string, unknown>;
+  p.title = a.title ?? cur.title;
+  p.start = a.start ?? cur.start;
+  p.end = a.end ?? cur.end;
+  p.allDay = a.all_day ?? cur.allDay;
+  if (a.location === undefined && cur.location) p.location = cur.location;
+  const low = (x: string) => x.toLowerCase();
+  const added = list ? list.filter((x) => !cur.attendees.some((y) => low(y) === low(x))) : [];
+  const removed = list ? cur.attendees.filter((x) => !list.some((y) => low(y) === low(x))) : [];
+  p.attendees = list ?? cur.attendees;
+  g.title = `Change “${p.title}”${added.length ? ` · invite ${added.length}` : ''}${removed.length ? ` · remove ${removed.length}` : ''}`;
+  g.summary = fmtWhen(String(p.start));
+  g.reason = [
+    added.length ? `Invites ${added.join(', ')}.` : '',
+    removed.length ? `Removes ${removed.join(', ')} from the event; they’ll get a cancellation.` : '',
+    cur.attendees.length && !removed.length ? 'Guests are told about the change.' : '',
+  ]
+    .filter(Boolean)
+    .join(' ') || 'Changes your calendar.';
+  return g;
+}
+
+/** The end of a range: a bare date means through the end of that day. */
+function endOf(s: string): Date {
+  const d = parseWhen(s);
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(s).trim()) ? new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1) : d;
 }
 
 /** Work the user started themself (a chat message, Telegram, a schedule they set up), not Bearo's own background reviews. */
@@ -375,7 +425,7 @@ const calendarCreate: ToolDef = {
       description: a.description,
       attendees: toList(a.attendees),
     });
-    return ok(`Created event ${e.id}.`, `${fmtDateTime(Date.parse(a.start))}`, { id: e.id });
+    return ok(`Created event ${e.id}.`, fmtWhen(String(a.start)), { id: e.id });
   },
 };
 
@@ -395,13 +445,13 @@ const calendarUpdate: ToolDef = {
       all_day: S.bool('All-day'),
       location: S.str('Location'),
       description: S.str('Notes'),
-      attendees: S.arr({ type: 'string' }, 'Full new attendee list'),
+      attendees: S.arr({ type: 'string' }, 'The FULL new guest list: it replaces the current one, so include everyone who should stay invited. Leave out to keep the guests as they are.'),
     },
     ['event_id'],
   ),
   available: (p) => connectors.calendarsFor(p).length > 0,
   title: () => 'Update a calendar event',
-  gate: (a, ctx) => calGate(a, ctx, 'update'),
+  gate: (a, ctx) => calUpdateGate(a, ctx),
   applyEdits: calEditFields,
   async run(a, ctx) {
     const acct = pick(connectors.calendarsFor(ctx.profiles), a.account, ctx, 'calendar');
@@ -592,9 +642,10 @@ const canvasSubmit: ToolDef = {
     if (type === 'online_upload' && !draft) throw new Error('online_upload needs draft_id (save the draft first).');
     // Freeze exactly what will be handed in: the card shows all of it, and run() submits this, not a fresh read.
     let frozen: FrozenSubmission | null = null;
+    // The card names the assignment Canvas has under these ids, not the name the model gave: a wrong id must show.
+    const x = await acct.assignmentFull(a.course_id, a.assignment_id);
+    if (!x.submission_types.includes(type)) throw new Error(`“${x.name}” takes ${x.submission_types.join(', ') || 'no online submission'}, not ${type}.`);
     if (type === 'online_upload') {
-      const x = await acct.assignmentFull(a.course_id, a.assignment_id);
-      if (!x.submission_types.includes('online_upload')) throw new Error(`This assignment takes ${x.submission_types.join(', ')}, not a file upload.`);
       const format = submissionFormat(x.allowed_extensions, a.format);
       const title = draft!.title ?? 'submission';
       const text = mdToText(draft!.text!);
@@ -609,14 +660,14 @@ const canvasSubmit: ToolDef = {
     const url = type === 'online_url' ? String(a.url).trim() : null;
     return {
       kind: 'canvas_submission',
-      title: `Submit “${a.assignment_name ?? a.assignment_id}” on Canvas`,
+      title: `Submit “${x.name}” on Canvas`,
       summary: url ?? (frozen?.file ? `Upload ${frozen.file} · ${frozen.words} words` : `${frozen!.words} words — ${truncate(frozen!.text.replace(/\s+/g, ' '), 140)}`),
       reason: 'Submitting coursework is final and on your behalf.',
       payload: {
         account: acct.cfg.id,
         courseId: a.course_id,
         assignmentId: a.assignment_id,
-        assignment: a.assignment_name ?? null,
+        assignment: x.name,
         type,
         file: frozen?.file ?? null,
         draftId: draft?.id ?? null,

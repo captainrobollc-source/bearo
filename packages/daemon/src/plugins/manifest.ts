@@ -108,6 +108,7 @@ export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean
   if (main) {
     const norm = main.replace(/\\/g, '/').replace(/^\.\//, '');
     if (norm.startsWith('/') || /^[a-z]:/i.test(norm) || norm.split('/').includes('..')) errors.push('"main" must be a path inside the plugin folder.');
+    else if (norm.split('/')[0]!.toLowerCase() === 'tests') errors.push(`"main" can't be in the tests folder.`);
     else if (!/\.mjs$/.test(norm)) errors.push('"main" must end in .mjs (an ES module).');
     else if (!fileExists(norm)) errors.push(`"main" file "${norm}" was not found in the plugin folder.`);
     main = norm;

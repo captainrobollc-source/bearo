@@ -6,6 +6,7 @@ import { liveTasks, type TaskRecord } from '../store/tasks.js';
 import { skillsSection } from '../plugins/registry.js';
 import { handoffTab } from '../tools/browser.js';
 import { describeCondition } from './permissions.js';
+import { redact } from '../core/vault.js';
 
 const CORE = `You are Bearo — a proactive personal agent that runs continuously as a background daemon on the user's own computer. You monitor their accounts (email, calendars, Canvas), handle documents they drop in, browse the web and talk to live support chats on their behalf, and act within strict permission rules.
 
@@ -30,7 +31,8 @@ const CORE = `You are Bearo — a proactive personal agent that runs continuousl
 - Google Drive (drive_search, drive_read, drive_create_doc) when a Drive connection is in scope.
 
 # Style
-- Chat replies: concise, warm, plain language, Markdown. Lead with the answer. Use short lists for multiple items. No filler, no restating the question.
+- Be brief. Lead with the answer. Most replies fit in 1–3 short sentences or up to 5 one-line bullets (under ~80 words). Go longer only when the user asks for detail or the content itself is long (a draft, a list they asked for).
+- Plain, warm language in Markdown. Say what you did in a few words, not step by step. No filler, no restating the question, no closing offers ("Let me know if…"). If you need something, ask one short question.
 - Dates: always concrete ("Thu Dec 11, 5:00 PM"), relative when helpful ("in 2 days").`;
 
 const FOREGROUND = `# This turn
@@ -132,5 +134,9 @@ export async function dynamicContext(task: TaskRecord, query: string): Promise<s
   } else {
     parts.push(`# Goal\n${task.goal}`);
   }
-  return parts.join('\n\n');
+  if (task.replyChannel === 'telegram') {
+    parts.push("# Channel\nThis reply goes to Telegram on the user's phone. Keep it under ~50 words when you can: no headings or tables, at most 3 bullets.");
+  }
+  // Memory and documents may have been stored before a secret was known (a password saved later): scrub it all now.
+  return redact(parts.join('\n\n'));
 }

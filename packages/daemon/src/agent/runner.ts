@@ -6,7 +6,7 @@ import { getSettings } from '../core/settings.js';
 import { redact } from '../core/vault.js';
 import { AbortError, errMsg, isAbort, now, truncate } from '../core/util.js';
 import { llm, NoProviderError } from '../llm/router.js';
-import type { Part, ToolCall } from '../llm/types.js';
+import type { LlmMessage, Part, ToolCall } from '../llm/types.js';
 import { cancelApprovalsForTask, getApproval, saveApproval, type ApprovalRecord } from '../store/approvals.js';
 import { addMessage, StreamingMessage, updateActivity, startActivity, getActivity } from '../store/messages.js';
 import { audit, rules } from '../store/misc.js';
@@ -169,20 +169,14 @@ export class Runner {
   resume(taskId: string) {
     const t = getTask(taskId);
     if (!t || t.status !== 'paused') return t;
-    holdStatus(taskId, null);
     const w = t.state.waiting;
-    if (w && !t.state.resolution) {
-      t.status = w.type === 'approval' ? 'waiting_approval' : 'waiting_human';
-      saveTask(t);
-    } else if (t.wakeAt && t.wakeAt > now()) {
-      t.status = 'sleeping';
-      saveTask(t);
-      this.scheduleWake();
-    } else {
-      t.status = 'queued';
-      saveTask(t);
-      this.enqueue(taskId);
-    }
+    t.status = w && !t.state.resolution ? (w.type === 'approval' ? 'waiting_approval' : 'waiting_human') : t.wakeAt && t.wakeAt > now() ? 'sleeping' : 'queued';
+    // Paused and resumed while the loop is still finishing a tool: hold the new status, or the loop's own copy
+    // writes "running" back over it on its way out and nothing ever runs the task again. The loop's end queues it.
+    holdStatus(taskId, this.running.has(taskId) ? t.status : null);
+    saveTask(t);
+    if (t.status === 'sleeping') this.scheduleWake();
+    if (t.status === 'queued') this.enqueue(taskId);
     addStep(taskId, 'info', 'Resumed');
     hub.emit('status.dirty');
     return getTask(taskId);
@@ -234,10 +228,16 @@ export class Runner {
     a.decidedVia = via;
     a.note = note ?? null;
     if (decision === 'approve' && edited) {
-      const allowed: Record<string, unknown> = {};
-      for (const k of a.editableFields) if (k in edited) allowed[k] = edited[k];
-      a.payload = { ...a.payload, ...allowed };
-      a.args = applyEdits(tool, a.args, a.payload, a.editableFields);
+      // Only fields the user actually changed: the card's display defaults (an empty title on an event update, text
+      // cut short for display, redacted values) must never be written back over what the action would do.
+      const changed: Record<string, unknown> = {};
+      for (const k of a.editableFields) {
+        if (k in edited && JSON.stringify(edited[k]) !== JSON.stringify(a.payload[k])) changed[k] = edited[k];
+      }
+      if (Object.keys(changed).length) {
+        a.payload = { ...a.payload, ...changed };
+        a.args = applyEdits(tool, a.args, changed, Object.keys(changed));
+      }
     }
     saveApproval(a);
     hub.emit('approval.decided', a);
@@ -420,6 +420,21 @@ export class Runner {
       if (signal.aborted) throw new AbortError();
       if (this.globalPaused) throw new PausedError();
       const call = p.calls[p.index]!;
+      if (task.state.inFlight === call.id) {
+        // An approved action was running when Bearo stopped or the task was paused: it may already have happened.
+        task.state.inFlight = undefined;
+        task.state.messages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          name: call.name,
+          content: 'This approved action was interrupted while it was running, so it may or may not have gone through. Check whether it happened before doing anything else; do not simply run it again.',
+          isError: true,
+        });
+        addStep(task.id, 'info', `Interrupted while running: ${call.name}`);
+        p.index++;
+        saveTask(task, { silent: true });
+        continue;
+      }
       const r = await this.executeCall(task, call, signal);
       if (r === 'suspend' || r === 'complete') return r;
       p.index++;
@@ -579,9 +594,17 @@ export class Runner {
       return 'done';
     }
     updateActivity(activityId, { status: 'running', tier, summary: tier === 3 ? 'Approved — running' : null });
+    // Saved before it runs (with the approval it consumed), so a restart can't run an approved action twice.
+    const once = decision !== 'auto';
+    if (once) {
+      task.state.inFlight = call.id;
+      saveTask(task, { silent: true });
+    }
     try {
       result = await tool.run(args, ctx);
+      if (once) task.state.inFlight = undefined;
     } catch (e) {
+      if (once && !ctx.signal.aborted) task.state.inFlight = undefined;
       // Only a real stop (cancel, pause, kill switch) aborts the task. An error that merely says
       // "aborted" (Chrome's net::ERR_ABORTED, a cancelled fetch) is an ordinary tool error the agent can handle.
       if (ctx.signal.aborted) {
@@ -681,6 +704,17 @@ export class Runner {
         const ctx = this.ctxFor(task, actId, signal, profile);
         addStep(task.id, 'approval', `Approved: ${approval.title}`);
         outcome = await this.invoke(task, tool, call, approval.args, actId, ctx, 3, null, 'approved');
+      } else if (r.approved) {
+        // Approved, but the tool (a plugin, an MCP server) or the approval is gone: that's not the user saying no.
+        task.state.messages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          name: call.name,
+          content: `The user approved this, but it couldn't run: ${tool ? 'the approval record is missing' : `the tool "${call.name}" is no longer available`}. Tell the user it didn't happen.`,
+          isError: true,
+        });
+        if (approval?.activityId) updateActivity(approval.activityId, { status: 'error', summary: "Approved, but couldn't run" });
+        addStep(task.id, 'error', `Couldn't run approved action: ${approval?.title ?? call.name}`);
       } else {
         const note = r.note ? ` Their note: "${r.note}"` : '';
         task.state.messages.push({
@@ -708,9 +742,12 @@ export class Runner {
 
   /** Summarize older turns when the context grows too large. */
   private async compact(task: TaskRecord, signal: AbortSignal) {
+    trimImages(task.state.messages);
     const msgs = task.state.messages;
-    // The model's saved reasoning (providerState) is opaque and doesn't count toward the size of the conversation.
-    const size = JSON.stringify(msgs, (k, v) => (k === 'providerState' ? undefined : v)).length;
+    // The model's saved reasoning (providerState) is opaque and doesn't count toward the size of the conversation,
+    // and an image counts as what it costs the model, not as its base64 (one screenshot would otherwise trigger a
+    // summary on every turn).
+    const size = JSON.stringify(msgs, (k, v) => (k === 'providerState' ? undefined : k === 'data' && typeof v === 'string' && v.length > 2000 ? 'x'.repeat(2000) : v)).length;
     if (size < COMPACT_AT_CHARS || msgs.length < 16) return;
     let split = -1;
     for (let i = msgs.length - 12; i > 1; i--) {
@@ -742,6 +779,18 @@ export class Runner {
     }
     task.state.messages = [msgs[0]!, { role: 'user', content: `[Summary of earlier progress]\n${summary}` }, ...msgs.slice(split)];
     addStep(task.id, 'info', 'Compressed earlier context');
+  }
+}
+
+/** Keep only the last few screenshots in a task's conversation: older ones are stale, and they fill memory and storage. */
+function trimImages(msgs: LlmMessage[], keep = 2) {
+  let seen = 0;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]!;
+    if (typeof m.content === 'string' || !m.content.some((p) => p.type === 'image')) continue;
+    if (m.role === 'assistant') continue;
+    const content = m.content.map((p) => (p.type === 'image' && ++seen > keep ? { type: 'text' as const, text: '[earlier screenshot removed]' } : p));
+    msgs[i] = { ...m, content } as LlmMessage;
   }
 }
 

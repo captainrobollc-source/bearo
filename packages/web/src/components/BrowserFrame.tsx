@@ -107,19 +107,25 @@ export function BrowserFrame({ session, onClose }: { session: BrowserSession; on
     return () => document.removeEventListener('paste', onPaste);
   }, [human, session.id]);
 
+  // Pointer events carry no click count (detail is 0), so double- and triple-clicks are counted here.
+  const clicks = useRef({ at: 0, x: 0, y: 0, n: 0 });
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (!human) return;
     e.preventDefault();
     viewRef.current?.focus({ preventScroll: true });
     (e.target as Element).setPointerCapture?.(e.pointerId);
     const { x, y } = toPage(e.clientX, e.clientY);
+    const c = clicks.current;
+    const t = Date.now();
+    c.n = t - c.at < 500 && Math.abs(e.clientX - c.x) < 6 && Math.abs(e.clientY - c.y) < 6 ? Math.min(c.n + 1, 3) : 1;
+    Object.assign(c, { at: t, x: e.clientX, y: e.clientY });
     send({
       kind: 'mouse',
       type: 'mousePressed',
       x,
       y,
       button: BUTTONS[e.button] ?? 'left',
-      clickCount: e.detail || 1,
+      clickCount: clicks.current.n || 1,
       modifiers: modifiers(e),
     });
   };
@@ -132,7 +138,7 @@ export function BrowserFrame({ session, onClose }: { session: BrowserSession; on
       x,
       y,
       button: BUTTONS[e.button] ?? 'left',
-      clickCount: e.detail || 1,
+      clickCount: clicks.current.n || 1,
       modifiers: modifiers(e),
     });
   };
@@ -155,12 +161,14 @@ export function BrowserFrame({ session, onClose }: { session: BrowserSession; on
       });
     }
   };
+  // AltGr (Ctrl+Alt on Windows) types characters like @ or € on many keyboards: that's text, not a shortcut.
+  const printable = (e: KeyboardEvent<HTMLDivElement>) => e.key.length === 1 && (e.getModifierState('AltGraph') || (!e.ctrlKey && !e.metaKey && !e.altKey));
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!human) return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && (e.key === 'v' || e.key === 'V')) return; // handled by the paste listener
     e.preventDefault();
-    if (e.key.length === 1 && !mod && !e.altKey) {
+    if (printable(e)) {
       send({ kind: 'text', text: e.key });
       return;
     }
@@ -168,8 +176,7 @@ export function BrowserFrame({ session, onClose }: { session: BrowserSession; on
   };
   const onKeyUp = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!human) return;
-    const mod = e.ctrlKey || e.metaKey;
-    if (e.key.length === 1 && !mod && !e.altKey) return;
+    if (printable(e)) return;
     e.preventDefault();
     send({ kind: 'key', type: 'keyUp', key: e.key, code: e.code, modifiers: modifiers(e) });
   };

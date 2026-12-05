@@ -523,6 +523,8 @@ export interface BrowserActionPayload {
   target: string; // human description of the element
   reason: string;
   screenshot?: string | null; // base64 jpeg of the page when gated
+  /** What will be typed (browser_type). */
+  text?: string;
 }
 
 export interface Approval {

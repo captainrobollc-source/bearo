@@ -7,7 +7,7 @@ import { hostMatches, hostOf, sleep, truncate, uid } from '../core/util.js';
 import { HARD_FLAGS, sensitiveFlags } from '../agent/permissions.js';
 import { register, S, ok, fail, type Args, type Gate, type ToolContext, type ToolDef, type ToolResult } from '../agent/tools.js';
 import { browser, type Session } from '../browser/manager.js';
-import { attachToChat, chatState, endChat, openChat, PROVIDERS, sendChat, transcript, waitForReply } from '../browser/support-chat.js';
+import { assertChatPage, attachToChat, chatState, endChat, openChat, PROVIDERS, sendChat, transcript, waitForReply } from '../browser/support-chat.js';
 import { connectors } from '../connectors/registry.js';
 import { MAIN_CHAT } from '../store/chats.js';
 import { createNote } from '../store/memory.js';
@@ -109,13 +109,17 @@ async function pageSummary(s: Session, withText = true): Promise<string> {
 
 // ─── risk classification for clicks / submits ──────────────────────────────
 
-const MONEY = /\b(pay|payment|purchase|buy|place (your |my )?order|checkout|check out|complete (order|purchase)|subscribe|upgrade|donate|transfer|send money|confirm (payment|purchase|order)|add (a )?(payment|card)|start (free )?trial|book now|reserve now)\b/i;
-const DESTRUCTIVE = /\b(delete|remove|erase|cancel (my |this )?(account|subscription|order|membership|plan)|close (my )?account|deactivate|unsubscribe|discard)\b/i;
+const MONEY = /\b(pay|payment|purchase|buy|place (your |my )?order|checkout|check out|complete (order|purchase)|subscribe|upgrade|donate|transfer|send money|confirm (payment|purchase|order)|add (a )?(payment|card)|start (free )?trial|book now|reserve now|paypal|venmo|cash ?app|klarna|affirm|afterpay|zelle|apple pay|google pay|shop ?pay)\b/i;
+const DESTRUCTIVE = /\b(delete|remove|erase|trash|empty( the)? (trash|bin|folder|spam|cart)|permanently|wipe|purge|factory reset|cancel (my |this )?(account|subscription|order|membership|plan)|close (my )?account|deactivate|unsubscribe|discard)\b/i;
 const TERMS = /\b(i agree|agree( and continue)?|accept( all| terms| and continue)?|consent|i understand)\b/i;
-const PRIVACY_CHOICE = /\b(reject( all)?|decline|necessary only|essential only|only (necessary|essential)|manage (preferences|cookies))\b/i;
+/** A cookie banner's privacy answers: the whole label, so "Decline offer" or "Reject and send" isn't one. */
+const PRIVACY_CHOICE =
+  /^((reject|decline|refuse|deny)( all)?( (cookies|optional cookies|non-essential( cookies)?|tracking))?|(use )?(strictly )?(necessary|essential)( cookies)? only|only (allow |use )?(necessary|essential)( cookies)?|manage (preferences|cookies|cookie settings)|cookie (settings|preferences))$/i;
+/** "OK" / "Yes" that answers a dialog: what the dialog says decides. */
+const DIALOG_ANSWER = /^(ok(ay)?|yes|yes,? (do it|i'?m sure|continue)|continue|proceed|i'?m sure|do it)$/i;
 /** Buttons that only move around, sign in, dismiss something or show more. */
 const SAFE_NAV =
-  /^((sign|log) ?in( with [\w .'-]{1,30})?|continue( with [\w .'-]{1,30}| as [\w .@'-]{1,40})?|next|verify|search|go|ok(ay)?|back|close|dismiss|got it|show more|load more|see more|view( all| more)?|details|expand|collapse|menu|skip( for now)?|not now|no,? thanks|maybe later|remind me later|use another account|(show|see|view) results)$/i;
+  /^((sign|log) ?in( with [\w .'-]{1,30})?|continue( with (google|apple|microsoft|facebook|github|linkedin|x|twitter|email|phone|sso|your (school|work|organization) account)| as [\w .@'-]{1,40})?|next|verify|search|go|ok(ay)?|back|close|dismiss|got it|show more|load more|see more|view( all| more)?|details|expand|collapse|menu|skip( for now)?|not now|no,? thanks|maybe later|remind me later|use another account|(show|see|view) results)$/i;
 const SUBMITTY = /\b(submit|send|post|publish|confirm|apply|sign ?up|register|save( changes)?|update|request|file (a )?claim|start (a )?return|report)\b/i;
 /** Words that still ask even in a form that only loads a page. */
 const SENDS = /\b(submit|send|post|publish|confirm|sign ?up|register|save|request|report|file (a )?claim|start (a )?return)\b/i;
@@ -143,16 +147,21 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
   const intent = String(a.intent ?? '').toLowerCase();
   let hard = false;
   let reason = '';
+  let dialog = '';
   if (MONEY.test(text) || intent === 'purchase' || intent === 'pay') {
     hard = true;
     reason = 'Looks like it spends money or starts a paid commitment.';
   } else if (DESTRUCTIVE.test(text) || intent === 'delete') {
     hard = true;
     reason = 'Looks destructive (delete / cancel / remove).';
-  } else if ((TERMS.test(text) && !PRIVACY_CHOICE.test(text)) || intent === 'agree') {
+  } else if ((TERMS.test(text) && !PRIVACY_CHOICE.test(label)) || intent === 'agree') {
     hard = true;
     reason = 'Agrees to terms or consents on your behalf.';
-  } else if (SAFE_NAV.test(label) || PRIVACY_CHOICE.test(text)) {
+  } else if (DIALOG_ANSWER.test(label) && (dialog = await browser.dialogText(s, a.ref)) && (MONEY.test(dialog) || DESTRUCTIVE.test(dialog) || TERMS.test(dialog))) {
+    // "OK" on "Permanently delete 120 messages?" is the delete.
+    hard = true;
+    reason = `Confirms: “${truncate(dialog, 120)}”`;
+  } else if (SAFE_NAV.test(label) || PRIVACY_CHOICE.test(label)) {
     return null;
   } else if (SIGN_IN_ANSWER.test(label) && onSignInPage(s.page.url()) && STAY_SIGNED_IN.test(await browser.visibleText(s))) {
     // Answering "Stay signed in?" on a sign-in page is part of logging in, not sending anything.
@@ -178,8 +187,28 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
     payload: payload as unknown as Record<string, unknown>,
     editable: [],
     whitelistable: !hard,
-    profileId: ctx.profile,
+    profileId: s.profileId || ctx.profile,
+    // What was approved: run() checks the button and site are still these before it clicks.
+    args: { ...a, expect: { text: norm(d.text), host: hostOf(s.page.url()), session: s.id } },
   };
+}
+
+const norm = (t: string | null | undefined) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
+
+/**
+ * An approved click or submit runs only on what the card showed. After a wait the page may have re-rendered ("Pay $5"
+ * is now "Pay $500" under the same ref) or the tab changed.
+ */
+async function stillApproved(s: Session, a: Args): Promise<string | null> {
+  const e = a.expect as { text: string; host: string; session: string } | undefined;
+  if (!e) return null;
+  if (s.id !== e.session) return 'The approved action was for a different browser tab.';
+  if (hostOf(s.page.url()) !== e.host) return `The page moved to ${hostOf(s.page.url())} after you approved this (it was ${e.host}), so it wasn't done.`;
+  if (a.ref) {
+    const d = await browser.describe(s, a.ref).catch(() => null);
+    if (!d || norm(d.text) !== e.text) return `The element changed after approval (it now says “${truncate(norm(d?.text) || 'nothing', 60)}”, not “${truncate(e.text, 60)}”), so it wasn't done. Look at the page again.`;
+  }
+  return null;
 }
 
 const sessionArg = { profile: S.str('Profile whose Chrome profile/logins to use (defaults to the task profile)') };
@@ -229,6 +258,8 @@ const browserClick: ToolDef = {
   gate: clickGate,
   async run(a, ctx) {
     const s = await existing(ctx);
+    const changed = await stillApproved(s, a);
+    if (changed) return fail(changed);
     await browser.locator(s, a.ref).click({ timeout: 10_000 });
     await settle(s);
     return ok(await pageSummary(s), truncate(await s.page.title().catch(() => ''), 60));
@@ -249,9 +280,9 @@ const browserType: ToolDef = {
     const s = await existing(ctx);
     const d = await browser.describe(s, a.ref);
     if (d.isPassword) throw new Error('Refusing to type into a password field. Use browser_fill_credential.');
-    // Running a search or a filter form (method="get") is just looking something up; anything else submitted from a
-    // form waits for approval.
-    if (!flags.length && !(a.submit && d.inForm && !d.isSearch && !d.getForm)) return null;
+    // Running a search or a filter form (method="get") is just looking something up; anything else submitted waits
+    // for approval, in a form or not (a chat box sends on Enter without one).
+    if (!flags.length && !(a.submit && !d.isSearch && !d.getForm)) return null;
     return {
       kind: 'browser_action',
       title: flags.length ? `Enter sensitive data on ${hostOf(s.page.url())}` : `Type and submit on ${hostOf(s.page.url())}`,
@@ -267,7 +298,7 @@ const browserType: ToolDef = {
       },
       editable: ['text'],
       whitelistable: flags.length === 0,
-      profileId: ctx.profile,
+      profileId: s.profileId || ctx.profile,
     };
   },
   async run(a, ctx) {
@@ -309,23 +340,41 @@ const browserPress: ToolDef = {
   group: 'browser',
   tier: 1,
   inChat: false,
-  description: 'Press a key on the focused element (e.g. "Escape", "Tab", "ArrowDown", "Enter"). Enter inside a form is treated like a submit.',
+  description:
+    'Press a key on the focused element (e.g. "Escape", "Tab", "ArrowDown", "Enter", "Control+Enter"). Enter or Space that could submit, send or press a button is treated like a click on it.',
   parameters: S.obj({ key: S.str('Key name') }, ['key']),
   title: (a) => `Pressed ${a.key}`,
   async gate(a, ctx) {
-    if (a.key !== 'Enter') return null;
+    // Enter (with any modifier: Ctrl+Enter sends mail in Gmail and Outlook) and Space can send, submit or press
+    // whatever has focus. Every other key just moves around or types.
+    const parts = String(a.key ?? '').split('+');
+    const main = parts.pop() ?? '';
+    const modified = parts.length > 0;
+    const enter = /^(enter|numpadenter|return)$/i.test(main);
+    const space = main === ' ' || /^(space|spacebar)$/i.test(main);
+    if (!enter && !space) return null;
     const s = await existing(ctx);
-    const { inForm, getForm } = await browser.focusedForm(s);
-    if (!inForm || getForm || (await browser.focusedIsSearch(s))) return null;
+    const f = await browser.focusInfo(s);
+    if (f.kind === 'none' || f.kind === 'toggle') return null;
+    if (space && f.kind === 'text') return null;
+    // Enter in a search box or a form that only loads a page looks something up.
+    if (enter && !modified && f.kind === 'text' && (f.getForm || (await browser.focusedIsSearch(s)))) return null;
+    const what = f.kind === 'button' ? `press “${f.label || 'the focused button'}”` : f.kind === 'frame' ? 'press a key in an embedded frame' : 'send or submit';
     return {
       kind: 'browser_action',
-      title: `Submit a form on ${hostOf(s.page.url())}`,
-      summary: 'Press Enter in a form',
-      reason: 'Submits a form on your behalf.',
-      payload: { url: s.page.url(), action: 'press Enter', target: 'focused form field', reason: 'submit', screenshot: await browser.screenshot(s, 45).catch(() => null) },
+      title: `${f.kind === 'button' ? `Press “${truncate(f.label || 'button', 40)}”` : 'Send or submit'} on ${hostOf(s.page.url())}`,
+      summary: `Press ${a.key}${f.label ? ` on “${truncate(f.label, 60)}”` : ''}`,
+      reason: `Pressing ${a.key} here could ${what} on your behalf.`,
+      payload: {
+        url: s.page.url(),
+        action: `press ${a.key}`,
+        target: f.label || (f.kind === 'frame' ? 'embedded frame' : 'focused field'),
+        reason: 'submit',
+        screenshot: await browser.screenshot(s, 45).catch(() => null),
+      },
       editable: [],
       whitelistable: true,
-      profileId: ctx.profile,
+      profileId: s.profileId || ctx.profile,
     };
   },
   async run(a, ctx) {
@@ -600,8 +649,10 @@ const supportOpen: ToolDef = {
 
 function supportGate(a: Args, ctx: ToolContext, attachment?: { documentId: string; name: string }): Gate {
   const sid = ctx.task.browserSessionId;
-  const st = sid ? chatState(sid) : undefined;
-  if (!st) throw new Error('No open support chat. Call support_chat_open first.');
+  const tab = sid ? browser.get(sid) : undefined;
+  if (!tab || !chatState(tab.id)) throw new Error('No open support chat. Call support_chat_open first.');
+  // The card must show the chat the message will really go to.
+  const st = assertChatPage(tab);
   const flags = new Set(sensitiveFlags(String(a.message ?? '')));
   if (a.agrees_to_commitment) flags.add('commitment');
   if (a.shares_sensitive_data) flags.add('sensitive:declared');
@@ -624,7 +675,7 @@ function supportGate(a: Args, ctx: ToolContext, attachment?: { documentId: strin
     payload: payload as unknown as Record<string, unknown>,
     editable: attachment ? [] : ['message'],
     whitelistable: hard.length === 0,
-    profileId: ctx.profile,
+    profileId: tab.profileId || ctx.profile,
   };
 }
 
@@ -646,7 +697,7 @@ const supportSend: ToolDef = {
   ),
   title: (a) => `Reply to support: “${truncate(a.message ?? '', 40)}”`,
   gate: (a, ctx) => supportGate(a, ctx),
-  applyEdits: (args, p) => ({ ...args, message: p.message }),
+  applyEdits: (args, p) => ({ ...args, message: p.message ?? args.message }),
   async run(a, ctx) {
     const s = await existing(ctx);
     await sendChat(s, a.message);
@@ -732,7 +783,7 @@ const supportEnd: ToolDef = {
     const st = chatState(s.id);
     const t = st ? await transcript(s).catch(() => st.seen) : [];
     createNote({
-      profileId: ctx.profile,
+      profileId: s.profileId || ctx.profile,
       kind: 'document',
       title: `Support chat — ${st?.site ?? hostOf(s.page.url())} — ${new Date().toLocaleDateString()}`,
       body: `${a.outcome}\n\n---\nTranscript:\n${t.slice(-150).join('\n')}`,

@@ -55,9 +55,10 @@ const enabledState = () => kvGet<Record<string, SavedState>>(stateKey, {});
 
 /**
  * A fingerprint of every file in the folder (paths and contents). Refuses links, which could point outside it.
- * The top-level tests folder is checked but not part of it: tests never run with any access, so editing one doesn't
- * need another review.
+ * The top-level tests folder is checked but not part of it, except for code: tests never run with any access, so
+ * editing one doesn't need another review.
  */
+const CODE_FILE = /\.(m?js|cjs|m?ts|cts|jsx|tsx|wasm|node)$/i;
 function fingerprint(folder: string, withTests = false): { hash: string | null; error: string | null } {
   const h = crypto.createHash('sha256');
   let files = 0;
@@ -77,7 +78,8 @@ function fingerprint(folder: string, withTests = false): { hash: string | null; 
         if (++files > MAX_FILES) return `The plugin has more than ${MAX_FILES} files.`;
         bytes += st.size;
         if (bytes > MAX_BYTES) return 'The plugin folder is larger than 200 MB.';
-        if (!hashed) continue;
+        // Code in tests/ is still fingerprinted: the plugin's own code could import it.
+        if (!hashed && !CODE_FILE.test(e.name)) continue;
         h.update(`${r}\0${st.size}\0`);
         h.update(fs.readFileSync(abs));
       }

@@ -4,7 +4,7 @@ import { kvGet, kvSet } from '../core/db.js';
 import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
-import { redact } from '../core/vault.js';
+import { redact, redactDeep } from '../core/vault.js';
 import { errMsg, inQuietHours, sleep, truncate } from '../core/util.js';
 import { freshStart, handleUserMessage } from '../agent/conductor.js';
 import { MAIN_CHAT } from '../store/chats.js';
@@ -44,6 +44,8 @@ const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 const TG_MESSAGE_MAX = 4000;
 /** Longest submission text shown in full in an approval message (the rest of the card needs room too). */
 const TG_SUBMISSION_MAX = 3000;
+/** How much of an email an approval card shows; the full text is in the app. */
+const TG_EMAIL_PREVIEW = 900;
 
 /** Minimal Markdown → Telegram HTML. */
 function toHtml(md: string): string {
@@ -75,6 +77,11 @@ export function withProfile(label: string, md: string): string {
   if (!label) return md;
   const tag = `**[${label}]**`;
   return /^\s*(#|```|>|[-*•] |\d+[.)] |\|)/.test(md) ? `${tag}\n${md}` : `${tag} ${md}`;
+}
+
+/** A title that already says its profile ("… · Business", "Take over the browser (Personal)"), not just the word. */
+function namesProfile(title: string, label: string): boolean {
+  return !!label && [`· ${label}`, `(${label})`, `[${label}]`, `${label}:`].some((f) => title.includes(f));
 }
 
 function split(text: string, max = 3800): string[] {
@@ -260,8 +267,9 @@ class TelegramBridge {
   /** Only the configured chat is ever served; everything else is dropped silently. */
   private allowed(chatId: number | undefined, fromId?: number) {
     if (chatId === undefined || String(chatId) !== String(env.telegramChatId)) return false;
-    // In a private chat the chat id equals the user id; in a group, require the same user too.
-    return fromId === undefined || String(fromId) === String(env.telegramChatId) || chatId < 0;
+    // Only your private chat with the bot, where the chat id is your own user id. A group would let any member
+    // send tasks and press Approve, so groups are never accepted.
+    return chatId > 0 && (fromId === undefined || String(fromId) === String(env.telegramChatId));
   }
 
   private parseProfile(text: string): { profileId: string | null; text: string } {
@@ -354,7 +362,7 @@ class TelegramBridge {
         const line = (t: (typeof live)[number]) => {
           const label = profileLabel(t.profileIds);
           // Background titles often end with the profile already ("Triage 3 new items · Business").
-          const who = label && !t.title.includes(label) ? `[${esc(label)}] ` : '';
+          const who = label && !namesProfile(t.title, label) ? `[${esc(label)}] ` : '';
           return `• ${who}<b>${esc(t.title)}</b> — ${t.status}${t.progress ? `\n  ${esc(truncate(t.progress, 120))}` : ''}`;
         };
         await this.send(live.length ? live.map(line).join('\n') : 'No background tasks.', {}, true);
@@ -403,19 +411,25 @@ class TelegramBridge {
   }
 
   /**
-   * A Canvas submission whose text doesn't fit in one Telegram message can't be read in full here,
-   * so it's approved in the app only (Telegram still offers Reject).
+   * An approval whose full content doesn't fit in one Telegram message can't be read in full here, so it's approved
+   * in the app only (Telegram still offers Reject). Nothing that runs is ever cut short on a card with Approve.
    */
   private appOnly(a: ApprovalRecord): boolean {
-    if (a.kind !== 'canvas_submission') return false;
-    const body = String((a.payload as Record<string, unknown>).body ?? '');
-    return esc(body).length > TG_SUBMISSION_MAX || this.approvalText(a, true).length > TG_MESSAGE_MAX;
+    if (a.kind === 'canvas_submission' && esc(String((a.payload as Record<string, unknown>).body ?? '')).length > TG_SUBMISSION_MAX) return true;
+    return this.approvalText(a, true).length > TG_MESSAGE_MAX;
   }
 
-  private approvalText(a: ApprovalRecord, showSubmission = true): string {
-    const p = a.payload as Record<string, unknown>;
+  /**
+   * The approval card. `full`: every field that decides what runs is shown whole (email recipients including Bcc,
+   * the body, the command, the file content…). Otherwise a shortened preview for a card that's approved in the app.
+   */
+  private approvalText(a: ApprovalRecord, full = true): string {
+    const p = redactDeep(a.payload) as Record<string, unknown>;
+    const cut = (s: string, n: number) => (full ? s : truncate(s, n));
+    const list = (v: unknown) => esc(((v as string[] | undefined) ?? []).join(', '));
     const lines = [`🟠 <b>Approval needed</b> · ${esc(profileName(a.profileId))}`, `<b>${esc(a.title)}</b>`, `<i>${esc(a.reason)}</i>`, ''];
     if (a.kind === 'canvas_submission') {
+      const showSubmission = full;
       const type = String(p.type ?? '');
       lines.push(
         `<b>Assignment:</b> ${esc(truncate(String(p.assignment ?? `#${p.assignmentId ?? '?'}`), 200))} · course ${esc(String(p.courseId ?? '?'))}`,
@@ -429,31 +443,30 @@ class TelegramBridge {
       if (body) {
         lines.push('');
         if (showSubmission) lines.push(esc(body));
-        else lines.push('📄 The text is too long to show here in full. <b>Open the app to review and approve.</b>');
       }
     } else if (a.kind === 'email') {
-      lines.push(
-        `<b>From:</b> ${esc(String(p.from ?? ''))}`,
-        `<b>To:</b> ${esc(((p.to as string[]) ?? []).join(', '))}`,
-        `<b>Subject:</b> ${esc(String(p.subject ?? ''))}`,
-        '',
-        esc(truncate(String(p.body ?? ''), 2500)),
-      );
+      lines.push(`<b>From:</b> ${esc(String(p.from ?? ''))}`, `<b>To:</b> ${list(p.to)}`);
+      if ((p.cc as string[] | undefined)?.length) lines.push(`<b>Cc:</b> ${list(p.cc)}`);
+      if ((p.bcc as string[] | undefined)?.length) lines.push(`⚠️ <b>Bcc (hidden from the others):</b> ${list(p.bcc)}`);
+      lines.push(`<b>Subject:</b> ${esc(String(p.subject ?? ''))}`, '', esc(cut(String(p.body ?? ''), TG_EMAIL_PREVIEW)));
     } else if (a.kind === 'calendar') {
-      lines.push(
-        `${esc(String(p.title ?? ''))}`,
-        `${esc(String(p.start ?? ''))} → ${esc(String(p.end ?? ''))}`,
-        (p.attendees as string[] | undefined)?.length ? `Invites: ${esc(((p.attendees as string[]) ?? []).join(', '))}` : '',
-      );
+      lines.push(`${esc(String(p.title ?? ''))}`, `${esc(String(p.start ?? ''))} → ${esc(String(p.end ?? ''))}`);
+      if (p.location) lines.push(`📍 ${esc(String(p.location))}`);
+      if ((p.attendees as string[] | undefined)?.length) lines.push(`<b>Invites:</b> ${list(p.attendees)}`);
+      if (p.description) lines.push('', esc(cut(String(p.description), 600)));
     } else if (a.kind === 'support_chat') {
       const tail = (p.transcriptTail as Array<{ author: string; text: string }> | undefined) ?? [];
       if (tail.length) lines.push(...tail.slice(-4).map((t) => `${t.author === 'me' ? '➡️' : '💬'} ${esc(truncate(t.text, 200))}`), '');
-      lines.push(`<b>Will send:</b> ${esc(String(p.message ?? ''))}`);
-      if ((p.flags as string[] | undefined)?.length) lines.push(`⚠️ ${esc(((p.flags as string[]) ?? []).join(', '))}`);
+      lines.push(`<b>Will send:</b> ${esc(cut(String(p.message ?? ''), 1500))}`);
+      if ((p.flags as string[] | undefined)?.length) lines.push(`⚠️ ${list(p.flags)}`);
     } else {
-      const shown = Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'screenshot'));
-      lines.push(`<pre>${esc(truncate(JSON.stringify(shown, null, 1), 2500))}</pre>`);
+      // "field: value" lines rather than the raw payload, every field whole (a command, file content, typed text).
+      const rows = Object.entries(p).filter(
+        ([k, v]) => k !== 'screenshot' && v != null && v !== '' && !(Array.isArray(v) && !v.length) && !(k === 'reason' && v === a.reason),
+      );
+      for (const [k, v] of rows) lines.push(`<b>${esc(k)}:</b> ${esc(cut(typeof v === 'string' ? v : JSON.stringify(v), 300))}`);
     }
+    if (!full) lines.push('', '📱 Too long to show here in full. <b>Open the app to review and approve.</b>');
     return lines.filter((l, i, arr) => !(l === '' && arr[i - 1] === '')).join('\n');
   }
 
@@ -462,18 +475,29 @@ class TelegramBridge {
     try {
       const appOnly = this.appOnly(a);
       const reject = { text: '✖️ Reject', callback_data: `a:${a.id}:n` };
+      const markup = {
+        inline_keyboard: [
+          appOnly ? [reject] : [{ text: '✅ Approve', callback_data: `a:${a.id}:y` }, reject],
+          ...(a.taskId ? [[{ text: '⏸ Pause task', callback_data: `p:${a.taskId}` }]] : []),
+        ],
+      };
+      // Only an app-only preview can still be too long; Approve cards always fit whole.
+      const html = this.approvalText(a, !appOnly);
       const r = await this.call<{ message_id: number }>('sendMessage', {
         chat_id: env.telegramChatId,
-        text: this.approvalText(a, !appOnly).slice(0, TG_MESSAGE_MAX),
+        text: html.length > TG_MESSAGE_MAX ? html.slice(0, TG_MESSAGE_MAX) : html,
         parse_mode: 'HTML',
         disable_web_page_preview: true,
-        reply_markup: {
-          inline_keyboard: [
-            appOnly ? [reject] : [{ text: '✅ Approve', callback_data: `a:${a.id}:y` }, reject],
-            ...(a.taskId ? [[{ text: '⏸ Pause task', callback_data: `p:${a.taskId}` }]] : []),
-          ],
-        },
-      });
+        reply_markup: markup,
+      }).catch(() =>
+        // The HTML upset Telegram's parser (or was cut mid-tag): send the same card as plain text, so it still arrives.
+        this.call<{ message_id: number }>('sendMessage', {
+          chat_id: env.telegramChatId,
+          text: html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').slice(0, TG_MESSAGE_MAX),
+          disable_web_page_preview: true,
+          reply_markup: markup,
+        }),
+      );
       const fresh = getApproval(a.id);
       if (fresh) {
         fresh.telegramMessageId = r.message_id;
@@ -538,7 +562,7 @@ class TelegramBridge {
     const t = n.taskId ? getTask(n.taskId) : null;
     if (t?.replyChannel === 'telegram' && !urgent) return;
     let label = profileLabel(n.profileId ? [n.profileId] : (t?.profileIds ?? []));
-    if (label && n.title.includes(label)) label = ''; // "Take over the browser (Personal)" already says it
+    if (namesProfile(n.title, label)) label = ''; // "Take over the browser (Personal)" already says it
     const id = await this.send(
       `${urgent ? '🔴' : n.level === 'warning' ? '🟠' : n.level === 'success' ? '🟢' : '🔵'} ${label ? `[${esc(label)}] ` : ''}<b>${esc(n.title)}</b>${n.body ? `\n${esc(n.body)}` : ''}`,
       { disable_notification: quiet },

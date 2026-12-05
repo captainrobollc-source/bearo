@@ -121,7 +121,7 @@ export function toResponsesInput(messages: LlmMessage[], model: string, withReas
 /** Room for thinking on top of the reply itself: reasoning tokens count against max_output_tokens. */
 const THINKING_ROOM: Record<ReasoningEffort, number> = { none: 0, low: 4000, medium: 12000, high: 24000 };
 
-/** Models that refused a `reasoning` setting (not reasoning models): sent without one from then on. */
+/** "model|effort" pairs the API refused (not a reasoning model, or not that level): sent without a level from then on. */
 const noReasoningParam = new Set<string>();
 /** Base URLs without /responses (a proxy or compatible server): they keep using chat completions. */
 const noResponsesApi = new Set<string>();
@@ -146,7 +146,7 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
     const instructions = p.systemDynamic ? `${p.system}\n\n${p.systemDynamic}` : p.system;
     let replay = true;
     const build = () => {
-      const effort = noReasoningParam.has(p.model) ? undefined : p.reasoning;
+      const effort = noReasoningParam.has(`${p.model}|${p.reasoning}`) ? undefined : p.reasoning;
       const thinks = !!effort && effort !== 'none';
       const body: Record<string, unknown> = {
         model: p.model,
@@ -154,7 +154,8 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
         input: toResponsesInput(p.messages, p.model, replay && thinks),
         stream: true,
         store: false,
-        max_output_tokens: (p.maxTokens ?? 8192) + (effort ? THINKING_ROOM[effort] : 0),
+        // Sent without a level, a reasoning model still thinks at its default (medium), and that comes out of this too.
+        max_output_tokens: (p.maxTokens ?? 8192) + THINKING_ROOM[effort ?? 'medium'],
       };
       if (effort) body.reasoning = { effort };
       if (thinks) body.include = ['reasoning.encrypted_content'];
@@ -183,7 +184,7 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
         }
         // Not a reasoning model, or not that effort: use the model's own default from now on.
         if (body.reasoning || body.include) {
-          noReasoningParam.add(p.model);
+          noReasoningParam.add(`${p.model}|${p.reasoning}`);
           continue;
         }
       }

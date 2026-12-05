@@ -30,7 +30,7 @@ import type {
 } from '@dot/shared';
 import clsx from 'clsx';
 import { post } from '../lib/api';
-import { dateTime, isoToLocalInput, localInputToIso, relativeTime } from '../lib/format';
+import { dateTime, isoToLocalInput, localInputToIso, parseWhen, relativeTime } from '../lib/format';
 import { useNow } from '../lib/hooks';
 import type { Route } from '../lib/router';
 import { localNotice, store, useDot } from '../store';
@@ -60,6 +60,27 @@ function asText(v: unknown): string {
   if (Array.isArray(v)) return v.join(', ');
   if (typeof v === 'object') return JSON.stringify(v, null, 2);
   return String(v);
+}
+
+/** A comma-separated list you can type freely: the text is kept as typed, the list is parsed from it. */
+function ListInput({ name, value, onChange }: { name: string; value: unknown; onChange: (v: unknown) => void }) {
+  const [text, setText] = useState(() => asText(value));
+  return (
+    <Input
+      aria-label={name}
+      value={text}
+      onChange={(e) => {
+        setText(e.target.value);
+        onChange(
+          e.target.value
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        );
+      }}
+      placeholder="Comma-separated"
+    />
+  );
 }
 
 function FieldEditor({
@@ -116,23 +137,9 @@ function FieldEditor({
         }}
       />
     );
-  if (isArray)
-    return (
-      <Input
-        aria-label={name}
-        value={asText(value)}
-        onChange={(e) =>
-          onChange(
-            e.target.value
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean),
-          )
-        }
-        placeholder="Comma-separated"
-      />
-    );
-  if (multiline || (typeof value === 'string' && value.length > 80))
+  if (isArray) return <ListInput name={name} value={value} onChange={onChange} />;
+  // Decided by the original value, so the box doesn't swap (and lose the cursor) while typing past 80 characters.
+  if (multiline || (typeof original === 'string' && original.length > 80) || (typeof value === 'string' && value.includes('\n')))
     return (
       <Textarea
         aria-label={name}
@@ -222,6 +229,13 @@ function EmailPreview({ approval, draft, editing, setDraft }: PreviewProps) {
             </Editable>
           </Row>
         )}
+        {((p.bcc && p.bcc.length > 0) || (editing && approval.editableFields.includes('bcc'))) && (
+          <Row label="Bcc">
+            <Editable field="bcc" {...e}>
+              <span className="font-medium text-warn">{(p.bcc ?? []).join(', ')}</span>
+            </Editable>
+          </Row>
+        )}
         <Row label="Subject">
           <Editable field="subject" {...e}>
             <span className="font-medium">{p.subject}</span>
@@ -240,7 +254,7 @@ function EmailPreview({ approval, draft, editing, setDraft }: PreviewProps) {
 function CalendarPreview({ approval, draft, editing, setDraft }: PreviewProps) {
   const p = draft as unknown as CalendarPayload;
   const e = { draft, approval, editing, setDraft };
-  const start = new Date(p.start);
+  const start = parseWhen(p.start);
   const valid = !Number.isNaN(start.getTime());
   return (
     <div className="flex gap-4 rounded-xl border border-line bg-canvas p-4">
@@ -389,6 +403,13 @@ function BrowserActionPreview({ approval, draft, editing, setDraft }: PreviewPro
             {p.target}
           </Editable>
         </Row>
+        {(p.text != null || (editing && approval.editableFields.includes('text'))) && (
+          <Row label="Text">
+            <Editable field="text" multiline {...e}>
+              <span className="whitespace-pre-wrap">{p.text}</span>
+            </Editable>
+          </Row>
+        )}
         {p.reason && <Row label="Why">{p.reason}</Row>}
       </div>
       {p.screenshot && (
@@ -547,7 +568,9 @@ function ApprovalCard({ approval, focused }: { approval: Approval; focused: bool
     const prev = approval;
     const body: ApprovalDecision = { decision };
     if (decision === 'approve' && editing) {
-      body.payload = Object.fromEntries(approval.editableFields.map((f) => [f, draft[f]]));
+      // Only what was actually changed: untouched fields keep the action's own values.
+      const changed = approval.editableFields.filter((f) => JSON.stringify(draft[f]) !== JSON.stringify(approval.payload[f]));
+      if (changed.length) body.payload = Object.fromEntries(changed.map((f) => [f, draft[f]]));
     }
     if (note.trim()) body.note = note.trim();
     // Optimistic

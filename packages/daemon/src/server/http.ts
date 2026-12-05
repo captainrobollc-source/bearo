@@ -178,7 +178,6 @@ function memoryInput(b: Partial<MemoryNoteInput>, partial: boolean): Partial<Mem
 }
 
 /** Serve stored files without letting active content run in the Control Center's origin. */
-const ACTIVE_MIME = /^(text\/html|application\/xhtml|image\/svg|text\/xml|application\/xml|application\/javascript|text\/javascript)/i;
 
 function htmlPage(title: string, body: string) {
   const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -380,8 +379,16 @@ export function createApp() {
   api.get('/documents/:id/file', (req, res) => {
     const d = docs.get(req.params.id!);
     if (!d || !fs.existsSync(d.path)) throw notFound('Document');
-    res.setHeader('Content-Type', ACTIVE_MIME.test(d.mime) ? 'text/plain; charset=utf-8' : d.mime);
-    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(d.name)}`);
+    // Only types that can't run anything open in the browser; text shows as plain text, the rest downloads.
+    const mime = String(d.mime ?? '').toLowerCase().split(';')[0]!.trim();
+    const shown =
+      mime === 'application/pdf' || (/^(image|audio|video)\/[a-z0-9.+-]+$/.test(mime) && !mime.includes('svg'))
+        ? mime
+        : mime.startsWith('text/') || mime === 'application/json'
+          ? 'text/plain; charset=utf-8'
+          : null;
+    res.setHeader('Content-Type', shown ?? 'application/octet-stream');
+    res.setHeader('Content-Disposition', `${shown ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(d.name)}`);
     res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     fs.createReadStream(d.path).pipe(res);
   });

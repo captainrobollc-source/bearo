@@ -7,8 +7,9 @@ import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
 import { errMsg, mimeFor, safeFileName, sha256, stripHtml, truncate, uid } from '../core/util.js';
+import { redact } from '../core/vault.js';
 import { llm } from '../llm/router.js';
-import { createNote, indexOwner, removeOwner } from '../store/memory.js';
+import { createNote, deleteNotesFromDocument, indexOwner, removeOwner } from '../store/memory.js';
 import { startActivity, updateActivity } from '../store/messages.js';
 import { addObservation, docs, type DocFull } from '../store/misc.js';
 
@@ -75,7 +76,7 @@ async function analyze(name: string, text: string, images: Array<{ mime: string;
   const intro = `Today is ${new Date().toDateString()}. File name: ${name}.${profiles}`;
   const content = images.length
     ? [{ type: 'text' as const, text: `${intro}\nThe document is the attached image.` }, ...images.map((i) => ({ type: 'image' as const, mime: i.mime, data: i.data }))]
-    : `${intro}\n\nDocument text:\n${truncate(text, 60_000)}`;
+    : `${intro}\n\nDocument text:\n${truncate(redact(text), 60_000)}`;
   return llm.json<Analysis>(ANALYZE, content, { role: images.length ? 'agent' : 'fast', maxTokens: 3000 });
 }
 
@@ -130,6 +131,11 @@ async function process(rec: DocFull, classifyProfile: boolean) {
     const { text, images } = await extractText(rec.path, rec.mime);
     if (!text.trim() && !images.length) throw new Error(rec.mime === 'image/heic' ? 'HEIC images are not supported yet — export as JPEG/PNG.' : 'No readable text (scanned PDF or unsupported type).');
     const a = await analyze(rec.name, text, images, classifyProfile);
+    // Deleted while it was being read: don't bring it back as notes, an index entry or a moved file.
+    if (!docs.get(rec.id)) {
+      updateActivity(act.id, { status: 'done', summary: 'Deleted before indexing finished' });
+      return;
+    }
     let profileId = rec.profileId;
     if (classifyProfile && a?.profileId && getProfile(a.profileId) && a.profileId !== rec.profileId) {
       profileId = a.profileId;
@@ -196,6 +202,7 @@ export function deleteDocument(id: string) {
   const d = docs.remove(id);
   if (!d) return false;
   removeOwner('document', id);
+  deleteNotesFromDocument(id);
   try {
     fs.unlinkSync(d.path);
   } catch {

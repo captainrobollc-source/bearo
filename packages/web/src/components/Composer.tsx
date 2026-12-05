@@ -359,6 +359,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const join = (a: string, b: string) => (a && b ? `${a.replace(/\s+$/, '')} ${b}` : a || b);
 
+  // Leaving the chat while listening must not leave the microphone on.
+  useEffect(
+    () => () => {
+      session.current?.cancel();
+      session.current = null;
+    },
+    [],
+  );
+
   const finishVoice = useCallback(
     async (autoSend: boolean) => {
       const s = session.current;

@@ -7,6 +7,8 @@ import { createNote, getNote, listNotes, search, updateNote } from '../store/mem
 import { docs } from '../store/misc.js';
 
 const KINDS = ['preference', 'scratchpad', 'document', 'feedback'];
+/** Work the user started (a chat message, Telegram, a schedule they set up), not Bearo's own background reviews. */
+const USER_STARTED = new Set(['chat', 'telegram', 'schedule']);
 
 const memorySearch: ToolDef = {
   name: 'memory_search',
@@ -33,10 +35,10 @@ const memoryWrite: ToolDef = {
   tier: 1,
   inChat: false,
   description:
-    'Save a note to memory. kinds: preference (user profile/tone/contacts/working style), scratchpad (ongoing project state you will need later), document (extracted facts), feedback (only when the user explicitly asks to make a rule permanent).',
+    'Save a note to memory. kinds: preference (user profile/tone/contacts/working style), scratchpad (ongoing project state you will need later), document (extracted facts). A standing rule (feedback) is saved only by the user: use propose_standing_rule.',
   parameters: S.obj(
     {
-      kind: S.enum(KINDS, 'Note kind'),
+      kind: S.enum(['preference', 'scratchpad', 'document'], 'Note kind'),
       title: S.str('Short title'),
       body: S.str('Content (Markdown)'),
       tags: S.arr({ type: 'string' }, 'Optional tags'),
@@ -48,6 +50,11 @@ const memoryWrite: ToolDef = {
   ),
   title: (a) => `Saved note “${truncate(a.title ?? '', 40)}”`,
   async run(a, ctx) {
+    // A standing rule is followed in every task ("ALWAYS follow"): only the user's own click saves one, so text in an
+    // email or a page can't make itself permanent.
+    if (a.kind === 'feedback') return fail('Standing rules are saved only by the user. Use propose_standing_rule: it shows them a one-click Save.');
+    // Background work reads outside mail and pages: it keeps what it learns to its own profile.
+    if (a.global && !USER_STARTED.has(ctx.task.origin)) return fail('Only a task the user started can save a note for every profile. Save it to this profile instead.');
     const note = createNote({
       kind: a.kind as MemoryKind,
       title: a.title,
@@ -74,6 +81,8 @@ const memoryUpdate: ToolDef = {
   async run(a, ctx) {
     const n = getNote(a.id);
     if (!n || (n.profileId && !ctx.profiles.includes(n.profileId))) return fail('No such note in scope.');
+    if (n.kind === 'feedback') return fail('Standing rules belong to the user: only they can change one (in Memory). Use propose_standing_rule to suggest a new one.');
+    if (!n.profileId && !USER_STARTED.has(ctx.task.origin)) return fail('Only a task the user started can change a note shared by every profile.');
     const body = a.append ? `${n.body}\n${a.append}` : a.body;
     const next = updateNote(a.id, { title: a.title, body });
     return ok(`Updated ${a.id}.`, truncate(next?.title ?? '', 60));

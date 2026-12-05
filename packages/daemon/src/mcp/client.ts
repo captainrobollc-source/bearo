@@ -26,7 +26,12 @@ const safe = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_');
 async function resolveEnv(env: Record<string, string> | undefined) {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) out[k] = v;
-  for (const [k, v] of Object.entries(env ?? {})) out[k] = (await resolveRef(v)) ?? '';
+  for (const [k, v] of Object.entries(env ?? {})) {
+    // A plain setting (NODE_ENV=production, a folder) is not a secret: registering it would blank that word out of
+    // every reply. A secret reference, or a plain value under a secret-looking name, is.
+    const plain = !/^(env:|keychain:|op:\/\/)/.test(v) && !/key|token|secret|pass|auth|cred|cookie|session/i.test(k);
+    out[k] = plain ? v : ((await resolveRef(v)) ?? '');
+  }
   return out;
 }
 

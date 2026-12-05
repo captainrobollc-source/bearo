@@ -219,6 +219,19 @@ class BrowserManager {
     }
   }
 
+  /**
+   * Close tabs no one will use again: their task ended (`ended` says when that's long enough ago), nobody has taken
+   * over or is watching, and nothing has happened in them for a while. Without this an always-on Bearo piles up a
+   * tab for every background check.
+   */
+  sweep(ended: (taskId: string) => boolean, idleMs = 30 * 60_000) {
+    const cutoff = now() - idleMs;
+    for (const s of [...this.sessions.values()]) {
+      if (s.sandbox || !s.taskId || s.controller === 'human' || s.subscribers > 0 || s.updatedAt > cutoff) continue;
+      if (ended(s.taskId)) void this.close(s.id);
+    }
+  }
+
   /** Give a tab to another task. A human who has taken over keeps control. */
   adopt(s: Session, taskId: string) {
     s.taskId = taskId;
@@ -543,9 +556,13 @@ class BrowserManager {
       // holds a password, file, message box or email/phone field is never treated that way.
       const method = form ? (h.getAttribute('formmethod') || form.getAttribute('method') || '').toLowerCase() : '';
       const personal = !!form?.querySelector('input[type=password], input[type=file], input[type=email], input[type=tel], textarea');
-      const FILTERY = /filter|refine|facet|sort-?by|narrow/i;
+      // "filters" (plural) or a named filter panel: a lone "filter" is a CSS utility class (Tailwind) on anything.
+      const FILTERY = /filters|facet|refine|sort-?by|narrow-?by|filter[-_]?(panel|bar|drawer|sidebar|modal|menu|group|list|section|container|form|options|dialog)/i;
+      // Only a nearby panel counts (a page-wide wrapper named "filters" would cover everything), and only outside any
+      // form or in one that just loads a page: a form with no method may still be sent by script.
       let inFilters = false;
-      for (let p: Element | null = h, i = 0; p && i < 8 && !inFilters; p = p.parentElement, i++) {
+      for (let p: Element | null = h, i = 0; p && i < 5 && !inFilters && (!form || (method === 'get' && !personal)); p = p.parentElement, i++) {
+        if (p === document.body || p.tagName === 'MAIN') break;
         inFilters = FILTERY.test([p.id, typeof (p as HTMLElement).className === 'string' ? (p as HTMLElement).className : '', p.getAttribute('aria-label'), p.getAttribute('data-testid')].join(' '));
       }
       return {
@@ -563,6 +580,16 @@ class BrowserManager {
     }).then(async (d) => ({ ...d, isSearch: await loc.evaluate(SEARCH_FIELD_FN).catch(() => false) }));
   }
 
+  /** The text of the dialog an element sits in ("Permanently delete 120 messages?"), or ''. */
+  async dialogText(s: Session, ref: string): Promise<string> {
+    return this.locator(s, ref)
+      .evaluate((el) => {
+        const d = el.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+        return ((d as HTMLElement | null)?.innerText ?? '').replace(/\s+/g, ' ').trim().slice(0, 600);
+      })
+      .catch(() => '');
+  }
+
   /** Is the focused element a search box (so Enter only runs a search)? */
   async focusedIsSearch(s: Session): Promise<boolean> {
     const handle = await s.page.evaluateHandle(() => document.activeElement);
@@ -575,16 +602,32 @@ class BrowserManager {
     }
   }
 
-  /** Is the focused element in a form, and is that a form that only loads a page (method="get", nothing personal)? */
-  async focusedForm(s: Session): Promise<{ inForm: boolean; getForm: boolean }> {
+  /**
+   * What has keyboard focus: a text field, something a key press activates (a button, a link), a frame (whose inside
+   * can't be seen), or nothing in particular. Plus its form, and whether that form only loads a page
+   * (method="get", nothing personal).
+   */
+  async focusInfo(s: Session): Promise<{ kind: 'text' | 'button' | 'frame' | 'toggle' | 'none'; inForm: boolean; getForm: boolean; label: string }> {
     return s.page
       .evaluate(() => {
-        const form = document.activeElement?.closest('form');
-        if (!form) return { inForm: false, getForm: false };
-        const personal = !!form.querySelector('input[type=password], input[type=file], input[type=email], input[type=tel], textarea');
-        return { inForm: true, getForm: (form.getAttribute('method') || '').toLowerCase() === 'get' && !personal };
+        const el = document.activeElement as HTMLElement | null;
+        // A field is named by its label, never by what's typed in it (that could be a password).
+        const isField = !!el && (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable || (el.tagName === 'INPUT' && !/^(submit|button|image|reset)$/i.test((el as HTMLInputElement).type)));
+        const raw = el?.getAttribute('aria-label') || (isField ? el?.getAttribute('placeholder') || el?.getAttribute('name') : el?.innerText || (el as HTMLInputElement | null)?.value) || '';
+        const label = raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+        const form = el?.closest('form') ?? null;
+        const personal = !!form?.querySelector('input[type=password], input[type=file], input[type=email], input[type=tel], textarea');
+        const base = { inForm: !!form, getForm: !!form && (form.getAttribute('method') || '').toLowerCase() === 'get' && !personal, label };
+        if (!el || el === document.body || el === document.documentElement) return { ...base, kind: 'none' as const };
+        const tag = el.tagName;
+        if (tag === 'IFRAME' || tag === 'FRAME' || tag === 'OBJECT' || tag === 'EMBED') return { ...base, kind: 'frame' as const };
+        const type = ((el as HTMLInputElement).type || '').toLowerCase();
+        if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) return { ...base, kind: 'toggle' as const };
+        if (tag === 'INPUT' && /^(submit|button|image|reset)$/.test(type)) return { ...base, kind: 'button' as const };
+        if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || el.isContentEditable) return { ...base, kind: 'text' as const };
+        return { ...base, kind: 'button' as const };
       })
-      .catch(() => ({ inForm: false, getForm: false }));
+      .catch(() => ({ kind: 'frame' as const, inForm: false, getForm: false, label: '' }));
   }
 
   /** The start of the page's visible text (to tell what kind of page a button is on). */

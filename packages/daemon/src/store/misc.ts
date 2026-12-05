@@ -315,6 +315,13 @@ export function addObservation(o: Omit<Observation, 'id' | 'createdAt'>): Observ
   return obs;
 }
 
+/** Put items a failed triage took back in the queue, unless they are a day old (so one that always fails can't loop). */
+export function releaseObservations(ids: string[]) {
+  const stmt = db.prepare('UPDATE observations SET processed_at = NULL WHERE id = ? AND created_at > ?');
+  const since = now() - 86400_000;
+  db.transaction(() => ids.forEach((id) => stmt.run(id, since)))();
+}
+
 export function takeObservations(profileId: string, limit = 40): Observation[] {
   const rows = db
     .prepare('SELECT * FROM observations WHERE profile_id = ? AND processed_at IS NULL ORDER BY created_at LIMIT ?')

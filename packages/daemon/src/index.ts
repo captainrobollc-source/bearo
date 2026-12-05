@@ -10,7 +10,7 @@ import { addLogRedactor, initLogFile, logger } from './core/log.js';
 import { loadCredentials } from './core/credentials.js';
 import { getSettings } from './core/settings.js';
 import { errMsg } from './core/util.js';
-import { redact } from './core/vault.js';
+import { preloadProfileSecrets, redact } from './core/vault.js';
 import { llm } from './llm/router.js';
 
 // Tool modules register themselves on import.
@@ -28,6 +28,7 @@ import { runner } from './agent/runner.js';
 import { heartbeat } from './agent/heartbeat.js';
 import { trackers } from './trackers/index.js';
 import { browser } from './browser/manager.js';
+import { getTask } from './store/tasks.js';
 import { connectors, vaultStatus } from './connectors/registry.js';
 import { startDropzone } from './docs/ingest.js';
 import { startMcp, stopMcp } from './mcp/client.js';
@@ -113,6 +114,7 @@ function registerStatusConnectors(vault: ConnectorStatus) {
 async function main() {
   log.info(`Bearo ${VERSION} starting (pid ${process.pid})`);
   await loadCredentials();
+  await preloadProfileSecrets(config.profiles.map((p) => p.id));
   if (workspaceImported) log.info(configExists ? `imported profiles and accounts from ${configPath} into ${workspacePath}` : `created ${workspacePath} with a "Personal" profile`);
   else if (configExists) log.info(`connections are managed in the app (${workspacePath}); profiles/accounts/mcp in ${configPath} are no longer read`);
   if (!llm.configured()) log.warn('no LLM provider configured — add an API key in Settings');
@@ -178,6 +180,19 @@ async function main() {
   void connectors.checkAll();
   const embedTimer = setInterval(() => void backfillEmbeddings().catch(() => undefined), 10 * 60_000);
   embedTimer.unref();
+  // A background task's tab closes half an hour after it ends; a chat's stays for six hours, so "keep going" can
+  // carry on where it left off.
+  const tabTimer = setInterval(
+    () =>
+      browser.sweep((id) => {
+        const t = getTask(id);
+        if (!t) return true;
+        if (t.status !== 'done' && t.status !== 'failed' && t.status !== 'cancelled') return false;
+        return !t.foreground || Date.now() - t.updatedAt > 6 * 3600_000;
+      }),
+    10 * 60_000,
+  );
+  tabTimer.unref();
   setTimeout(() => void backfillEmbeddings().catch(() => undefined), 30_000).unref();
 
   let stopping = false;

@@ -146,7 +146,7 @@ const taskComplete: ToolDef = {
   scope: 'background',
   tier: 1,
   inChat: false,
-  description: 'Finish this background task with a crisp user-facing summary (posted to the chat).',
+  description: 'Finish this background task with a brief user-facing summary, 1–3 sentences (posted to the chat).',
   parameters: S.obj({ summary: S.str('What happened, outcomes, and anything the user needs to do. Markdown ok.') }, ['summary']),
   title: () => 'Finished task',
   async run(a) {
@@ -189,7 +189,7 @@ const notifyUser: ToolDef = {
   tier: 1,
   inChat: false,
   description:
-    'Proactively tell the user something (urgent email, deadline, conflict, finished step). Posts to chat; urgent ones also push to Telegram. Keep it short and actionable.',
+    'Proactively tell the user something (urgent email, deadline, conflict, finished step). Posts to chat; urgent ones also push to Telegram, where it is read on a phone. Keep it to 2–4 short lines and actionable.',
   parameters: S.obj(
     {
       title: S.str('One-line headline'),

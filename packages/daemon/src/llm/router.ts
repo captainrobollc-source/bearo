@@ -123,7 +123,16 @@ export const llm = {
     const candidates = chain();
     if (!candidates.length) throw new NoProviderError();
     const role = params.role ?? 'agent';
-    const needsVision = params.messages.some((m) => typeof m.content !== 'string' && m.content.some((p) => p.type === 'image'));
+    let needsVision = params.messages.some((m) => typeof m.content !== 'string' && m.content.some((p) => p.type === 'image'));
+    if (needsVision && !candidates.some((p) => p.vision)) {
+      // No model here can see images: send the conversation without them rather than fail with no provider at all.
+      const note = { type: 'text' as const, text: "[An image was here, but the model in use can't see images.]" };
+      params = {
+        ...params,
+        messages: params.messages.map((m) => (typeof m.content === 'string' ? m : ({ ...m, content: m.content.map((x) => (x.type === 'image' ? note : x)) } as typeof m))),
+      };
+      needsVision = false;
+    }
     let lastErr: unknown;
     for (const [i, p] of candidates.entries()) {
       if (needsVision && !p.vision) continue;

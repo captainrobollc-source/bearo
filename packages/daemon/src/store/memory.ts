@@ -134,9 +134,14 @@ export async function searchIndex(query: string, profiles: string[], opts: { lim
 
   const fq = ftsQuery(query);
   if (fq) {
+    // Scoped in SQL, before the limit: otherwise another profile's many matches can crowd out every one of this one's.
+    const inScope = profiles.length ? ` OR profile_id IN (${profiles.map(() => '?').join(',')})` : '';
+    const kind = opts.ownerKind ? ' AND owner_kind = ?' : '';
     const rows = db
-      .prepare('SELECT id, owner_kind, owner_id, profile_id, text, bm25(chunks_fts) AS score FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY score LIMIT 60')
-      .all(fq) as Array<{ id: string; owner_kind: 'memory' | 'document'; owner_id: string; profile_id: string; text: string; score: number }>;
+      .prepare(
+        `SELECT id, owner_kind, owner_id, profile_id, text, bm25(chunks_fts) AS score FROM chunks_fts WHERE chunks_fts MATCH ? AND (profile_id IS NULL OR profile_id = ''${inScope})${kind} ORDER BY score LIMIT 60`,
+      )
+      .all(fq, ...profiles, ...(opts.ownerKind ? [opts.ownerKind] : [])) as Array<{ id: string; owner_kind: 'memory' | 'document'; owner_id: string; profile_id: string; text: string; score: number }>;
     rows
       .filter((r) => scope(r.profile_id || null) && (!opts.ownerKind || r.owner_kind === opts.ownerKind))
       .forEach((r, i) =>
@@ -255,6 +260,12 @@ export function deleteNote(id: string): boolean {
   removeOwner('memory', id);
   if (r.changes) hub.send({ type: 'memory.removed', id });
   return r.changes > 0;
+}
+
+/** Notes made from a document (its summary and facts), removed with the document. */
+export function deleteNotesFromDocument(documentId: string) {
+  const ids = db.prepare('SELECT id FROM memory WHERE source_document_id = ?').all(documentId) as Array<{ id: string }>;
+  for (const { id } of ids) deleteNote(id);
 }
 
 export async function search(query: string, profiles: string[], limit = 10): Promise<SearchResult[]> {
