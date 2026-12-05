@@ -11,7 +11,7 @@ import { errMsg, truncate } from '../core/util.js';
 import { keychainDelete, keychainGet, keychainSet, registerSecret } from '../core/vault.js';
 import { documentsDir } from '../docs/drafts.js';
 import { register, unregisterPrefix, ok, fail, S, type ToolDef } from '../agent/tools.js';
-import { checkManifest, parseSkill, type PluginManifest, type SkillFile } from './manifest.js';
+import { checkManifest, MAX_MANIFEST_BYTES, parseSkill, type PluginManifest, type SkillFile } from './manifest.js';
 import { PluginError, PluginProcess, type HostServices } from './host.js';
 import { writeGuide } from './guide.js';
 
@@ -51,6 +51,8 @@ interface SavedState {
 }
 
 const stateKey = 'plugins.enabled';
+/** Plugins seen before (name → folder, secret keys), to clean up after one that's removed. */
+const knownKey = 'plugins.known';
 const enabledState = () => kvGet<Record<string, SavedState>>(stateKey, {});
 
 /**
@@ -59,36 +61,61 @@ const enabledState = () => kvGet<Record<string, SavedState>>(stateKey, {});
  * editing one doesn't need another review.
  */
 const CODE_FILE = /\.(m?js|cjs|m?ts|cts|jsx|tsx|wasm|node)$/i;
-function fingerprint(folder: string, withTests = false): { hash: string | null; error: string | null } {
+type Fingerprint = { hash: string | null; error: string | null };
+/**
+ * Rescans run on every file change in the plugins folder. Reading every byte of every plugin each time (up to 200 MB
+ * apiece) stalls the daemon, so a rescan reuses the last result while every file's size and times are unchanged. The
+ * check right before a plugin process starts never uses this: it always reads the files.
+ */
+const fpCache = new Map<string, { sig: string; result: Fingerprint }>();
+
+function fingerprint(folder: string, withTests = false, cached = false): Fingerprint {
   const h = crypto.createHash('sha256');
+  const toHash: Array<{ abs: string; r: string; size: number }> = [];
+  const sig: string[] = [];
   let files = 0;
   let bytes = 0;
-  const walk = (dir: string, rel: string, hashed: boolean): string | null => {
+  // git's own folder is checked for links like the rest (the plugin process can read anything under its folder, and
+  // a link there would reach outside it), and code in it is fingerprinted, but its size doesn't count.
+  const walk = (dir: string, rel: string, hashed: boolean, inGit = false): string | null => {
     const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     for (const e of entries) {
       const abs = path.join(dir, e.name);
       const r = rel ? `${rel}/${e.name}` : e.name;
-      if (e.name === '.git') continue;
       const st = fs.lstatSync(abs);
       if (st.isSymbolicLink()) return `"${r}" is a link (shortcut). Plugins can't contain links, because they could point outside the plugin folder.`;
+      const git = inGit || e.name === '.git';
       if (st.isDirectory()) {
-        const err = walk(abs, r, hashed && (withTests || r !== 'tests'));
+        const err = walk(abs, r, !git && hashed && (withTests || r !== 'tests'), git);
         if (err) return err;
       } else if (st.isFile()) {
-        if (++files > MAX_FILES) return `The plugin has more than ${MAX_FILES} files.`;
-        bytes += st.size;
-        if (bytes > MAX_BYTES) return 'The plugin folder is larger than 200 MB.';
+        if (!git) {
+          if (++files > MAX_FILES) return `The plugin has more than ${MAX_FILES} files.`;
+          bytes += st.size;
+          if (bytes > MAX_BYTES) return 'The plugin folder is larger than 200 MB.';
+        }
         // Code in tests/ is still fingerprinted: the plugin's own code could import it.
         if (!hashed && !CODE_FILE.test(e.name)) continue;
-        h.update(`${r}\0${st.size}\0`);
-        h.update(fs.readFileSync(abs));
+        toHash.push({ abs, r, size: st.size });
+        sig.push(`${r}\0${st.size}\0${st.mtimeMs}\0${st.ctimeMs}\0${st.ino}`);
       }
     }
     return null;
   };
   try {
     const err = walk(folder, '', true);
-    return err ? { hash: null, error: err } : { hash: h.digest('hex'), error: null };
+    if (err) return { hash: null, error: err };
+    const key = `${folder}\0${withTests}`;
+    const signature = sig.join('\n');
+    const hit = fpCache.get(key);
+    if (cached && hit?.sig === signature) return hit.result;
+    for (const f of toHash) {
+      h.update(`${f.r}\0${f.size}\0`);
+      h.update(fs.readFileSync(f.abs));
+    }
+    const result = { hash: h.digest('hex'), error: null };
+    fpCache.set(key, { sig: signature, result });
+    return result;
   } catch (e) {
     return { hash: null, error: `Couldn't read the plugin folder: ${errMsg(e)}` };
   }
@@ -108,6 +135,7 @@ function load(folder: string): Loaded {
   const base: Loaded = { folder, dirName, manifest: null, name: dirName, title: dirName, description: '', errors: [], warnings: [], skills: [], hash: null, legacyHash: null };
   const mPath = path.join(folder, MANIFEST);
   if (!fs.existsSync(mPath)) return { ...base, errors: [`No ${MANIFEST} in this folder.`] };
+  if (fs.statSync(mPath).size > MAX_MANIFEST_BYTES) return { ...base, errors: [`${MANIFEST} is larger than ${MAX_MANIFEST_BYTES / 1024} KB.`] };
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(mPath, 'utf8').replace(/^﻿/, ''));
@@ -135,7 +163,7 @@ function load(folder: string): Loaded {
     }
   }
 
-  const fp = fingerprint(folder);
+  const fp = fingerprint(folder, false, true);
   if (fp.error) errors.push(fp.error);
   if (check.manifest && check.manifest.name !== dirName) warnings.push(`The folder is called "${dirName}" but the plugin is named "${check.manifest.name}". Matching names make it easier to find.`);
   return {
@@ -148,7 +176,7 @@ function load(folder: string): Loaded {
     warnings,
     skills,
     hash: fp.hash,
-    legacyHash: fp.hash && fs.existsSync(path.join(folder, 'tests')) ? fingerprint(folder, true).hash : null,
+    legacyHash: fp.hash && fs.existsSync(path.join(folder, 'tests')) ? fingerprint(folder, true, true).hash : null,
   };
 }
 
@@ -216,11 +244,14 @@ class PluginRegistry {
     } catch (e) {
       log.warn(`can't read ${dir}`, e);
     }
-    for (const f of folders) {
-      const l = load(f);
-      const clash = next.get(l.name);
-      if (clash) {
-        l.errors.push(`Another folder ("${clash.dirName}") already has a plugin named "${l.name}".`);
+    const all = folders.map((f) => load(f));
+    // Only a working plugin claims its name: a broken folder that says it's "github" can't push the real one aside.
+    const owner = new Map<string, Loaded>();
+    for (const l of all) if (l.manifest && !owner.has(l.name)) owner.set(l.name, l);
+    for (const l of all) {
+      const first = owner.get(l.name);
+      if ((first && first !== l) || (!first && next.has(l.name))) {
+        if (l.manifest) l.errors.push(`Another folder ("${first?.dirName ?? '?'}") already has a plugin named "${l.name}".`);
         l.manifest = null;
         next.set(`${l.name}@${l.dirName}`, l);
       } else next.set(l.name, l);
@@ -246,9 +277,43 @@ class PluginRegistry {
       }
     }
     if (carried) kvSet(stateKey, state);
+    await this.forgetRemoved(next);
     await this.refreshSecrets();
     this.registerAll();
     this.emit();
+  }
+
+  /**
+   * A plugin whose folder is gone takes its saved secrets, data and on/off state with it, so another plugin dropped in
+   * later under the same name doesn't inherit them. (A folder that's only broken for now still counts as there.)
+   */
+  private async forgetRemoved(next: Map<string, Loaded>) {
+    const known = kvGet<Record<string, { dir: string; secrets: string[] }>>(knownKey, {});
+    const dirs = new Set([...next.values()].map((l) => l.dirName));
+    let changed = false;
+    for (const [name, k] of Object.entries(known)) {
+      if (next.has(name) || dirs.has(k.dir)) continue;
+      for (const key of k.secrets) await keychainDelete(secretSpec(name, key)).catch(() => undefined);
+      const state = { ...enabledState() };
+      if (state[name]) {
+        delete state[name];
+        kvSet(stateKey, state);
+      }
+      kvSet(`plugin-data:${name}`, {});
+      delete known[name];
+      changed = true;
+      log.info(`plugin ${name} was removed: cleared its saved secrets and data`);
+    }
+    for (const l of next.values()) {
+      if (!l.manifest || next.get(l.name) !== l) continue;
+      const prev = known[l.name];
+      const secrets = [...new Set([...(prev?.secrets ?? []), ...l.manifest.secrets.map((s) => s.key)])];
+      if (prev?.dir !== l.dirName || secrets.length !== (prev?.secrets.length ?? 0)) {
+        known[l.name] = { dir: l.dirName, secrets };
+        changed = true;
+      }
+    }
+    if (changed) kvSet(knownKey, known);
   }
 
   private async refreshSecrets() {

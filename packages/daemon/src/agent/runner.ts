@@ -9,16 +9,30 @@ import { llm, NoProviderError } from '../llm/router.js';
 import type { LlmMessage, Part, ToolCall } from '../llm/types.js';
 import { cancelApprovalsForTask, getApproval, saveApproval, type ApprovalRecord } from '../store/approvals.js';
 import { addMessage, StreamingMessage, updateActivity, startActivity, getActivity } from '../store/messages.js';
+import { chats } from '../store/chats.js';
 import { audit, rules } from '../store/misc.js';
 import { addStep, dueSleepers, getTask, holdStatus, liveTasks, markRunning, nextWakeAt, saveTask, type TaskRecord } from '../store/tasks.js';
 import { authorize } from './permissions.js';
-import { dynamicContext, systemPrompt } from './prompts.js';
+import { dynamicContext, systemPrompt, withReference } from './prompts.js';
 import { getTool, permittedFor, specs, toolsFor, type Args, type ToolContext, type ToolDef, type ToolResult } from './tools.js';
 
 const log = logger('runner');
-const MAX_ITERATIONS_FOREGROUND = 24;
+const MAX_ITERATIONS_FOREGROUND = 40;
 const MAX_ITERATIONS_BACKGROUND = 120;
 const COMPACT_AT_CHARS = 160_000;
+
+/**
+ * A tool's error as the agent should read it. Playwright's carry a colored call log; what matters is the first
+ * line and, for a click that couldn't land, why.
+ */
+export function toolError(e: unknown): string {
+  const raw = errMsg(e).replace(/\u001b\[[0-9;]*m/g, '');
+  let msg = (raw.split(/\n\s*Call log:/)[0] ?? raw).trim();
+  if (/element is inert|intercepts pointer events/.test(raw)) msg += '\nSomething is covering it (a popup, dialog or overlay). Close that first, then try again.';
+  else if (/element is not visible/.test(raw)) msg += "\nIt isn't visible. Scroll to it, or open the menu or tab it's in.";
+  else if (/element is not enabled/.test(raw)) msg += "\nIt's disabled right now.";
+  return truncate(msg, 800);
+}
 
 type StepOutcome = 'done' | 'suspend' | 'complete';
 
@@ -269,12 +283,14 @@ export class Runner {
     return true;
   }
 
-  takeoverReleased(sessionId: string, info: { url: string; title: string }) {
+  takeoverReleased(sessionId: string, info: { url: string; title: string; closed?: boolean }) {
     for (const t of liveTasks()) {
       const w = t.state.waiting;
       if (w?.type === 'takeover' && w.sessionId === sessionId) {
-        t.state.resolution = { type: 'takeover', text: `The user returned control of the browser. Current page: ${info.title} — ${info.url}` };
-        addStep(t.id, 'browser', 'You returned control of the browser');
+        t.state.resolution = info.closed
+          ? { type: 'takeover', text: 'The browser tab was closed while the user had control. Open a new one if the task still needs the browser.' }
+          : { type: 'takeover', text: `The user returned control of the browser. Current page: ${info.title} — ${info.url}` };
+        addStep(t.id, 'browser', info.closed ? 'The browser tab was closed during Take Over' : 'You returned control of the browser');
         if (t.status !== 'paused') {
           t.status = 'queued';
           saveTask(t);
@@ -319,6 +335,8 @@ export class Runner {
         }
 
         if (task.state.iterations >= maxIter) {
+          // In chat, the user is waiting on a reply: say where it got to instead of going quiet.
+          if (task.foreground) await this.stepLimitReply(task, maxIter, ac.signal);
           this.finish(task, 'failed', `Stopped after ${maxIter} steps without finishing.`);
           return;
         }
@@ -330,10 +348,11 @@ export class Runner {
         stream = live;
         const lastUser = [...task.state.messages].reverse().find((m) => m.role === 'user');
         const query = `${task.goal}\n${typeof lastUser?.content === 'string' ? lastUser.content : ''}`.slice(0, 2000);
+        const context = await dynamicContext(task, query);
         const result = await llm.chat({
           system: systemPrompt(task),
-          systemDynamic: await dynamicContext(task, query),
-          messages: task.state.messages,
+          systemDynamic: context.text,
+          messages: withReference(context.reference, task.state.messages),
           tools: specs(tools),
           signal: ac.signal,
           onText: live ? (d) => live.delta(d) : undefined,
@@ -403,6 +422,46 @@ export class Runner {
     hub.emit('task.finished', task);
   }
 
+  /** Out of steps in chat: one last turn, no tools, to tell the user where things stand. */
+  private async stepLimitReply(task: TaskRecord, maxIter: number, signal: AbortSignal) {
+    const source = task.replyChannel === 'telegram' ? 'telegram' : 'app';
+    const live = new StreamingMessage(task.profileIds, null, source, task.chatId);
+    let text = '';
+    try {
+      const context = await dynamicContext(task, task.goal);
+      const r = await llm.chat({
+        system: systemPrompt(task),
+        systemDynamic: context.text,
+        messages: [
+          ...withReference(context.reference, task.state.messages),
+          {
+            role: 'user',
+            content: `[Bearo] You've used all ${maxIter} steps this reply gets, so stop here. Do not call any tools. In one or two short sentences, tell the user where you got to and what's left, and that they can say "keep going" to continue.`,
+          },
+        ],
+        tools: specs(toolsFor(task)),
+        signal,
+        onText: (d) => live.delta(d),
+      });
+      text = r.text.trim();
+    } catch (e) {
+      live.discard();
+      if (isAbort(e) || signal.aborted) throw e;
+      log.warn('step-limit reply failed', e);
+    }
+    if (text) live.finish(text);
+    else {
+      live.discard();
+      addMessage({
+        role: 'assistant',
+        text: `I ran out of steps before finishing (${maxIter} this reply). Say "keep going" and I'll pick up from here.`,
+        profileIds: task.profileIds,
+        source,
+        chatId: task.chatId,
+      });
+    }
+  }
+
   private postTaskMessage(task: TaskRecord, text: string) {
     addMessage({
       role: 'assistant',
@@ -463,6 +522,7 @@ export class Runner {
       profile,
       signal,
       activityId,
+      chatMode: chats.mode(task.chatId),
       step: (text, kind = 'tool', detail) => addStep(task.id, kind, text, detail),
       progress: (summary) => updateActivity(activityId, { summary }),
       setBrowserSession: (id) => {
@@ -526,8 +586,10 @@ export class Runner {
     try {
       decision = await authorize(tool, args, ctx);
     } catch (e) {
-      updateActivity(act.id, { status: 'error', summary: truncate(errMsg(e), 120) });
-      task.state.messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: errMsg(e), isError: true });
+      // A gate's error can quote a page, a file or a server reply: scrub saved secrets before the model sees it.
+      const msg = redact(errMsg(e));
+      updateActivity(act.id, { status: 'error', summary: truncate(msg, 120) });
+      task.state.messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: msg, isError: true });
       return 'done';
     }
 
@@ -566,13 +628,24 @@ export class Runner {
       return 'suspend';
     }
 
+    if (decision.kind === 'refused') {
+      updateActivity(act.id, { status: 'error', tier: decision.tier, summary: 'Blocked: this chat is Read-only' });
+      audit({ taskId: task.id, profileId: profile, tool: tool.name, tier: decision.tier, decision: 'blocked', ruleId: null, args, result: decision.reason });
+      task.state.messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: decision.reason, isError: true });
+      return 'done';
+    }
+
     if (decision.kind === 'rule') {
       rules.touch(decision.rule.id);
       addStep(task.id, 'info', `Pre-approved by your rule “${decision.rule.name}”`);
       updateActivity(act.id, { tier: 2 });
     }
-    const runArgs = decision.kind === 'rule' ? (decision.gate.args ?? args) : args;
-    return this.invoke(task, tool, call, runArgs, act.id, ctx, decision.tier, decision.kind === 'rule' ? decision.rule.id : null, decision.kind === 'rule' ? 'rule' : 'auto');
+    if (decision.kind === 'mode') {
+      addStep(task.id, 'info', `Auto-approved (this chat is set to Auto-approve): ${decision.gate.title}`);
+      updateActivity(act.id, { tier: 2 });
+    }
+    const runArgs = decision.kind === 'rule' || decision.kind === 'mode' ? (decision.gate.args ?? args) : args;
+    return this.invoke(task, tool, call, runArgs, act.id, ctx, decision.tier, decision.kind === 'rule' ? decision.rule.id : null, decision.kind === 'auto' ? 'auto' : decision.kind);
   }
 
   private async invoke(
@@ -584,7 +657,7 @@ export class Runner {
     ctx: ToolContext,
     tier: 1 | 2 | 3,
     ruleId: string | null,
-    decision: 'auto' | 'rule' | 'approved',
+    decision: 'auto' | 'rule' | 'mode' | 'approved',
   ): Promise<StepOutcome> {
     let result: ToolResult;
     // The task's own tool list holds even for an approved or rule-approved call.
@@ -612,7 +685,8 @@ export class Runner {
         throw e;
       }
       log.warn(`tool ${tool.name} threw`, e);
-      result = { content: `Error: ${errMsg(e)}`, isError: true, summary: truncate(errMsg(e), 100) };
+      const msg = toolError(e);
+      result = { content: `Error: ${msg}`, isError: true, summary: truncate(msg.split('\n')[0]!, 100) };
     }
     audit({
       taskId: task.id,

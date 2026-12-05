@@ -14,7 +14,12 @@ const GROUPS: Array<{ id: CredentialStatus['group']; title: string; blurb: React
   {
     id: 'google',
     title: 'Google sign-in',
-    blurb: 'Needed for Gmail and Google Calendar accounts. After saving, connect each account from Accounts.',
+    blurb: 'Needed for Gmail, Google Calendar and Drive accounts. After saving, connect each account from Accounts.',
+  },
+  {
+    id: 'microsoft',
+    title: 'Microsoft sign-in',
+    blurb: 'Needed for Outlook mail and calendar accounts (Outlook.com, Hotmail, Microsoft 365). After saving, connect each account from Accounts.',
   },
   {
     id: 'telegram',

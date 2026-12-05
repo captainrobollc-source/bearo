@@ -93,6 +93,7 @@ export function anthropicProvider(): Provider {
 
       let text = '';
       let stopReason = 'end_turn';
+      let ended = false;
       const usage = { input: 0, output: 0 };
       const blocks = new Map<number, { kind: 'text' | 'tool'; id?: string; name?: string; json: string }>();
       for await (const ev of sseEvents(res, p.signal)) {
@@ -129,14 +130,22 @@ export function anthropicProvider(): Provider {
               if (b) b.json += d.delta.partial_json ?? '';
             }
             break;
+          case 'message_stop':
+            ended = true;
+            break;
           case 'message_delta':
-            if (d.delta?.stop_reason) stopReason = d.delta.stop_reason;
+            if (d.delta?.stop_reason) {
+              stopReason = d.delta.stop_reason;
+              ended = true;
+            }
             if (d.usage?.output_tokens) usage.output = d.usage.output_tokens;
             break;
           case 'error':
             throw new LlmHttpError(529, 'Anthropic', d.error?.message ?? 'stream error');
         }
       }
+      // The connection dropped mid-reply: half a text or half a tool call's arguments is not a finished turn.
+      if (!ended && !p.signal?.aborted) throw new LlmHttpError(502, 'Anthropic', 'the reply stream ended before the model finished');
       const toolCalls: ToolCall[] = [...blocks.values()]
         .filter((b) => b.kind === 'tool')
         .map((b) => {

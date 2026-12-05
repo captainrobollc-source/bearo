@@ -298,6 +298,32 @@ export function SettingsView() {
               ]}
             />
           </Row>
+          <Row
+            label="Sign in by hand"
+            hint="For sites that won’t sign in inside Bearo’s browser (Google: “This browser or app may not be secure”). Opens the profile’s browser as a normal Chrome window Bearo doesn’t control. Sign in, close the window, and Bearo keeps the sign-in."
+          >
+            <div className="flex flex-wrap justify-end gap-2">
+              {profiles.map((p) => {
+                const open = status?.signingInByHand?.includes(p.id);
+                return (
+                  <Button
+                    key={p.id}
+                    variant="secondary"
+                    size="sm"
+                    disabled={open}
+                    title={open ? 'Open now: close that Chrome window when you’re signed in' : `Open ${p.name}’s browser at accounts.google.com`}
+                    onClick={() =>
+                      void post('/api/browser/sign-in-by-hand', { profileId: p.id }).catch((err: unknown) =>
+                        localNotice('warning', 'Couldn’t open Chrome', err instanceof Error ? err.message : null),
+                      )
+                    }
+                  >
+                    {open ? `${p.name}: open` : p.name}
+                  </Button>
+                );
+              })}
+            </div>
+          </Row>
         </Group>
 
         <Group title="Models">

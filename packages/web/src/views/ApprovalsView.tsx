@@ -328,6 +328,7 @@ function SupportChatPreview({ approval, draft, editing, setDraft }: PreviewProps
       <div className="flex items-center gap-2 border-b border-line px-4 py-2 text-[13px]">
         <Globe size={13} className="text-muted" />
         <span className="font-medium">{p.site}</span>
+        {p.chatHost && p.chatHost !== p.site && <span className="text-[12px] text-muted">chat via {p.chatHost}</span>}
         <span className="truncate font-mono text-[11.5px] text-muted">{p.url}</span>
       </div>
       <div className="flex flex-col gap-2 px-4 py-3">

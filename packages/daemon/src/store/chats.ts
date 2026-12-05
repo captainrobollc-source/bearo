@@ -1,4 +1,4 @@
-import type { Chat } from '@dot/shared';
+import type { Chat, ChatMode } from '@dot/shared';
 import { db } from '../core/db.js';
 import { hub } from '../core/hub.js';
 import { now, truncate, uid } from '../core/util.js';
@@ -22,7 +22,13 @@ interface ChatRow {
   created_at: number;
   updated_at: number;
   preview: string | null;
+  mode: string | null;
 }
+
+export const CHAT_MODES: readonly ChatMode[] = ['readonly', 'ask', 'normal', 'auto'];
+export const isChatMode = (v: unknown): v is ChatMode => typeof v === 'string' && (CHAT_MODES as readonly string[]).includes(v);
+/** Anything unknown in the database reads as the usual behaviour, and the main chat is always 'normal'. */
+const modeOf = (id: string, raw: unknown): ChatMode => (id !== MAIN_CHAT && isChatMode(raw) ? raw : 'normal');
 
 const SELECT = `SELECT c.*, (SELECT substr(m.text, 1, 120) FROM messages m WHERE m.chat_id = c.id AND m.role = 'user' ORDER BY m.created_at DESC LIMIT 1) AS preview FROM chats c`;
 
@@ -33,6 +39,7 @@ const toChat = (r: ChatRow): Chat => ({
   createdAt: r.created_at,
   updatedAt: r.updated_at,
   preview: r.preview ? r.preview.replace(/\s+/g, ' ').trim() : null,
+  mode: modeOf(r.id, r.mode),
 });
 
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status });
@@ -65,11 +72,30 @@ export const chats = {
   },
 
   /** A new sub-chat. */
-  create(title = NEW_CHAT_TITLE): Chat {
+  create(title = NEW_CHAT_TITLE, mode: ChatMode = 'normal'): Chat {
+    if (!isChatMode(mode)) throw fail(400, `Unknown chat mode "${String(mode)}".`);
     const ts = now();
     const id = uid('chat');
-    db.prepare('INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)').run(id, truncate(title.trim() || NEW_CHAT_TITLE, 80), ts, ts);
+    db.prepare('INSERT INTO chats (id, title, created_at, updated_at, mode) VALUES (?, ?, ?, ?, ?)').run(id, truncate(title.trim() || NEW_CHAT_TITLE, 80), ts, ts, mode);
     return emit(id)!;
+  },
+
+  /**
+   * The permission mode that governs a task reporting to this chat. A deleted chat, the main chat or no chat at all
+   * (background work, Telegram, schedules): the usual behaviour. Read fresh on every action, so a change applies at once.
+   */
+  mode(id: string | null | undefined): ChatMode {
+    if (!id || id === MAIN_CHAT) return 'normal';
+    const r = db.prepare('SELECT mode FROM chats WHERE id = ?').get(id) as { mode: string | null } | undefined;
+    return r ? modeOf(id, r.mode) : 'normal';
+  },
+
+  /** Only the user changes a chat's mode (from the app). */
+  setMode(id: string, mode: ChatMode): Chat | null {
+    if (id === MAIN_CHAT) throw fail(400, 'The main chat always uses the normal approvals. Start a new chat to use another mode.');
+    if (!isChatMode(mode)) throw fail(400, `Unknown chat mode "${String(mode)}".`);
+    if (!db.prepare('UPDATE chats SET mode = ? WHERE id = ?').run(mode, id).changes) return null;
+    return emit(id);
   },
 
   /** A new message landed in the chat. */

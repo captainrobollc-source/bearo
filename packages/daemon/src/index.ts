@@ -3,8 +3,8 @@
  * Telegram bridge, MCP servers, the dropzone watcher and the local HTTP/WS server.
  */
 import http from 'node:http';
-import { config, configExists, configPath, env, accountsOf, paths, VERSION, workspaceImported, workspacePath } from './core/config.js';
-import { db, kvGet, kvSet } from './core/db.js';
+import { config, configExists, configPath, env, accountsOf, paths, VERSION, workspaceImported, workspacePath, workspaceRecovered } from './core/config.js';
+import { db, dbRecovered, kvGet, kvSet } from './core/db.js';
 import { hub } from './core/hub.js';
 import { addLogRedactor, initLogFile, logger } from './core/log.js';
 import { loadCredentials } from './core/credentials.js';
@@ -21,7 +21,10 @@ import './tools/browser.js';
 import './tools/machine.js';
 import './tools/trackers.js';
 import './tools/drive.js';
+import './tools/workspace.js';
 import './tools/ebay.js';
+import './tools/files.js';
+import './tools/code.js';
 import './skills/assignment.js';
 
 import { runner } from './agent/runner.js';
@@ -118,6 +121,11 @@ async function main() {
   if (workspaceImported) log.info(configExists ? `imported profiles and accounts from ${configPath} into ${workspacePath}` : `created ${workspacePath} with a "Personal" profile`);
   else if (configExists) log.info(`connections are managed in the app (${workspacePath}); profiles/accounts/mcp in ${configPath} are no longer read`);
   if (!llm.configured()) log.warn('no LLM provider configured — add an API key in Settings');
+  for (const msg of [workspaceRecovered, dbRecovered]) {
+    if (!msg) continue;
+    log.error(msg);
+    hub.notice({ level: 'warning', title: 'Bearo recovered from a damaged file', body: msg });
+  }
 
   closeOrphanActivities();
   seedRuleTemplates();
@@ -134,18 +142,26 @@ async function main() {
     tools: [],
   })));
 
-  hub.on('takeover.released', (e: { sessionId: string; url: string; title: string }) => runner.takeoverReleased(e.sessionId, { url: e.url, title: e.title }));
+  hub.on('takeover.released', (e: { sessionId: string; url: string; title: string; closed?: boolean }) =>
+    runner.takeoverReleased(e.sessionId, { url: e.url, title: e.title, closed: e.closed }),
+  );
   hub.on('google.connected', (email: string) => {
     for (const a of accountsOf(config.profiles.map((p) => p.id), ['gmail', 'gcal', 'gdrive'])) {
       if (a.email?.toLowerCase() === email.toLowerCase()) void connectors.check(a.id);
     }
     hub.notice({ level: 'success', title: 'Google account connected', body: email });
   });
+  hub.on('microsoft.connected', (email: string) => {
+    for (const a of accountsOf(config.profiles.map((p) => p.id), ['outlook', 'outlookcal'])) {
+      if (a.email?.toLowerCase() === email.toLowerCase()) void connectors.check(a.id);
+    }
+    hub.notice({ level: 'success', title: 'Microsoft account connected', body: email });
+  });
   // API keys / bot token changed in Settings: everything reads them live; just refresh what depends on them.
   hub.on('credentials.changed', (key: string) => {
     if (key.startsWith('TELEGRAM_')) telegram.restart();
     hub.send({ type: 'providers', providers: llm.info() });
-    for (const c of allConnectors()) if (c.id === 'llm' || c.id === 'google-oauth' || c.kind === 'gmail' || c.kind === 'gcal' || c.kind === 'gdrive') hub.send({ type: 'connector', connector: c });
+    for (const c of allConnectors()) if (c.id === 'llm' || c.id === 'google-oauth' || c.kind === 'gmail' || c.kind === 'gcal' || c.kind === 'gdrive' || c.kind === 'outlook' || c.kind === 'outlookcal') hub.send({ type: 'connector', connector: c });
     hub.emit('status.dirty');
   });
   hub.on('event', (e: { type: string }) => {

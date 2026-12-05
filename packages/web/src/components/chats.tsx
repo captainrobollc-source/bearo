@@ -9,6 +9,7 @@ import { relativeTime } from '../lib/format';
 import { useClickOutside } from '../lib/hooks';
 import { navigate } from '../lib/router';
 import { localNotice, NEW_CHAT, sortedChats, upsertChat, useDot } from '../store';
+import { modeInfo, useNewChatMode } from './ChatMode';
 import { Button, Input, Modal, quick } from './ui';
 
 // ─── Actions ────────────────────────────────────────────────────────────────
@@ -17,7 +18,9 @@ export function openChat(id: string) {
   navigate('chat', { id: id === useDot.getState().mainChatId ? null : id });
 }
 
+/** A new chat starts in the normal mode (the mode picker can change it before the first message). */
 export function newChat() {
+  useNewChatMode.setState({ mode: 'normal' });
   navigate('chat', { id: NEW_CHAT });
 }
 
@@ -186,7 +189,15 @@ function ChatRow({ chat, active }: { chat: Chat; active: boolean }) {
         title={chat.main ? 'Your main chat. Telegram, voice and check-ins land here.' : (chat.preview ?? chat.title)}
         className="flex h-full min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left"
       >
-        {chat.main ? <Pin size={14} className="shrink-0 text-muted" /> : <MessageSquare size={14} className="shrink-0 text-muted" />}
+        {chat.main ? (
+          <Pin size={14} className="shrink-0 text-muted" />
+        ) : chat.mode !== 'normal' ? (
+          <span className={clsx('shrink-0', chat.mode === 'auto' ? 'text-danger/90' : 'text-muted')} title={modeInfo(chat.mode).label}>
+            {modeInfo(chat.mode).icon}
+          </span>
+        ) : (
+          <MessageSquare size={14} className="shrink-0 text-muted" />
+        )}
         <span className="truncate">{chat.title}</span>
         {!chat.main && <span className="ml-auto shrink-0 pl-1 text-[11px] text-muted group-hover:hidden">{relativeTime(chat.updatedAt)}</span>}
       </button>
@@ -301,7 +312,9 @@ export function ChatTitle({ chatId }: { chatId: string }) {
             onClick={go(() => openChat(c.id))}
             className={clsx('flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left hover:bg-hover', c.id === chatId && 'bg-active')}
           >
-            <span className="mt-0.5 shrink-0 text-muted">{c.main ? <Pin size={14} /> : <MessageSquare size={14} />}</span>
+            <span className="mt-0.5 shrink-0 text-muted" title={c.mode !== 'normal' ? modeInfo(c.mode).label : undefined}>
+              {c.main ? <Pin size={14} /> : c.mode !== 'normal' ? modeInfo(c.mode).icon : <MessageSquare size={14} />}
+            </span>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[13.5px]">{c.title}</span>
               {c.preview && <span className="block truncate text-[12px] text-muted">{c.preview}</span>}

@@ -7,6 +7,7 @@ import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
 import { errMsg, mimeFor, safeFileName, sha256, stripHtml, truncate, uid } from '../core/util.js';
+import { canTranscribe, checkedZip, heicToJpeg, PPTX_MIME, readPdf, readPptx, readXlsx, transcribe, XLSM_MIME, XLSX_MIME } from './formats.js';
 import { redact } from '../core/vault.js';
 import { llm } from '../llm/router.js';
 import { createNote, deleteNotesFromDocument, indexOwner, removeOwner } from '../store/memory.js';
@@ -19,19 +20,23 @@ async function extractText(file: string, mime: string): Promise<{ text: string; 
   return extractFromBuffer(fs.readFileSync(file), mime);
 }
 
-/** Readable text from a file's bytes (PDF, Word, HTML, email, plain text); images come back as base64 for vision. */
+/**
+ * Readable text from a file's bytes: PDF (scans come back as page images), Word, Excel, PowerPoint, HTML, email,
+ * plain text and audio (transcribed). Images come back as base64 for vision.
+ */
 export async function extractFromBuffer(buf: Buffer, mime: string): Promise<{ text: string; images: Array<{ mime: string; data: string }> }> {
-  if (mime === 'application/pdf') {
-    const { extractText: pdfText, getDocumentProxy } = await import('unpdf');
-    const pdf = await getDocumentProxy(new Uint8Array(buf));
-    const { text } = await pdfText(pdf, { mergePages: true });
-    return { text: text.replace(/[ \t]+\n/g, '\n').trim(), images: [] };
-  }
+  if (mime === 'application/pdf') return readPdf(buf);
+  if (mime === 'image/heic' || mime === 'image/heif') return { text: '', images: [{ mime: 'image/jpeg', data: (await heicToJpeg(buf)).toString('base64') }] };
   if (mime.startsWith('image/')) {
-    if (mime === 'image/heic') return { text: '', images: [] };
+    // Vision models read photos and screenshots, not vector or icon formats.
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(mime)) return { text: '', images: [] };
     return { text: '', images: [{ mime, data: buf.toString('base64') }] };
   }
+  if (mime === XLSX_MIME || mime === XLSM_MIME) return { text: await readXlsx(buf), images: [] };
+  if (mime === PPTX_MIME) return { text: await readPptx(buf), images: [] };
+  if (canTranscribe(mime)) return { text: await transcribe(buf, mime), images: [] };
   if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+    await checkedZip(buf, 'document');
     const mammoth = await import('mammoth');
     const r = await mammoth.extractRawText({ buffer: buf });
     return { text: r.value, images: [] };
@@ -75,9 +80,15 @@ async function analyze(name: string, text: string, images: Array<{ mime: string;
     : '';
   const intro = `Today is ${new Date().toDateString()}. File name: ${name}.${profiles}`;
   const content = images.length
-    ? [{ type: 'text' as const, text: `${intro}\nThe document is the attached image.` }, ...images.map((i) => ({ type: 'image' as const, mime: i.mime, data: i.data }))]
+    ? [
+        {
+          type: 'text' as const,
+          text: `${intro}\nThe document is the attached image${images.length > 1 ? 's, one per page' : ''}.${text.trim() ? `\nText found in it:\n${truncate(redact(text), 4000)}` : ''}`,
+        },
+        ...images.map((i) => ({ type: 'image' as const, mime: i.mime, data: i.data })),
+      ]
     : `${intro}\n\nDocument text:\n${truncate(redact(text), 60_000)}`;
-  return llm.json<Analysis>(ANALYZE, content, { role: images.length ? 'agent' : 'fast', maxTokens: 3000 });
+  return llm.json<Analysis>(ANALYZE, content, { role: images.length ? 'agent' : 'fast', maxTokens: Math.min(16_000, 3000 + 1500 * Math.max(0, images.length - 1)) });
 }
 
 export async function ingestBuffer(input: {
@@ -129,7 +140,7 @@ async function process(rec: DocFull, classifyProfile: boolean) {
   });
   try {
     const { text, images } = await extractText(rec.path, rec.mime);
-    if (!text.trim() && !images.length) throw new Error(rec.mime === 'image/heic' ? 'HEIC images are not supported yet — export as JPEG/PNG.' : 'No readable text (scanned PDF or unsupported type).');
+    if (!text.trim() && !images.length) throw new Error(canTranscribe(rec.mime) ? 'No speech found in the recording.' : 'No readable text (an unsupported file type, or an empty file).');
     const a = await analyze(rec.name, text, images, classifyProfile);
     // Deleted while it was being read: don't bring it back as notes, an index entry or a moved file.
     if (!docs.get(rec.id)) {
@@ -145,7 +156,8 @@ async function process(rec: DocFull, classifyProfile: boolean) {
       fs.renameSync(rec.path, moved);
       rec.path = moved;
     }
-    const fullText = text || a?.transcription || '';
+    // A scan's words come from reading its pages; any text layer it had is only a page number or a note.
+    const fullText = images.length && a?.transcription ? [a.transcription, text].filter((t) => t.trim()).join('\n\n') : text || a?.transcription || '';
     const dates = (a?.dates ?? []).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d.date)).map((d) => ({ ...d, time: d.time || null }));
     docs.update(rec.id, {
       profileId,
@@ -213,6 +225,8 @@ export function deleteDocument(id: string) {
 
 // ─── Dropzone watcher ───────────────────────────────────────────────────────
 
+const MAX_DROP = 80 * 1024 * 1024;
+
 export function startDropzone() {
   const root = config.dropzone;
   const processed = path.join(root, '.processed');
@@ -228,6 +242,20 @@ export function startDropzone() {
     const parts = rel.split(path.sep);
     const profileId = parts.length > 1 && getProfile(parts[0]!) ? parts[0]! : null;
     try {
+      // The same limit as uploading in the app: a huge file would be read whole into memory (and then copied).
+      const size = fs.statSync(file).size;
+      if (size > MAX_DROP) {
+        const destDir = path.join(processed, '_too-big');
+        fs.mkdirSync(destDir, { recursive: true });
+        fs.renameSync(file, path.join(destDir, `${Date.now()}-${path.basename(file)}`));
+        log.warn(`dropzone ${rel}: ${Math.round(size / 1048576)} MB is over the ${MAX_DROP / 1048576} MB limit; moved to .processed/_too-big`);
+        hub.notice({
+          level: 'warning',
+          title: 'File too big for Bearo',
+          body: `${path.basename(file)} is over ${MAX_DROP / 1048576} MB, so it wasn't read. It was moved to the dropzone's .processed/_too-big folder.`,
+        });
+        return;
+      }
       const buffer = fs.readFileSync(file);
       if (!buffer.length) return;
       log.info(`dropzone: ${rel}`);

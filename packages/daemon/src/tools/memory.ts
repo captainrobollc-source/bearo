@@ -2,13 +2,27 @@ import fs from 'node:fs';
 import type { MemoryKind } from '@dot/shared';
 import { profileName } from '../core/config.js';
 import { truncate } from '../core/util.js';
-import { register, S, ok, fail, type ToolDef } from '../agent/tools.js';
+import { register, S, ok, fail, type Gate, type ToolDef } from '../agent/tools.js';
 import { createNote, getNote, listNotes, search, updateNote } from '../store/memory.js';
 import { docs } from '../store/misc.js';
 
 const KINDS = ['preference', 'scratchpad', 'document', 'feedback'];
 /** Work the user started (a chat message, Telegram, a schedule they set up), not Bearo's own background reviews. */
 const USER_STARTED = new Set(['chat', 'telegram', 'schedule']);
+
+/** The card for a note every profile will see (one profile's details would otherwise reach the others unseen). */
+function sharedNoteGate(title: string, payload: { title?: unknown; body?: unknown }, profileId: string, editable = ['title', 'body']): Gate {
+  return {
+    kind: 'generic',
+    title,
+    summary: 'Notes saved for every profile show up in all of your profiles’ chats and tasks.',
+    reason: 'Shared with every profile, so Bearo asks first.',
+    payload: { title: String(payload.title ?? ''), body: String(payload.body ?? '') },
+    editable,
+    whitelistable: false,
+    profileId,
+  };
+}
 
 const memorySearch: ToolDef = {
   name: 'memory_search',
@@ -49,6 +63,11 @@ const memoryWrite: ToolDef = {
     ['kind', 'title', 'body'],
   ),
   title: (a) => `Saved note “${truncate(a.title ?? '', 40)}”`,
+  // A note for every profile is read in all of them: the user sees what would be shared before it is.
+  gate(a, ctx) {
+    if (!a.global || a.kind === 'feedback' || !USER_STARTED.has(ctx.task.origin)) return null;
+    return sharedNoteGate(`Save a note for every profile: “${truncate(String(a.title ?? ''), 50)}”`, { title: a.title, body: a.body }, ctx.profile);
+  },
   async run(a, ctx) {
     // A standing rule is followed in every task ("ALWAYS follow"): only the user's own click saves one, so text in an
     // email or a page can't make itself permanent.
@@ -78,6 +97,13 @@ const memoryUpdate: ToolDef = {
     ['id'],
   ),
   title: () => 'Updated a note',
+  gate(a, ctx) {
+    const n = getNote(a.id);
+    if (!n || n.profileId || n.kind === 'feedback' || !USER_STARTED.has(ctx.task.origin)) return null;
+    const body = a.append ? `${n.body}\n${a.append}` : (a.body ?? n.body);
+    // The card shows the whole new body; only the title is editable (an edited body would replace an append).
+    return sharedNoteGate(`Change the note “${truncate(n.title, 50)}” (every profile)`, { title: a.title ?? n.title, body }, ctx.profile, ['title']);
+  },
   async run(a, ctx) {
     const n = getNote(a.id);
     if (!n || (n.profileId && !ctx.profiles.includes(n.profileId))) return fail('No such note in scope.');

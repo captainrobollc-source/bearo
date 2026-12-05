@@ -93,6 +93,25 @@ const DEFS: Def[] = [
     helpUrl: null,
   },
   {
+    key: 'MS_CLIENT_ID',
+    label: 'Microsoft app (client) ID',
+    group: 'microsoft',
+    secret: false,
+    placeholder: '00000000-0000-0000-0000-000000000000',
+    help: 'From your app in Microsoft Entra → App registrations, with the redirect URI http://127.0.0.1:7420/oauth/microsoft/callback under "Mobile and desktop applications" (see README → Outlook).',
+    helpUrl: 'https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+    validate: (v) => (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) ? null : 'An app (client) ID looks like 00000000-0000-0000-0000-000000000000'),
+  },
+  {
+    key: 'MS_CLIENT_SECRET',
+    label: 'Microsoft client secret (optional)',
+    group: 'microsoft',
+    secret: true,
+    placeholder: 'Only for apps registered as "Web"',
+    help: 'Leave empty for a "Mobile and desktop" app, which needs no secret.',
+    helpUrl: null,
+  },
+  {
     key: 'TELEGRAM_BOT_TOKEN',
     label: 'Telegram bot token',
     group: 'telegram',
@@ -275,6 +294,10 @@ export async function testCredential(key: string): Promise<CredentialTest> {
       return { ok: true, message: process.env.GOOGLE_CLIENT_SECRET ? 'Ready — add Google accounts in Connections' : 'Now add the client secret' };
     case 'GOOGLE_CLIENT_SECRET':
       return { ok: true, message: process.env.GOOGLE_CLIENT_ID ? 'Ready — add Google accounts in Connections' : 'Now add the client ID' };
+    case 'MS_CLIENT_ID':
+      return { ok: true, message: 'Ready — add Outlook accounts in Connections' };
+    case 'MS_CLIENT_SECRET':
+      return { ok: true, message: process.env.MS_CLIENT_ID ? 'Saved' : 'Now add the app (client) ID' };
     case 'TELEGRAM_ALLOWED_CHAT_ID':
       return { ok: true, message: process.env.TELEGRAM_BOT_TOKEN ? 'Bot is locked to this chat' : 'Now add the bot token' };
     case 'EBAY_CLIENT_ID':

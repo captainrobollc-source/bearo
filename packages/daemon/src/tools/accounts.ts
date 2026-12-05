@@ -2,16 +2,42 @@ import type { CalendarPayload, EmailPayload } from '@dot/shared';
 import { profileName } from '../core/config.js';
 import { fmtDateTime, fmtWhen, parseWhen, safeFileName, truncate } from '../core/util.js';
 import { redact } from '../core/vault.js';
+import { sensitiveFlags } from '../agent/permissions.js';
 import { register, S, ok, fail, type Args, type Gate, type ToolContext, type ToolDef } from '../agent/tools.js';
 import { connectors } from '../connectors/registry.js';
 import type { CalEvent } from '../connectors/calendar.js';
+import { signBody } from '../connectors/mail.js';
 import { renderDraft, submissionFormat } from '../docs/drafts.js';
 import { mdFragment, mdToText } from '../docs/markdown.js';
 import { docs } from '../store/misc.js';
 import { trackSent } from '../trackers/followups.js';
 
+/**
+ * Recipients as one address per entry: "a@x.com, b@y.com" in a single entry is two recipients (that is how the mail
+ * library reads it too), so rules and approval cards must see two. Line breaks separate as well.
+ */
 const toList = (v: unknown): string[] =>
-  Array.isArray(v) ? v.map(String).map((s) => s.trim()).filter(Boolean) : typeof v === 'string' ? v.split(/[,;]/).map((s) => s.trim()).filter(Boolean) : [];
+  (Array.isArray(v) ? v.map(String) : typeof v === 'string' ? [v] : [])
+    .flatMap((s) => s.split(/[,;\r\n]+/))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+/** The bare address in "Name <a@b.com>" or "a@b.com"; null when it isn't exactly one address. */
+function bareAddress(s: string): string | null {
+  const m = /<([^<>]+)>\s*$/.exec(s);
+  const addr = (m ? m[1]! : s).trim();
+  return /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/.test(addr) ? addr.toLowerCase() : null;
+}
+
+function checkedRecipients(...lists: string[][]): string[] {
+  const out: string[] = [];
+  for (const s of lists.flat()) {
+    const a = bareAddress(s);
+    if (!a) throw new Error(`“${truncate(s, 80)}” isn’t an email address. Give one address per recipient.`);
+    out.push(a);
+  }
+  return out;
+}
 
 function pick<T extends { cfg: { id: string; profileId: string } }>(list: T[], account: string | undefined, ctx: ToolContext, what: string): T {
   const inScope = list.filter((x) => ctx.profiles.includes(x.cfg.profileId));
@@ -27,6 +53,18 @@ function pick<T extends { cfg: { id: string; profileId: string } }>(list: T[], a
 
 const accountArg = (what: string) => S.str(`${what} account id (optional; defaults to the task profile's account)`);
 
+/**
+ * The mail account for a send or draft. A reply's message id only means something in the account it came from, so
+ * with more than one account in scope a reply must say which (otherwise another account's message could be quoted).
+ */
+function mailAccount(a: Args, ctx: ToolContext) {
+  const list = connectors.mailFor(ctx.profiles);
+  if (a.in_reply_to && !a.account && list.filter((x) => ctx.profiles.includes(x.cfg.profileId)).length > 1) {
+    throw new Error('This is a reply: set account to the account the original message is in (message ids only work within their own account).');
+  }
+  return pick(list, a.account, ctx, 'email');
+}
+
 // ─── Email ──────────────────────────────────────────────────────────────────
 
 const emailList: ToolDef = {
@@ -34,10 +72,10 @@ const emailList: ToolDef = {
   group: 'email',
   tier: 1,
   inChat: true,
-  description: 'List recent inbox messages across the email accounts in scope (or one account). Supports Gmail search syntax for Gmail accounts.',
+  description: 'List recent inbox messages across the email accounts in scope (or one account). Supports Gmail search syntax for Gmail accounts and Outlook search (from:, subject:, hasattachments:true, OR, "phrases") for Outlook accounts.',
   parameters: S.obj({
     account: accountArg('Email'),
-    query: S.str('Search query (Gmail syntax, or plain text for IMAP)'),
+    query: S.str('Search query (Gmail syntax for Gmail, Outlook search for Outlook, plain text for IMAP)'),
     unread_only: S.bool('Only unread'),
     since_days: S.num('Only messages newer than N days'),
     limit: S.num('Max per account (default 15)'),
@@ -112,14 +150,14 @@ const emailDraft: ToolDef = {
   available: (p) => connectors.mailFor(p).length > 0,
   title: (a) => `Drafted “${truncate(a.subject ?? '', 40)}”`,
   async run(a, ctx) {
-    const acct = pick(connectors.mailFor(ctx.profiles), a.account, ctx, 'email');
+    const acct = mailAccount(a, ctx);
     const id = await acct.draft({ to: toList(a.to), cc: toList(a.cc), subject: a.subject, body: a.body, inReplyTo: a.in_reply_to });
     return ok(`Draft saved in ${acct.address} (draft id ${id}).`, `Saved to Drafts (${acct.cfg.id})`, { draftId: id, to: a.to, subject: a.subject });
   },
 };
 
 function emailGate(a: Args, ctx: ToolContext): Gate {
-  const acct = pick(connectors.mailFor(ctx.profiles), a.account, ctx, 'email');
+  const acct = mailAccount(a, ctx);
   const payload: EmailPayload = {
     account: acct.cfg.id,
     from: acct.address,
@@ -127,18 +165,28 @@ function emailGate(a: Args, ctx: ToolContext): Gate {
     cc: toList(a.cc),
     bcc: toList(a.bcc),
     subject: a.subject ?? '',
-    body: a.body ?? '',
+    // The card shows the email exactly as it goes out, the account's signature included.
+    body: signBody(String(a.body ?? ''), acct.cfg.signature),
     inReplyTo: a.in_reply_to ?? null,
   };
+  if (!payload.to.length) throw new Error('An email needs at least one recipient.');
+  // Everyone it goes to (To, Cc and Bcc): a rule about recipients is checked against all of them.
+  payload.recipients = checkedRecipients(payload.to, payload.cc ?? [], payload.bcc ?? []);
+  // Sensitive details (card or account numbers, IDs, passwords…) always need your own OK, whatever the rules say.
+  const sensitive = sensitiveFlags(`${payload.subject}\n${payload.body}`).filter((f) => f.startsWith('sensitive:'));
   return {
     kind: 'email',
     title: `Send email to ${payload.to.join(', ')}`,
     summary: payload.subject,
-    reason: 'Sends an external email from your account.',
+    reason: sensitive.length
+      ? `Sends an external email from your account. It contains ${sensitive.map((f) => f.slice(10).replace(/_/g, ' ')).join(', ')}, so no rule can approve it.`
+      : 'Sends an external email from your account.',
     payload: payload as unknown as Record<string, unknown>,
     editable: ['to', 'cc', 'bcc', 'subject', 'body'],
-    whitelistable: true,
+    whitelistable: sensitive.length === 0,
     profileId: acct.cfg.profileId,
+    // What was approved is what's sent: the signed body, with nothing appended afterwards.
+    args: { ...a, body: payload.body, signed: true },
   };
 }
 
@@ -173,8 +221,8 @@ const emailSend: ToolDef = {
     ...('body' in p ? { body: p.body } : {}),
   }),
   async run(a, ctx) {
-    const acct = pick(connectors.mailFor(ctx.profiles), a.account, ctx, 'email');
-    const id = await acct.send({ to: toList(a.to), cc: toList(a.cc), bcc: toList(a.bcc), subject: a.subject, body: a.body, inReplyTo: a.in_reply_to });
+    const acct = mailAccount(a, ctx);
+    const id = await acct.send({ to: toList(a.to), cc: toList(a.cc), bcc: toList(a.bcc), subject: a.subject, body: a.body, inReplyTo: a.in_reply_to, signed: a.signed === true });
     let waiting = '';
     try {
       const f = trackSent(acct, { id, to: [...toList(a.to), ...toList(a.cc)].join(', '), subject: a.subject, body: a.body });
@@ -292,6 +340,10 @@ const calendarAvailability: ToolDef = {
   },
 };
 
+/** A bare date ("2026-12-05") is a whole day, whatever all_day says: there's no time to put it at. */
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const allDayArg = (a: Args): boolean | undefined => (DATE_ONLY.test(String(a.start ?? '').trim()) ? true : a.all_day);
+
 function calGate(a: Args, ctx: ToolContext, action: 'create' | 'update' | 'delete'): Gate {
   const acct = pick(connectors.calendarsFor(ctx.profiles), a.account, ctx, 'calendar');
   const attendees = toList(a.attendees);
@@ -302,7 +354,7 @@ function calGate(a: Args, ctx: ToolContext, action: 'create' | 'update' | 'delet
     title: a.title ?? (action === 'delete' ? `Event ${a.event_id}` : ''),
     start: a.start ?? '',
     end: a.end ?? '',
-    allDay: !!a.all_day,
+    allDay: !!allDayArg(a),
     location: a.location,
     description: a.description,
     attendees,
@@ -337,7 +389,7 @@ async function calUpdateGate(a: Args, ctx: ToolContext): Promise<Gate> {
   p.title = a.title ?? cur.title;
   p.start = a.start ?? cur.start;
   p.end = a.end ?? cur.end;
-  p.allDay = a.all_day ?? cur.allDay;
+  p.allDay = allDayArg(a) ?? cur.allDay;
   if (a.location === undefined && cur.location) p.location = cur.location;
   const low = (x: string) => x.toLowerCase();
   const added = list ? list.filter((x) => !cur.attendees.some((y) => low(y) === low(x))) : [];
@@ -352,6 +404,30 @@ async function calUpdateGate(a: Args, ctx: ToolContext): Promise<Gate> {
   ]
     .filter(Boolean)
     .join(' ') || 'Changes your calendar.';
+  return g;
+}
+
+/** A delete, shown as the event really is (its title and time from the calendar, not from the request). */
+async function calDeleteGate(a: Args, ctx: ToolContext): Promise<Gate> {
+  const g = calGate({ ...a, title: undefined }, ctx, 'delete');
+  const acct = pick(connectors.calendarsFor(ctx.profiles), a.account, ctx, 'calendar');
+  const cur = await acct.get(String(a.event_id ?? '')).catch(() => null);
+  const p = g.payload as Record<string, unknown>;
+  if (!cur) {
+    p.title = `Event ${a.event_id}`;
+    g.title = `Delete event ${truncate(String(a.event_id ?? ''), 60)}`;
+    g.reason = 'Deletes a calendar event. It couldn’t be read just now, so this card can only show its id.';
+    return g;
+  }
+  p.title = cur.title;
+  p.start = cur.start;
+  p.end = cur.end;
+  p.allDay = cur.allDay;
+  p.location = cur.location ?? undefined;
+  p.attendees = cur.attendees;
+  g.title = `Delete “${cur.title}”`;
+  g.summary = cur.allDay ? `${cur.start} (all day)` : fmtWhen(cur.start);
+  g.reason = cur.attendees.length ? `Deletes the event; ${cur.attendees.length} guest${cur.attendees.length === 1 ? '' : 's'} may get a cancellation.` : 'Deletes a calendar event.';
   return g;
 }
 
@@ -420,7 +496,7 @@ const calendarCreate: ToolDef = {
       title: a.title,
       start: a.start,
       end: a.end,
-      allDay: a.all_day,
+      allDay: allDayArg(a),
       location: a.location,
       description: a.description,
       attendees: toList(a.attendees),
@@ -457,7 +533,8 @@ const calendarUpdate: ToolDef = {
     const acct = pick(connectors.calendarsFor(ctx.profiles), a.account, ctx, 'calendar');
     const patch: Record<string, unknown> = {};
     for (const k of ['title', 'start', 'end', 'location', 'description'] as const) if (a[k] !== undefined) patch[k] = a[k];
-    if (a.all_day !== undefined) patch.allDay = a.all_day;
+    const allDay = allDayArg(a);
+    if (allDay !== undefined) patch.allDay = allDay;
     if (a.attendees !== undefined) patch.attendees = toList(a.attendees);
     const e = await acct.update(a.event_id, patch);
     return ok(`Updated ${e.id}.`, truncate(e.title, 50));
@@ -474,7 +551,7 @@ const calendarDelete: ToolDef = {
   parameters: S.obj({ account: accountArg('Calendar'), event_id: S.str('Event id'), title: S.str('Event title (for the approval card)') }, ['event_id']),
   available: (p) => connectors.calendarsFor(p).length > 0,
   title: (a) => `Delete “${truncate(a.title ?? a.event_id ?? '', 40)}”`,
-  gate: (a, ctx) => calGate(a, ctx, 'delete'),
+  gate: (a, ctx) => calDeleteGate(a, ctx),
   async run(a, ctx) {
     const acct = pick(connectors.calendarsFor(ctx.profiles), a.account, ctx, 'calendar');
     await acct.remove(a.event_id);

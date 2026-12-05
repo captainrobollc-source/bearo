@@ -1,4 +1,4 @@
-import type { ApprovalKind, StepKind, Tier, ToolInfo } from '@dot/shared';
+import type { ApprovalKind, ChatMode, StepKind, Tier, ToolInfo } from '@dot/shared';
 import type { JsonSchema, Part, ToolSpec } from '../llm/types.js';
 import type { TaskRecord } from '../store/tasks.js';
 import type { Session } from '../browser/manager.js';
@@ -19,6 +19,11 @@ export interface ToolContext {
   setBrowserSession(id: string): void;
   /** Plugin tests: new tabs come from the test's offline browser, never the real Chrome. */
   sandbox?: { open(): Promise<Session> };
+  /**
+   * The permission mode of the chat this task reports to, read when the call started (default 'normal'). Gates may
+   * look closer in 'ask' and 'readonly' (e.g. a click on any button that isn't plain navigation).
+   */
+  chatMode?: ChatMode;
 }
 
 export interface Gate {

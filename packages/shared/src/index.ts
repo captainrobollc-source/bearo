@@ -21,7 +21,7 @@
  *   GET    /api/messages?chatId=<id>&before=<ms>&limit=N -> { messages: ChatMessage[]; activities: ToolActivity[] }
  *   POST   /api/chat                         body ChatRequest -> { message: ChatMessage; chat: Chat }
  *   GET    /api/chats                        -> { chats: Chat[] }   (the main chat first)
- *   PATCH  /api/chats/:id                    body { title } -> { chat: Chat }   (sub-chats only)
+ *   PATCH  /api/chats/:id                    body { title?, mode? } -> { chat: Chat }   (sub-chats only)
  *   DELETE /api/chats/:id                    -> { ok: true }   (sub-chats only)
  *   POST   /api/chats/:id/rewind             body { messageId } -> RewindResult
  *   POST   /api/chats/:id/fresh              -> { message: ChatMessage }   (a "fresh start" line: Bearo ignores everything above it)
@@ -82,6 +82,8 @@
  *   POST   /api/mcp                          body McpServerInput -> { server: McpServerInfo }
  *   PATCH  /api/mcp/:name                    body Partial<McpServerInput> -> { server: McpServerInfo }
  *   DELETE /api/mcp/:name                    -> { ok: true }
+ *   GET    /api/mcp/catalog                  -> { catalog: McpCatalogEntry[] }
+ *   POST   /api/mcp/catalog/:id              body McpCatalogInstall -> { server: McpServerInfo }
  *   GET    /api/trackers                     -> Trackers
  *   POST   /api/watches                      body WatchInput -> { watch: Watch }   (checked right away)
  *   PATCH  /api/watches/:id                  body Partial<WatchInput> -> { watch: Watch }
@@ -131,6 +133,8 @@ export type ConnectorKind =
   | 'caldav'
   | 'canvas'
   | 'gdrive'
+  | 'outlook'
+  | 'outlookcal'
   | 'browser'
   | 'telegram'
   | 'mcp'
@@ -139,7 +143,7 @@ export type ConnectorKind =
   | 'vault';
 
 /** App-managed connections (stored in data/workspace.json; secrets in the OS keychain). */
-export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive';
+export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive' | 'outlook' | 'outlookcal';
 
 export interface ServerEndpoint {
   host: string;
@@ -230,6 +234,48 @@ export interface McpServerInfo {
   headerKeys: string[];
   profiles: string[];
   enabled: boolean;
+  /** Added from the one-click catalog (its id), or null for a server set up by hand. */
+  catalog: string | null;
+}
+
+/** Something to fill in when adding a catalog server. */
+export interface McpCatalogField {
+  key: string;
+  /** env = environment variable, header = HTTP header, arg = a folder passed to the program, url = the server's address. */
+  kind: 'env' | 'header' | 'arg' | 'url';
+  label: string;
+  secret: boolean;
+  required: boolean;
+  placeholder: string | null;
+  help: string | null;
+  helpUrl: string | null;
+  defaultValue: string | null;
+}
+
+/** A server that can be added in one click (GET /api/mcp/catalog). */
+export interface McpCatalogEntry {
+  id: string;
+  name: string;
+  tagline: string;
+  category: 'productivity' | 'search' | 'dev' | 'home' | 'notes' | 'media' | 'utilities' | 'automation';
+  transport: 'stdio' | 'http';
+  fields: McpCatalogField[];
+  /** The server's read-only mode, when it has one. */
+  readOnlyLabel: string | null;
+  risk: string | null;
+  cost: string | null;
+  docsUrl: string | null;
+  /** Names of servers already added from this entry. */
+  installed: string[];
+}
+
+/** POST /api/mcp/catalog/:id */
+export interface McpCatalogInstall {
+  /** Defaults to the entry's name (made unique). */
+  name?: string;
+  values: Record<string, string>;
+  readOnly?: boolean;
+  profiles?: string[];
 }
 
 export interface McpServerInput {
@@ -283,6 +329,8 @@ export interface DaemonStatus {
   pendingApprovals: number;
   waitingOnHuman: number;
   takeoverActive: boolean;
+  /** Profiles whose browser is open in a plain Chrome window for the user to sign in (Bearo's own is closed meanwhile). */
+  signingInByHand: string[];
   /** A foreground chat turn is in flight (drives the composer's Stop button). */
   foregroundBusy: boolean;
   llm: { provider: string | null; model: string | null; configured: boolean };
@@ -348,7 +396,19 @@ export interface Chat {
   updatedAt: number;
   /** Start of the last user message, for the chat list. */
   preview: string | null;
+  /** How much Bearo asks before acting in this chat (and in tasks it starts). The main chat is always 'normal'. */
+  mode: ChatMode;
 }
+
+/**
+ * A chat's permission mode. Only the user sets it (in the app); Bearo can't change it.
+ *   readonly  reads, searches and browses; anything that would need approval is refused, and nothing is saved
+ *   ask       asks before every change, including clicks, typing, notes, files and drafts; Custom Rules don't apply
+ *   normal    the usual tiers: reads run, Custom Rules pre-approve, everything else asks
+ *   auto      anything a Custom Rule could pre-approve runs without asking; money, sensitive data, agreeing to terms,
+ *             deleting or overwriting, shell commands and always-ask connector tools still ask
+ */
+export type ChatMode = 'readonly' | 'ask' | 'normal' | 'auto';
 
 /** Result of rewinding a chat to before one of its messages. */
 export interface RewindResult {
@@ -373,6 +433,8 @@ export interface ChatRequest {
   chatId?: string | null;
   /** Start a new sub-chat with this message. */
   newChat?: boolean;
+  /** With newChat: the new chat's permission mode (default 'normal'). */
+  mode?: ChatMode;
 }
 
 export type ToolStatus =
@@ -489,6 +551,8 @@ export interface EmailPayload {
   to: string[];
   cc?: string[];
   bcc?: string[];
+  /** Every recipient (To, Cc and Bcc) as a bare address: what rules about recipients are checked against. */
+  recipients?: string[];
   subject: string;
   body: string;
   inReplyTo?: string | null;
@@ -510,6 +574,8 @@ export interface CalendarPayload {
 export interface SupportChatPayload {
   site: string;
   url: string;
+  /** Host the chat widget itself is served from (differs from site when it's an embedded widget). */
+  chatHost?: string;
   message: string;
   /** e.g. ["commitment", "sensitive:card_number", "attachment"] */
   flags: string[];
@@ -788,6 +854,8 @@ export type CredentialKey =
   | 'LOCAL_LLM_MODEL'
   | 'GOOGLE_CLIENT_ID'
   | 'GOOGLE_CLIENT_SECRET'
+  | 'MS_CLIENT_ID'
+  | 'MS_CLIENT_SECRET'
   | 'TELEGRAM_BOT_TOKEN'
   | 'TELEGRAM_ALLOWED_CHAT_ID'
   | 'EBAY_CLIENT_ID'
@@ -797,7 +865,7 @@ export type CredentialKey =
 export interface CredentialStatus {
   key: CredentialKey;
   label: string;
-  group: 'llm' | 'google' | 'telegram' | 'ebay';
+  group: 'llm' | 'google' | 'microsoft' | 'telegram' | 'ebay';
   secret: boolean;
   set: boolean;
   /** app = saved from the Control Center (OS keychain); env = from .env / the environment. */
@@ -848,7 +916,8 @@ export interface AuditEntry {
   profileId: string | null;
   tool: string;
   tier: Tier;
-  decision: 'auto' | 'rule' | 'approved' | 'rejected' | 'blocked' | 'error';
+  /** 'mode': run without asking because the chat is set to Auto-approve. */
+  decision: 'auto' | 'rule' | 'mode' | 'approved' | 'rejected' | 'blocked' | 'error';
   ruleId: string | null;
   args: unknown;
   result: string | null;

@@ -14,9 +14,11 @@ Bearo runs on your own computer around the clock. You talk to it in a main chat,
 │                                                     ├─ LLM router: Anthropic · OpenAI · Gemini · local
 │                                                     ├─ Heartbeat + self-scheduling task runner
 │                                                     ├─ SQLite (FTS5 + embeddings): chat, tasks, memory, docs
-│                                                     ├─ Gmail / IMAP+SMTP · Google Calendar / CalDAV · Canvas
+│                                                     ├─ Gmail / Outlook / IMAP+SMTP · Google / Outlook Calendar / CalDAV
+│                                                     ├─ Google Drive, Sheets & Docs · Canvas · eBay
 │                                                     ├─ Chrome via Playwright (one profile per account profile)
-│                                                     ├─ MCP client · files · terminal (gated)
+│                                                     ├─ Python sandbox (Pyodide in Deno, no network) · file maker
+│                                                     ├─ MCP client + one-click catalog · files · terminal (gated)
 │                                                     └─ OS keychain / 1Password (secrets never reach the model)
 └───────────────────────────────────────────────────────────────┘
 ```
@@ -28,6 +30,7 @@ Bearo runs on your own computer around the clock. You talk to it in a main chat,
 - **Set up in the app.** Connect Gmail, Google Calendar, iCloud, Canvas and more from the **Connections** page. Each connection is checked before it's saved, and passwords go straight to your OS keychain.
 - **Tracking.** The **Tracking** page holds page watches (price drops, restocks, seats opening), bills and subscriptions with reminders before each due date, packages pulled from shipping emails, and follow-up nudges for emails nobody answered.
 - **Assignments, start to finish.** Ask Bearo to do a Canvas assignment and it reads the instructions, rubric, course files and syllabus, researches, drafts, checks the draft against the rubric, and saves it to `Documents\Bearo Drafts` (and Google Drive) for you to review. It submits only when you approve the submission card.
+- **Real files, real math.** Bearo reads spreadsheets, slide decks, scanned PDFs, iPhone photos and recordings. It makes Word, PDF, Excel, CSV and PowerPoint files. It runs Python in a locked sandbox for anything that needs actual computation. See [Making files & running code](#making-files--running-code).
 - **Chats you can rewind.** Edit or rewind any message, start fresh in the main chat, or open a side chat that starts with no history. See [Chats](#chats).
 - **Extend it yourself.** Drop a plugin folder into `Documents\Bearo Plugins` to give Bearo new skills or connections. You can write one by hand or have an AI coding agent like Codex write it from the guide in that folder, without the Bearo source. See [Plugins & skills](#plugins--skills).
 - **A face for the daemon.** Bearo's avatar is a small brown bear. It breathes and blinks when idle, bobs with its ears twitching while it works, waves an amber paw when it needs you, and sleeps when paused or offline.
@@ -125,25 +128,53 @@ If none of those apply, Bearo picks one profile from your message and the profil
 
 Open **Connections** and click a service. Every flow tests the connection before saving and explains what went wrong in plain words: wrong password, server not found, bad token. You can still choose **Save anyway** and fix it later.
 
-### Google (Gmail, Calendar, Drive)
+### Google (Gmail, Calendar, Drive, Sheets, Docs)
 
 Type your address, keep **Gmail**, **Google Calendar** and/or **Google Drive** ticked, then click **Continue with Google**. Approve access on Google's page and the dialog finishes by itself.
 
 The first time only, Google requires Bearo to have its own OAuth key. The dialog walks you through it:
 
 1. [Create a Google Cloud project](https://console.cloud.google.com/projectcreate).
-2. Enable the **Gmail API**, the **Google Calendar API** and, for Drive, the **Google Drive API**.
+2. Enable the **Gmail API**, the **Google Calendar API** and, for Drive, the **Google Drive API**, **Google Sheets API** and **Google Docs API**.
 3. Set up the **consent screen** (Google Auth Platform): choose **External**, or **Internal** for your own Workspace domain. Add your addresses as test users.
 4. **Clients → Create client → Desktop app**. Paste the client ID and secret into the dialog; they're saved to the keychain.
 
-Google redirects back to `http://127.0.0.1:7420/oauth/google/callback`. Desktop-app clients accept loopback redirects, so there is nothing to register. Scopes: `gmail.modify` (read, label, draft, send), `calendar`, `openid email`, and with Drive `drive.readonly` plus `drive.file`. Bearo reads your Drive files but only creates new documents, inside its own **Bearo drafts** folder. If you add Drive to an address that's already connected, Bearo asks you to sign in with Google once more so it can get the Drive permission. The refresh token lives in your OS keychain (`dot-clone/google-oauth:<email>`). The flow uses PKCE and a one-time state value. Removing the last connection for an address also signs Bearo out of it.
+Google redirects back to `http://127.0.0.1:7420/oauth/google/callback`. Desktop-app clients accept loopback redirects, so there is nothing to register. Scopes: `gmail.modify` (read, label, draft, send), `calendar`, `openid email`, and with Drive `drive.readonly`, `drive.file`, `spreadsheets` and `documents`. Bearo reads your Drive files and creates new ones inside its own **Bearo drafts** folder. If you add Drive to an address that's already connected, Bearo asks you to sign in with Google once more so it can get the Drive permission. The refresh token lives in your OS keychain (`dot-clone/google-oauth:<email>`). The flow uses PKCE and a one-time state value. Removing the last connection for an address also signs Bearo out of it.
+
+**Sheets and Docs.** With Drive connected, Bearo can work inside your existing Google Sheets and Docs. Give it a link or a name:
+
+| Tool | What it does | Approval |
+|---|---|---|
+| `sheets_read` | Tabs, column headers and rows (with row numbers), or the formulas | None |
+| `sheets_create` | A new spreadsheet in Bearo drafts | None |
+| `sheets_update` | Writes cells in one exact range. The card lists each change (`B3: 300 → 350`) | Always, unless it only fills empty cells and a rule allows it |
+| `sheets_append` | Adds rows under the existing ones. The card shows the header row | Yes; a rule can pre-approve it |
+| `docs_append` | Adds Markdown (headings, lists, tables, links) at the end of a Doc. You can edit the text on the card | Yes; a rule can pre-approve it |
+| `docs_replace` | Find-and-replace in a Doc. The card says how many places change | Always |
+
+If Drive was connected before Sheets and Docs were added, its row says **Sign in with Google again**. Reading keeps working until you do.
 
 > **7-day expiry.** While the consent screen is in **Testing**, Google expires refresh tokens after 7 days. For long-term personal use, switch the app to **In production**. You'll see an "unverified app" warning when you connect, which is expected for a personal project.
 > Some school Workspace admins block third-party apps. If yours does, use **Other email** with an app password if allowed, or let Bearo use the web UI through the browser.
 
+### Outlook (Outlook.com, Hotmail, Microsoft 365)
+
+Pick **Outlook**, type your address, keep **Mail** and/or **Calendar** ticked, and click **Continue with Microsoft**. Personal accounts (Outlook.com, Hotmail, Live) and work or school accounts both work.
+
+The first time only, Microsoft requires Bearo to have its own app registration. The dialog walks you through it (about five minutes):
+
+1. Open [Microsoft Entra → App registrations](https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade) and choose **New registration** (any name).
+2. Under **Supported account types**, pick the option that includes **personal Microsoft accounts**.
+3. Under **Redirect URI**, pick **Public client/native (mobile & desktop)** and enter `http://127.0.0.1:7420/oauth/microsoft/callback`.
+4. Register, then paste the **Application (client) ID** into the dialog. A client secret is optional; add one only if you registered a **Web** redirect instead.
+
+Bearo signs in with PKCE and checks that the account you approve is the address you typed. Scopes: `Mail.ReadWrite`, `Mail.Send`, `Calendars.ReadWrite`, `User.Read`, `offline_access`. The refresh token lives in your OS keychain (`dot-clone/microsoft-oauth:<email>`).
+
+Outlook works like Gmail in Bearo: searching (`is:unread`, `newer_than:7d`, `has:attachment` and plain words), reading, drafting replies, sending (always with your approval), follow-up nudges and package tracking. The calendar supports listing, adding, changing and deleting events, with the same approval rules as Google Calendar. Some work or school tenants require an admin to approve new apps. If yours does, Microsoft's page says so (`AADSTS65001`) and you'll need your IT admin.
+
 ### iCloud, Yahoo, Fastmail, other email
 
-Enter your address and an **app password**, not your normal password. Each dialog links to where you create one. iCloud and Fastmail add mail and calendar in one step. **Other email** guesses the IMAP and SMTP servers from your address, and you can edit them. Bearo really signs in to both servers before saving. Microsoft 365 / Outlook.com no longer accept passwords over IMAP, so handle those through the browser or an MCP server.
+Enter your address and an **app password**, not your normal password. Each dialog links to where you create one. iCloud and Fastmail add mail and calendar in one step. **Other email** guesses the IMAP and SMTP servers from your address, and you can edit them. Bearo really signs in to both servers before saving. Microsoft 365 / Outlook.com no longer accept passwords over IMAP, so use [Outlook](#outlook-outlookcom-hotmail-microsoft-365) for those.
 
 ### Other calendars (CalDAV)
 
@@ -190,9 +221,29 @@ Telegram always talks to the main chat. Side chats live in the Control Center.
 
 ### MCP servers
 
-**Connections → Tools (MCP servers) → Add MCP server.** Choose **Runs on this computer** and paste the command (e.g. `npx -y @modelcontextprotocol/server-filesystem C:\Users\you\Notes`), or choose **Remote URL**. Environment variables and headers (one per line) are stored in the keychain. You can limit a server to certain profiles, turn it off, or reconnect it from its row.
+**One click.** **Connections → Tools (MCP servers)** lists ready-made servers. Click one, paste its key if it needs one (the dialog links to where you get it), and it's added:
 
-MCP tools appear as `mcp__<server>__<tool>`. Tools marked read-only run automatically. Everything else is Tier 3 (approval) by default.
+| Server | Gives Bearo | Needs |
+|---|---|---|
+| GitHub | Repositories, issues and pull requests | A personal access token. Optional read-only mode |
+| Notion | Search, read and edit pages and databases | An integration token |
+| Todoist | Tasks and projects | An API token |
+| Google Maps | Places, routes and travel times | A Maps API key |
+| Brave Search / Exa | Web search | A Brave key; Exa works without one |
+| Home Assistant | Your smart home (every action asks first) | Your HA address and a long-lived token |
+| Obsidian | Notes in a local vault. Optional read-only mode | The vault folder |
+| YouTube transcripts | A video's transcript | Nothing |
+| Time zones | Time and zone conversions | Nothing |
+| Weather | Forecasts, current conditions and alerts | Nothing |
+| Context7 | Up-to-date library docs | Nothing (a key raises limits) |
+| Zapier | Your Zapier actions (every action asks first) | Your Zapier MCP token |
+| Trello | Boards, lists and cards | An API key and token |
+
+Catalog servers run a pinned version (`npx -y package@x.y.z`) or connect to the vendor's official remote server. Each knows which of its tools only read: those run on their own, and everything else waits for approval. Some actions can never be pre-approved by a rule, such as merging a pull request, deleting a note, or anything through Home Assistant or Zapier. A server that holds one of your keys starts out in your default profile only; you can add it to other profiles in the dialog. You can add the same server twice, for example for two GitHub accounts.
+
+**By hand.** **Add another server by hand** takes any other server. Choose **Runs on this computer** and paste the command (e.g. `npx -y @modelcontextprotocol/server-filesystem C:\Users\you\Notes`), or choose **Remote URL**. Environment variables and headers (one per line) are stored in the keychain. You can limit a server to certain profiles, turn it off, or reconnect it from its row.
+
+MCP tools appear as `mcp__<server>__<tool>`. For servers added by hand, tools marked read-only run automatically and everything else is Tier 3 (approval). A server program gets only its own settings and what Windows needs to start a program (`PATH`, temp and user folders, proxy settings). It never sees Bearo's own API keys or tokens.
 
 ---
 
@@ -220,9 +271,9 @@ How credentials reach websites:
 
 | Tier | What | How it runs |
 |---|---|---|
-| **1 — Auto** | Reading mail, calendars, Canvas, documents, memory, web pages; searching and filtering sites; signing in with saved logins; drafting; adding an event with no attendees to your own calendar when you asked for it | Immediately |
+| **1 — Auto** | Reading mail, calendars, Canvas, documents, Sheets, memory, web pages; searching and filtering sites; signing in with saved logins; drafting; making new files in Bearo Drafts; running Python in the sandbox; adding an event with no attendees to your own calendar when you asked for it | Immediately |
 | **2 — Your rules** | Gated actions you pre-approved under exact conditions | Immediately, logged with the rule that allowed it |
-| **3 — Approval** | Sending email, inviting people, changing or deleting events (and events Bearo adds on its own during background reviews), submitting forms or assignments, agreeing to terms, uploading in support chats, spending money, writing/deleting files, shell commands | The task pauses until you decide, in the app or on Telegram |
+| **3 — Approval** | Sending email, inviting people, changing or deleting events (and events Bearo adds on its own during background reviews), submitting forms or assignments, agreeing to terms, uploading in support chats, spending money, writing/deleting files, editing Google Sheets or Docs, MCP tools that change things, shell commands | The task pauses until you decide, in the app or on Telegram |
 
 **Custom rules (Tier 2).** Go to **Memory & Rules → New rule** and describe the permission in plain words, e.g. *"Auto-accept calendar invites from @university.edu"*. Bearo drafts a precise rule: tools plus conditions such as `attendees domain_in [university.edu]`. You review it, then enable it. Rules are checked deterministically, without the LLM. Some actions can never be pre-approved:
 
@@ -251,7 +302,7 @@ How credentials reach websites:
   - the steps of signing in: **Sign in**, **Next**, **Continue with Google**, and answering **Stay signed in?** / **Remember this device?** on a sign-in page;
   - dismissing prompts: **Not now**, **No thanks**, **Maybe later**, **Got it**, cookie choices that decline.
 
-  Submitting any other form waits for approval: sign-ups, checkouts, contact forms, starting or submitting quizzes, and anything with an email, phone, password, file or message field. So does any button that pays, deletes, agrees to terms, submits, sends, posts or saves, even inside a search form. The same goes for keys that do those things: Enter or Ctrl+Enter in a message box (with or without a form), Space or Enter on a focused button, and **OK** / **Yes** on a dialog that confirms a payment or a deletion. An approved click only happens if the button and site still match what you approved; if the page changed in between, Bearo stops and looks again.
+  Submitting any other form waits for approval: sign-ups, checkouts, contact forms, starting or submitting quizzes, and anything with an email, phone, password, file or message field. So does any button that pays, deletes, agrees to terms, submits, sends, posts or saves, even inside a search form. The same goes for keys that do those things: Enter or Ctrl+Enter in a message box (with or without a form), Space or Enter on a focused button that a click would need approval for (Enter on **Close** doesn't ask; Enter on **Place order** does), and **OK** / **Yes** on a dialog that confirms a payment or a deletion. Keys typed in a row (a word-game guess) follow the same rules, card numbers and similar data always ask, and nothing is ever typed into a password box. An approved click or key press only happens if the button, focus and site still match what you approved; if the page changed in between, Bearo stops and looks again.
 - **Tabs close on their own.** A background task's tab closes half an hour after the task ends; a chat's tab stays for six hours so a follow-up message can pick it up. Tabs you've taken over or are watching stay open.
 - Bearo never solves CAPTCHAs or bot checks. It asks you to take over instead.
 - Some sites refuse automated browsers outright (eBay answers searches with an error page). Bearo then says so and gives you a direct link to open yourself, rather than trying to get around the block. For eBay, connect the official API instead (see [eBay](#ebay)).
@@ -261,7 +312,15 @@ How credentials reach websites:
 
 Drop files into `~/DotDropzone`. A subfolder named after a profile (e.g. `~/DotDropzone/school/`) pins the file to that profile; files at the root are classified automatically. You can also upload in the app, drag files into chat, or send them on Telegram.
 
-Supported formats: PDF (text layer), images (OCR through a vision-capable model), DOCX, HTML, EML and plain text. HEIC isn't supported yet; export it as JPEG first. For each file, Bearo:
+Supported formats:
+
+- **PDF.** The text layer. A scanned PDF with no text has its first 10 pages read as images.
+- **Images.** PNG, JPEG, WebP, GIF and iPhone HEIC/HEIF photos, read through a vision-capable model.
+- **Office files.** Word (DOCX), Excel (XLSX/XLSM, every sheet up to 3,000 rows each, with formulas' results) and PowerPoint (PPTX, slide text and speaker notes).
+- **Audio and video.** MP3, M4A, WAV, OGG, WebM, MP4 and the like, transcribed. This needs `OPENAI_API_KEY` or `LOCAL_TRANSCRIBE_MODEL`, and files up to 25 MB.
+- **Other.** HTML, EML, CSV, JSON and plain text.
+
+Bearo can also read these formats straight from a folder on your computer with `fs_read`. For each dropped file, Bearo:
 
 1. writes a summary and pulls out key facts such as order numbers, amounts and deadlines;
 2. indexes it for search;
@@ -269,6 +328,20 @@ Supported formats: PDF (text layer), images (OCR through a vision-capable model)
 4. turns future dates (due dates, appointments, payment deadlines) into heartbeat follow-ups.
 
 Processed files move to `.processed/`.
+
+## Making files & running code
+
+**Making files.** `file_create` makes a real file in `Documents\Bearo Drafts`. It always makes a new file and never overwrites one, so it needs no approval.
+
+- **Word, PDF, Markdown, text, HTML.** Written from Markdown: headings, lists, bold and italic, links and tables.
+- **Excel and CSV.** One or more sheets. Cells typed as `42`, `$1,234.50`, `12%`, `2026-12-05` or `TRUE` become real numbers, money, percentages, dates and booleans. `=SUM(B2:B9)` is a formula, and a leading `'` keeps text exactly as typed (`'00123`).
+- **PowerPoint.** Title slides, bullet slides (with sub-points), paragraphs, an image per slide (such as a chart from `code_run`) and speaker notes.
+
+Ask for "a budget spreadsheet", "my resume as a Word doc" or "a 6-slide deck on this article" and you get a file you can open. Use [Sheets and Docs](#google-gmail-calendar-drive-sheets-docs) to change files already in your Google Drive.
+
+**Running code.** `code_run` runs Python 3 (Pyodide) inside Deno with every permission turned off. It has no network, no access to your files or programs, and no environment variables. It only sees the files Bearo hands in, under `in/`. Whatever it saves in `out/` is copied to `Documents\Bearo Drafts\Code output`, and charts come back as images Bearo can look at. Bearo uses it for anything that needs real computation instead of a guess: loan and budget math, statistics, cleaning a CSV, merging spreadsheets, charts, converting files.
+
+Libraries include numpy, pandas, matplotlib, scipy, scikit-learn, statsmodels, sympy, openpyxl, python-docx, python-pptx, fpdf2, beautifulsoup4 and lxml. Runs are capped at 60 seconds by default (up to 5 minutes), with at most two at a time. The first run downloads the libraries once into `data/sandbox`, which takes a minute. Bearo does the download itself, never the sandbox, and checks each file against its published SHA-256.
 
 ## Tracking
 
@@ -423,6 +496,10 @@ Logs are in `data/logs/daemon.log` and `data/logs/supervisor.log`. The Control C
 | Browser view is blank | Click the session again; the stream only sends frames when the page changes. Use **Show window** to check the real window. |
 | A saved login asks for approval on its own sign-in page | The page is on a site that isn't in the login's sites (single sign-on often uses another host, like `sso.example.edu`). One approval covers the username and password for that task; add the host under **Connections → Saved logins** to skip it. |
 | Bearo says a field "isn't a password box" | The page shows a text box where you'd expect the password (some sites swap the field in after you click). Ask Bearo to take a fresh look at the page and try again, or take over and type it yourself. |
+| Google Drive row says **Sign in with Google again** | Bearo now edits Sheets and Docs, which needs two more permissions. Click it once. If Google then says an API is disabled, enable the **Google Sheets API** and **Google Docs API** in your Cloud project. |
+| Outlook sign-in fails with `AADSTS50011` | The redirect URI doesn't match. In your Entra app, under **Authentication**, add `http://127.0.0.1:7420/oauth/microsoft/callback` as a **Mobile and desktop** redirect. |
+| Outlook sign-in fails with `AADSTS7000218` | The app expects a client secret. Turn on **Allow public client flows** in the app's **Authentication** page, or paste a client secret in the Outlook setup. |
+| An MCP server says it "quit as it started" | Usually a wrong key or a folder that doesn't exist. Open the server's row, fix the value, and save. The first start of an `npx` server can take a minute while it downloads. |
 | `bearo-dev.mjs test` says it isn't allowed | Turn on **Let coding agents run tests** in **Plugins & skills → Make one with AI**, or run the tests from the plugin's **Tests** button. |
 
 ## Project layout
@@ -434,13 +511,14 @@ packages/
     src/core        config, SQLite, settings, vault (secrets), logging, event hub
     src/llm         provider adapters, fallback router, live model lists
     src/agent       conductor (chat), task runner, heartbeat, permissions, prompts
-    src/tools       tool definitions: accounts, browser, memory, control, machine
-    src/connectors  Gmail, IMAP/SMTP, Google Calendar, Google Drive, CalDAV, Canvas, OAuth
+    src/tools       tool definitions: accounts, browser, memory, control, machine, files, code, Sheets/Docs
+    src/connectors  Gmail, Outlook (Microsoft Graph), IMAP/SMTP, Google and Outlook calendars, Drive, Sheets, Docs, CalDAV, Canvas, OAuth
     src/browser     Playwright manager, screencast/takeover, support-chat skill
-    src/docs        ingestion, dropzone watcher, Markdown → Word/PDF drafts
+    src/docs        ingestion and readers (Office, scanned PDF, HEIC, audio), dropzone watcher, file maker
+    src/sandbox     Python sandbox (Pyodide in a locked-down Deno)
     src/trackers    page watches, bills, packages, follow-up nudges
     src/skills      assignment workflow
-    src/mcp         MCP client
+    src/mcp         MCP client and one-click catalog
     src/plugins     plugin manifest checks, registry, sandboxed runner, skills, skill tests
     assets/plugins  plugin guide, bearo-dev.mjs and examples copied to the plugins folder
     src/telegram    bot bridge

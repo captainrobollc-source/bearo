@@ -2,7 +2,7 @@ import { env, type AccountConfig } from '../core/config.js';
 import { kvGet, kvSet } from '../core/db.js';
 import { truncate } from '../core/util.js';
 import { extractFromBuffer } from '../docs/ingest.js';
-import { accessToken, DRIVE_SCOPES, friendlyGoogleError, gfetch, gfetchRaw, GoogleAuthError, grantedScopes, hasGoogleToken } from './google.js';
+import { accessToken, DRIVE_SCOPES, EDIT_SCOPES, friendlyGoogleError, gfetch, gfetchRaw, GoogleAuthError, grantedScopes, hasGoogleToken } from './google.js';
 
 /** In-flight folder lookups, per OAuth client + address. */
 const folderLookups = new Map<string, Promise<string>>();
@@ -72,6 +72,8 @@ export class DriveAccount {
     if (!(await hasGoogleToken(this.cfg.email))) return { ok: false, detail: 'Waiting for Google sign-in', needsAuth: true };
     const scopes = await grantedScopes(this.cfg.email);
     if (!DRIVE_SCOPES.every((s) => scopes.includes(s))) return { ok: false, detail: 'Sign in with Google again to allow Drive access', needsAuth: true };
+    // Reading works without these; the sign-in button is how the user grants them.
+    if (!EDIT_SCOPES.every((s) => scopes.includes(s))) return { ok: false, detail: 'Sign in with Google again to let Bearo edit Sheets and Docs (reading works)', needsAuth: true };
     try {
       const about = await gfetch<{ user?: { emailAddress?: string } }>(this.address, `${API}/about?fields=user(emailAddress)`);
       return { ok: true, detail: about.user?.emailAddress ?? this.address };
@@ -180,14 +182,26 @@ export class DriveAccount {
   }
 
   /** Create a new Google Doc from HTML inside Bearo's folder. Never touches existing files. */
-  async createDoc(name: string, html: string): Promise<DriveFile> {
+  createDoc(name: string, html: string): Promise<DriveFile> {
+    return this.createConverted(name, 'application/vnd.google-apps.document', 'text/html; charset=UTF-8', Buffer.from(html, 'utf8'));
+  }
+
+  /** Create a new Google Sheet from an Excel workbook inside Bearo's folder (formulas and formatting carry over). */
+  createSheet(name: string, xlsx: Buffer): Promise<DriveFile> {
+    return this.createConverted(name, 'application/vnd.google-apps.spreadsheet', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xlsx);
+  }
+
+  /** Upload a file into Bearo's folder, converted to a Google format. Never touches existing files. */
+  private async createConverted(name: string, googleMime: string, contentType: string, data: Buffer): Promise<DriveFile> {
     for (let attempt = 1; ; attempt++) {
       const parent = await this.folder();
       const boundary = `dot${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-      const meta = { name: truncate(name, 200), mimeType: 'application/vnd.google-apps.document', parents: [parent] };
-      const body =
-        `--${boundary}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n` +
-        `--${boundary}\r\ncontent-type: text/html; charset=UTF-8\r\n\r\n${html}\r\n--${boundary}--`;
+      const meta = { name: truncate(name, 200), mimeType: googleMime, parents: [parent] };
+      const body = Buffer.concat([
+        Buffer.from(`--${boundary}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${boundary}\r\ncontent-type: ${contentType}\r\n\r\n`, 'utf8'),
+        data,
+        Buffer.from(`\r\n--${boundary}--`, 'utf8'),
+      ]);
       const res = await fetch(`${UPLOAD}/files?uploadType=multipart&fields=${FIELDS}&supportsAllDrives=true`, {
         method: 'POST',
         headers: { authorization: `Bearer ${await accessToken(this.address)}`, 'content-type': `multipart/related; boundary=${boundary}` },

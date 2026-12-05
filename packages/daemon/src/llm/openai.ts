@@ -194,8 +194,12 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
     let text = '';
     const finished = new Map<number, RItem>();
     let final = null as RFinal | null;
+    let sawDone = false;
     for await (const ev of sseEvents(res, p.signal)) {
-      if (ev.data === '[DONE]') break;
+      if (ev.data === '[DONE]') {
+        sawDone = true;
+        break;
+      }
       let e: { type?: string; delta?: string; output_index?: number; item?: RItem; response?: RFinal; code?: string; message?: string };
       try {
         e = JSON.parse(ev.data);
@@ -212,6 +216,8 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
       else if (e.type === 'response.failed') throw failure(e.response?.error);
       else if (e.type === 'error') throw failure(e);
     }
+    // The connection dropped mid-reply: half a text or half a tool call's arguments is not a finished turn.
+    if (!final && !sawDone && !p.signal?.aborted) throw new LlmHttpError(502, o.label, 'the reply stream ended before the model finished');
 
     const items: RItem[] = final?.output?.length ? final.output : [...finished.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v);
     if (!text) {
@@ -303,8 +309,12 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
       let stopReason = 'stop';
       const usage = { input: 0, output: 0 };
       const calls = new Map<number, { id: string; name: string; args: string }>();
+      let ended = false;
       for await (const ev of sseEvents(res, p.signal)) {
-        if (ev.data === '[DONE]') break;
+        if (ev.data === '[DONE]') {
+          ended = true;
+          break;
+        }
         let chunk: {
           choices?: Array<{
             delta?: { content?: string | null; tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }> };
@@ -336,8 +346,13 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
           if (tc.function?.arguments) cur.args += tc.function.arguments;
           calls.set(idx, cur);
         }
-        if (choice.finish_reason) stopReason = choice.finish_reason;
+        if (choice.finish_reason) {
+          stopReason = choice.finish_reason;
+          ended = true;
+        }
       }
+      // The connection dropped mid-reply: half a text or half a tool call's arguments is not a finished turn.
+      if (!ended && !p.signal?.aborted) throw new LlmHttpError(502, o.label, 'the reply stream ended before the model finished');
       const toolCalls: ToolCall[] = [...calls.values()]
         .filter((c) => c.name)
         .map((c) => {

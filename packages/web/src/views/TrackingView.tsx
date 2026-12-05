@@ -853,7 +853,7 @@ function FollowRow({ f, now }: { f: FollowUp; now: number }) {
 
 function FollowupsTab({ list, now, settings }: { list: FollowUp[]; now: number; settings: Settings | null }) {
   const [checking, setChecking] = useState(false);
-  const hasMail = useDot((s) => s.workspace.accounts.some((a) => a.type === 'gmail' || a.type === 'imap'));
+  const hasMail = useDot((s) => s.workspace.accounts.some((a) => a.type === 'gmail' || a.type === 'imap' || a.type === 'outlook'));
   const open = list.filter((f) => f.status === 'waiting' || f.status === 'nudged').sort((a, b) => (a.status === b.status ? a.remindAt - b.remindAt : a.status === 'nudged' ? -1 : 1));
   const done = list.filter((f) => f.status === 'replied' || f.status === 'dismissed');
   const days = settings?.followUpDays ?? 3;

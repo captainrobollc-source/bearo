@@ -18,6 +18,7 @@ import { accountsOf, config, configExists, configPath, env, paths, secretConfigs
 import { keychainAvailable, keychainDelete, keychainSet, opAvailable, resolveRef } from './core/vault.js';
 import { llm } from './llm/router.js';
 import { googleConfigured, hasGoogleToken } from './connectors/google.js';
+import { hasMicrosoftToken, microsoftConfigured } from './connectors/microsoft.js';
 import { installService, serviceStatus, startService, stopService, uninstallService } from './service/install.js';
 
 const [, , cmd, ...rest] = process.argv;
@@ -161,6 +162,15 @@ async function doctor() {
   else
     for (const a of google) {
       (await hasGoogleToken(a.email)) ? c.ok(`${a.id} (${a.email}) authorized`) : c.warn(`${a.id} (${a.email}) not authorized — Connect it from Connections in the Control Center`);
+    }
+
+  c.head('Microsoft');
+  const microsoft = accountsOf(config.profiles.map((p) => p.id), ['outlook', 'outlookcal']);
+  if (!microsoft.length) c.ok('No Outlook accounts configured');
+  else if (!microsoftConfigured()) c.bad('Microsoft app (client) ID missing — add it in Settings → Microsoft sign-in');
+  else
+    for (const a of microsoft) {
+      (await hasMicrosoftToken(a.email)) ? c.ok(`${a.id} (${a.email}) authorized`) : c.warn(`${a.id} (${a.email}) not authorized — Connect it from Connections in the Control Center`);
     }
 
   c.head('Telegram');

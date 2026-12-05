@@ -52,6 +52,12 @@ export interface SkillFile {
  * Validate a parsed bearo-plugin.json. `fileExists(rel)` says whether a path inside the plugin folder exists.
  * Returns the normalized manifest when there are no errors.
  */
+/** Limits that keep a manifest from stalling the daemon (every tool's schema goes into every model call). */
+export const MAX_MANIFEST_BYTES = 256 * 1024;
+const MAX_TOOLS = 64;
+const MAX_SCHEMA = 16_000;
+const MAX_SECRETS = 20;
+
 export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean): ManifestCheck {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -75,6 +81,7 @@ export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean
   const toolsRaw = raw.tools === undefined ? [] : raw.tools;
   const tools: ManifestTool[] = [];
   if (!Array.isArray(toolsRaw)) errors.push('"tools" must be a list.');
+  else if (toolsRaw.length > MAX_TOOLS) errors.push(`A plugin can have at most ${MAX_TOOLS} tools (this one lists ${toolsRaw.length}).`);
   else {
     const seen = new Set<string>();
     toolsRaw.forEach((t, i) => {
@@ -89,6 +96,7 @@ export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean
       if (td.length > 2000) errors.push(`${at}.description must be at most 2000 characters.`);
       const params = t.parameters === undefined ? { type: 'object', properties: {} } : t.parameters;
       if (!isObj(params) || params.type !== 'object') errors.push(`${at}.parameters must be a JSON Schema object: { "type": "object", "properties": { ... }, "required": [ ... ] }.`);
+      else if (JSON.stringify(params).length > MAX_SCHEMA) errors.push(`${at}.parameters is too big (at most ${MAX_SCHEMA / 1000} KB of JSON).`);
       else if (params.properties !== undefined && !isObj(params.properties)) errors.push(`${at}.parameters.properties must be an object.`);
       else if (params.required !== undefined && (!Array.isArray(params.required) || params.required.some((r) => typeof r !== 'string' || !isObj(params.properties) || !(r in params.properties))))
         errors.push(`${at}.parameters.required must list names that are in "properties".`);
@@ -109,6 +117,7 @@ export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean
     const norm = main.replace(/\\/g, '/').replace(/^\.\//, '');
     if (norm.startsWith('/') || /^[a-z]:/i.test(norm) || norm.split('/').includes('..')) errors.push('"main" must be a path inside the plugin folder.');
     else if (norm.split('/')[0]!.toLowerCase() === 'tests') errors.push(`"main" can't be in the tests folder.`);
+    else if (norm.split('/').some((seg) => seg.toLowerCase() === '.git')) errors.push(`"main" can't be in the .git folder.`);
     else if (!/\.mjs$/.test(norm)) errors.push('"main" must end in .mjs (an ES module).');
     else if (!fileExists(norm)) errors.push(`"main" file "${norm}" was not found in the plugin folder.`);
     main = norm;
@@ -118,6 +127,7 @@ export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean
   const secretsRaw = raw.secrets === undefined ? [] : raw.secrets;
   const secrets: ManifestSecret[] = [];
   if (!Array.isArray(secretsRaw)) errors.push('"secrets" must be a list.');
+  else if (secretsRaw.length > MAX_SECRETS) errors.push(`A plugin can have at most ${MAX_SECRETS} secrets.`);
   else
     secretsRaw.forEach((s, i) => {
       const at = `secrets[${i}]`;

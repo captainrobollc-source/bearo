@@ -16,6 +16,8 @@ interface ChatState {
   mine: string[];
   site: string;
   url: string;
+  /** Where the chat itself is served from: the widget frame's host, or the page's own host for an inline chat. */
+  chatHost: string;
 }
 
 const states = new Map<string, ChatState>();
@@ -96,26 +98,55 @@ async function rootText(s: Session, st: ChatState): Promise<string> {
   return '';
 }
 
+/** Frames that are plainly not a chat even when their name says "widget": sign-up, newsletter, payment, ads, video. */
+const NOT_CHAT = /newsletter|subscribe|sign[\s_-]?up|signup|login|log[\s_-]?in|captcha|recaptcha|payment|checkout|stripe|paypal|braintree|adsystem|doubleclick|googlesyndication|youtube|vimeo|video-player/i;
+
+/**
+ * The chat's frame. A named provider's frame wins; with no provider, a frame only counts if it looks like a chat
+ * (a message list as well as a text box) and isn't plainly a sign-up, payment or ad frame. The best-looking one wins.
+ */
 async function findChatFrame(s: Session, provider: string): Promise<Frame | null> {
-  const re = PROVIDERS[provider]?.frame ?? PROVIDERS.generic!.frame;
+  const named = provider !== 'generic' ? PROVIDERS[provider]?.frame : undefined;
+  let best: { f: Frame; score: number } | null = null;
   for (const f of s.page.frames()) {
     if (f === s.page.mainFrame() || f.isDetached()) continue;
     let title = '';
+    let visible = true;
     try {
       const el = await f.frameElement();
       title = `${(await el.getAttribute('title')) ?? ''} ${(await el.getAttribute('name')) ?? ''} ${(await el.getAttribute('id')) ?? ''}`;
+      visible = await el.isVisible();
     } catch {
       /* ignore */
     }
-    if (!re.test(`${f.url()} ${f.name()} ${title}`)) continue;
+    const label = `${f.url()} ${f.name()} ${title}`;
+    const isNamed = !!named && named.test(label);
+    if (!isNamed && !PROVIDERS.generic!.frame.test(label)) continue;
+    if (!isNamed && NOT_CHAT.test(label)) continue;
     try {
-      const hasComposer = await f.locator('textarea, [contenteditable="true"], input[type="text"]').count();
-      if (hasComposer > 0) return f;
+      const shape = await f.evaluate(() => {
+        const box = document.querySelector('textarea, [contenteditable="true"], input[type="text"], input:not([type])');
+        const log = document.querySelector('[role="log"], [aria-live], [class*="message" i], [class*="conversation" i], [class*="transcript" i], [data-testid*="message" i]');
+        const pw = document.querySelector('input[type="password"], input[type="email"][autocomplete*="email"], input[autocomplete="cc-number"]');
+        return { box: !!box, log: !!log, pw: !!pw };
+      });
+      if (!shape.box) continue;
+      if (!isNamed && (!shape.log || shape.pw)) continue;
+      const score = (isNamed ? 4 : 0) + (shape.log ? 2 : 0) + (visible ? 1 : 0);
+      if (!best || score > best.score) best = { f, score };
     } catch {
       /* ignore */
     }
   }
-  return null;
+  return best?.f ?? null;
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
 }
 
 async function installObserver(s: Session, st: ChatState) {
@@ -179,7 +210,8 @@ export async function openChat(s: Session, hint: string | null, signal: AbortSig
     if (inline > 0) container = 'body';
   }
   if (!frame && !container) throw new Error('Could not find or open a chat widget on this page. Try navigating to the help/contact page, or snapshot and click the chat launcher manually.');
-  const st: ChatState = { provider: id, frame, container, seen: [], mine: [], site: new URL(s.page.url()).hostname, url: s.page.url() };
+  const site = new URL(s.page.url()).hostname;
+  const st: ChatState = { provider: id, frame, container, seen: [], mine: [], site, url: s.page.url(), chatHost: (frame && hostOf(frame.url())) || site };
   st.seen = lines(await rootText(s, st));
   states.set(s.id, st);
   await installObserver(s, st);
@@ -217,7 +249,7 @@ export function assertChatPage(s: Session) {
   } catch {
     /* about:blank */
   }
-  if (host !== st.site || st.frame?.isDetached()) {
+  if (host !== st.site || st.frame?.isDetached() || (st.frame && hostOf(st.frame.url()) !== st.chatHost)) {
     states.delete(s.id);
     throw new Error(`The support chat on ${st.site} is no longer open in this tab (it now shows ${host || 'a blank page'}). Open it again with support_chat_open.`);
   }
@@ -314,11 +346,20 @@ export async function waitForReply(
         };
       });
       wake = null;
-      let text = '';
+      if (s.page.isClosed()) throw new Error(`The support chat tab for ${st.site} was closed.`);
+      let text: string | null = null;
       try {
-        if (st.frame?.isDetached()) st.frame = await findChatFrame(s, st.provider);
+        if (st.frame?.isDetached()) {
+          const again = await findChatFrame(s, st.provider);
+          // Only the same chat counts: a different frame host could be another widget entirely.
+          st.frame = again && hostOf(again.url()) === st.chatHost ? again : null;
+        }
         text = await rootText(s, st);
       } catch {
+        text = null;
+      }
+      if (text === null) {
+        if (Date.now() - start > timeoutMs) return { newLines: collected, timedOut: true, hint };
         continue;
       }
       const cur = lines(text);

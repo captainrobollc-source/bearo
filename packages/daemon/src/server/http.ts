@@ -4,12 +4,14 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type {
   AccountInput,
+  McpCatalogInstall,
   McpServerInput,
   ProfileInput,
   ProviderId,
   SavedLoginInput,
   ApprovalDecision,
   Bootstrap,
+  ChatMode,
   ChatRequest,
   ConnectorStatus,
   CustomRuleInput,
@@ -38,16 +40,17 @@ import { toolInfo } from '../agent/tools.js';
 import { browser } from '../browser/manager.js';
 import { connectors } from '../connectors/registry.js';
 import { buildConsentUrl, handleCallback } from '../connectors/google.js';
+import { buildMsConsentUrl, handleMsCallback } from '../connectors/microsoft.js';
 import { deleteDocument, ingestBuffer } from '../docs/ingest.js';
 import { mcpStatuses, reconnectMcp } from '../mcp/client.js';
 import { listApprovals, publicApproval } from '../store/approvals.js';
 import { plugins } from '../plugins/registry.js';
 import { devKeyMatches, setDevTests, startTests, stopTests, testsSnapshot } from '../plugins/testing.js';
 import { createNote, deleteNote, listNotes, search as searchMemory, updateNote } from '../store/memory.js';
-import { chats, MAIN_CHAT } from '../store/chats.js';
+import { chats, isChatMode, MAIN_CHAT } from '../store/chats.js';
 import { activitiesBetween, activitiesForChat, activitiesForTasks, getMessage, recentMessages, searchMessages } from '../store/messages.js';
 import { auditEntries, docs, publicDoc, rules } from '../store/misc.js';
-import { listTasks, liveTasks, publicTask, stepsFor } from '../store/tasks.js';
+import { isRunningNow, listTasks, liveTasks, publicTask, stepsFor } from '../store/tasks.js';
 import { telegram } from '../telegram/bot.js';
 import { isLoopbackHost, sameSiteRequest, sessionToken, tokenMatches } from './security.js';
 import {
@@ -56,6 +59,8 @@ import {
   deleteAccount,
   deleteLogin,
   deleteMcpServer,
+  installCatalogServer,
+  mcpCatalog,
   deleteProfile,
   profileList,
   saveMcpServer,
@@ -139,6 +144,11 @@ function str(v: unknown, field: string, opts: { optional?: boolean; max?: number
   return v;
 }
 
+function chatModeArg(v: unknown): ChatMode {
+  if (!isChatMode(v)) throw bad('mode must be "readonly", "ask", "normal" or "auto".');
+  return v;
+}
+
 function profileOrNull(v: unknown): string | null {
   if (v === null || v === undefined || v === '') return null;
   if (typeof v !== 'string' || !getProfile(v)) throw bad(`Unknown profile ${String(v)}`);
@@ -179,6 +189,8 @@ function memoryInput(b: Partial<MemoryNoteInput>, partial: boolean): Partial<Mem
 
 /** Serve stored files without letting active content run in the Control Center's origin. */
 
+const SIGNIN_CANCELLED = 'Sign-in was cancelled or not allowed, so nothing changed. To try again, open Connections in Bearo and reconnect the account.';
+
 function htmlPage(title: string, body: string) {
   const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   return `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title>
@@ -218,7 +230,9 @@ export function createApp() {
   });
   app.get('/oauth/google/callback', async (req, res) => {
     if (req.query.error) {
-      res.status(400).type('html').send(htmlPage('Google sign-in cancelled', String(req.query.error)));
+      // Anyone can link here with any text in the address, so the page never repeats it.
+      log.info('google sign-in cancelled', String(req.query.error).slice(0, 200));
+      res.status(400).type('html').send(htmlPage('Google sign-in cancelled', SIGNIN_CANCELLED));
       return;
     }
     try {
@@ -227,6 +241,29 @@ export function createApp() {
     } catch (e) {
       log.warn('oauth callback failed', errMsg(e));
       res.status(400).type('html').send(htmlPage('Google sign-in failed', errMsg(e)));
+    }
+  });
+
+  // ── Microsoft OAuth (same shape: loopback redirect; state + PKCE + start nonce) ──
+  app.get('/oauth/microsoft/start', (req, res) => {
+    try {
+      res.redirect(buildMsConsentUrl(String(req.query.account ?? ''), String(req.query.n ?? '')));
+    } catch (e) {
+      res.status(400).type('html').send(htmlPage('Can’t start Microsoft sign-in', errMsg(e)));
+    }
+  });
+  app.get('/oauth/microsoft/callback', async (req, res) => {
+    if (req.query.error) {
+      log.info('microsoft sign-in cancelled', String(req.query.error_description ?? req.query.error).slice(0, 400));
+      res.status(400).type('html').send(htmlPage('Microsoft sign-in cancelled', SIGNIN_CANCELLED));
+      return;
+    }
+    try {
+      const { email } = await handleMsCallback(String(req.query.code ?? ''), String(req.query.state ?? ''));
+      res.type('html').send(htmlPage('Connected', `${email} is connected to Bearo. You can close this tab.`));
+    } catch (e) {
+      log.warn('microsoft oauth callback failed', errMsg(e));
+      res.status(400).type('html').send(htmlPage('Microsoft sign-in failed', errMsg(e)));
     }
   });
 
@@ -274,7 +311,16 @@ export function createApp() {
     res.json({ chats: chats.list() });
   });
   api.patch('/chats/:id', json, (req, res) => {
-    const chat = chats.rename(req.params.id!, str((req.body as { title?: unknown }).title, 'title', { max: 200 }));
+    const b = (req.body ?? {}) as { title?: unknown; mode?: unknown };
+    if (b.title === undefined && b.mode === undefined) throw bad('Give a title or a mode.');
+    if (b.mode !== undefined && !isChatMode(b.mode)) throw bad('mode must be "readonly", "ask", "normal" or "auto".');
+    const id = req.params.id!;
+    if (!chats.exists(id)) throw notFound('Chat');
+    let chat = b.title !== undefined ? chats.rename(id, str(b.title, 'title', { max: 200 })) : chats.get(id);
+    if (chat && isChatMode(b.mode) && b.mode !== chat.mode) {
+      chat = chats.setMode(id, b.mode);
+      log.info(`chat ${id} permission mode → ${b.mode}`);
+    }
     if (!chat) throw notFound('Chat');
     res.json({ chat });
   });
@@ -307,6 +353,7 @@ export function createApp() {
       source: b.source === 'voice' ? 'voice' : 'app',
       chatId,
       newChat: b.newChat === true,
+      mode: b.newChat === true && b.mode !== undefined ? chatModeArg(b.mode) : undefined,
     });
     res.json(out);
   });
@@ -538,7 +585,7 @@ export function createApp() {
     else if (!(await connectors.check(id))) connectors.refreshExtra(id);
     const connector = allConnectors().find((c) => c.id === id);
     if (!connector) throw notFound('Connector');
-    if (['gmail', 'imap', 'gcal', 'caldav', 'canvas'].includes(connector.kind)) hub.emit('heartbeat.run', 'sync');
+    if (['gmail', 'imap', 'gcal', 'caldav', 'canvas', 'outlook', 'outlookcal'].includes(connector.kind)) hub.emit('heartbeat.run', 'sync');
     res.json({ connector });
   });
   api.get('/settings', (_req, res) => {
@@ -622,6 +669,12 @@ export function createApp() {
   api.post('/mcp', json, async (req, res) => {
     res.json({ server: await saveMcpServer(req.body as McpServerInput) });
   });
+  api.get('/mcp/catalog', (_req, res) => {
+    res.json({ catalog: mcpCatalog() });
+  });
+  api.post('/mcp/catalog/:id', json, async (req, res) => {
+    res.json({ server: await installCatalogServer(req.params.id!, req.body as McpCatalogInstall) });
+  });
   api.patch('/mcp/:name', json, async (req, res) => {
     res.json({ server: await saveMcpServer({ ...(req.body as McpServerInput) }, req.params.name!) });
   });
@@ -636,6 +689,17 @@ export function createApp() {
     const profileId = profileOrNull(b.profileId) ?? getSettings().defaultProfileId;
     const s = await browser.open(profileId, { url: b.url ? httpUrl(b.url) : undefined });
     res.json({ session: browser.publicSession(s) });
+  });
+  // A plain Chrome window on the profile's browser folder, for sites that refuse automated browsers (Google sign-in).
+  api.post('/browser/sign-in-by-hand', json, async (req, res) => {
+    const b = req.body as { profileId?: unknown; url?: unknown };
+    const profileId = profileOrNull(b.profileId) ?? getSettings().defaultProfileId;
+    try {
+      await browser.openByHand(profileId, b.url ? httpUrl(b.url) : 'https://accounts.google.com/', isRunningNow);
+    } catch (e) {
+      throw bad(e instanceof Error ? e.message : String(e));
+    }
+    res.json({ ok: true });
   });
   const session = (id: string) => {
     const s = browser.get(id);

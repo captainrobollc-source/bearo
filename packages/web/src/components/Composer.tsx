@@ -27,6 +27,7 @@ import {
   upsertChat,
   useDot,
 } from '../store';
+import { modeInfo, ModeSelector, useChatMode, useNewChatMode } from './ChatMode';
 import { ProfileDot } from './pills';
 import { quick, spring } from './ui';
 
@@ -196,6 +197,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [atts, setAtts] = useState<PendingAttachment[]>([]);
   const [voice, setVoice] = useState<'idle' | 'listening' | 'transcribing'>('idle');
   const busy = useDot((s) => chatBusy(s, chatId));
+  const chatMode = useChatMode(chatId);
   const voiceEngine = useDot((s) => s.settings?.voiceEngine ?? 'webspeech');
   const profiles = useDot((s) => s.profiles);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -285,10 +287,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           source,
           chatId: target === NEW_CHAT ? null : target,
           newChat: target === NEW_CHAT,
+          ...(target === NEW_CHAT ? { mode: useNewChatMode.getState().mode } : {}),
         });
         upsertChat(res.chat);
         replaceLocalMessage(localId, res.message);
         if (target === NEW_CHAT) {
+          useNewChatMode.setState({ mode: 'normal' });
           const p = useDot.getState().chatPending;
           if (p?.chatId === NEW_CHAT) setChatPending({ chatId: res.chat.id, since: p.since });
           onChatCreated?.(res.chat);
@@ -518,6 +522,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 }}
               />
               <ProfileSelector value={profileId} onChange={setProfileId} />
+              <ModeSelector chatId={chatId} />
 
               <div className="ml-auto flex items-center gap-1.5">
                 <button
@@ -592,7 +597,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               ? mode.current === 'hold'
                 ? 'Release to send'
                 : 'Listening — click the mic to finish'
-              : 'Bearo reads freely, follows your rules, and always asks before Tier 3 actions.'}
+              : modeInfo(chatMode).footer}
           </p>
         </div>
       </div>

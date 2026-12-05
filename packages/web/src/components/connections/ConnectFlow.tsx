@@ -153,8 +153,10 @@ function GoogleSetup() {
         <li>{ext('https://console.cloud.google.com/projectcreate', 'Create a Google Cloud project')} (any name).</li>
         <li>
           Turn on the {ext('https://console.cloud.google.com/apis/library/gmail.googleapis.com', 'Gmail API')},{' '}
-          {ext('https://console.cloud.google.com/apis/library/calendar-json.googleapis.com', 'Calendar API')} and{' '}
-          {ext('https://console.cloud.google.com/apis/library/drive.googleapis.com', 'Drive API')}.
+          {ext('https://console.cloud.google.com/apis/library/calendar-json.googleapis.com', 'Calendar API')},{' '}
+          {ext('https://console.cloud.google.com/apis/library/drive.googleapis.com', 'Drive API')},{' '}
+          {ext('https://console.cloud.google.com/apis/library/sheets.googleapis.com', 'Sheets API')} and{' '}
+          {ext('https://console.cloud.google.com/apis/library/docs.googleapis.com', 'Docs API')}.
         </li>
         <li>
           {ext('https://console.cloud.google.com/auth/overview', 'Set up the consent screen')}: pick <b>External</b>, then add your address under Audience → Test users.
@@ -186,6 +188,91 @@ function GoogleSetup() {
         <div className="flex justify-end">
           <Button size="sm" variant="primary" disabled={busy || (!id.trim() && !secret.trim())} onClick={() => void save()} icon={busy ? <Loader2 size={13} className="animate-spin" /> : undefined}>
             Save Google key
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Microsoft one-time app setup ───────────────────────────────────────────
+
+function MicrosoftSetup() {
+  const creds = useDot((s) => s.credentials);
+  const idSet = creds.find((c) => c.key === 'MS_CLIENT_ID')?.set ?? false;
+  const [id, setId] = useState('');
+  const [secret, setSecret] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const redirect = `${window.location.protocol}//127.0.0.1:${window.location.port || '7420'}/oauth/microsoft/callback`;
+
+  const save = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      for (const [key, value] of [
+        ['MS_CLIENT_ID', id],
+        ['MS_CLIENT_SECRET', secret],
+      ] as const) {
+        if (!value.trim()) continue;
+        const r = await api<CredentialSaveResult>(`/api/credentials/${key}`, { method: 'PUT', body: { value: value.trim() } });
+        store.setCredential(r.credential);
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Not saved');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="rounded-xl border border-line bg-elevated/40 p-4">
+      <div className="text-[14px] font-medium">One-time setup: register Bearo with Microsoft</div>
+      <p className="mt-1 text-[12.5px] leading-snug text-muted">
+        Microsoft asks each app that reads Outlook to have its own registration. It takes about five minutes, once — after that, adding Outlook accounts is one click.
+      </p>
+      <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-[13px] leading-snug text-fg/90 marker:text-muted">
+        <li>
+          Open {ext('https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade', 'Microsoft Entra → App registrations')} and choose <b>New registration</b> (any name).
+        </li>
+        <li>
+          Under <b>Supported account types</b>, pick the option with <b>personal Microsoft accounts</b> (so Outlook.com and work accounts both work).
+        </li>
+        <li>
+          Under <b>Redirect URI</b>, pick <b>Public client/native (mobile &amp; desktop)</b> and enter <code className="break-all rounded bg-elevated px-1 font-mono text-[12px]">{redirect}</code>
+        </li>
+        <li>Register, then copy the <b>Application (client) ID</b> from the Overview page and paste it below.</li>
+      </ol>
+      <div className="mt-3 grid gap-2">
+        <Input
+          aria-label="Microsoft app (client) ID"
+          placeholder={idSet ? 'App (client) ID saved ✓ (paste to replace)' : 'Application (client) ID — 00000000-0000-…'}
+          className="font-mono text-[12.5px]"
+          value={id}
+          onChange={(e) => setId(e.target.value)}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        {showSecret ? (
+          <Input
+            aria-label="Microsoft client secret"
+            type="password"
+            placeholder="Client secret (only for apps registered as Web)"
+            className="font-mono text-[12.5px]"
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            autoComplete="off"
+          />
+        ) : (
+          <button type="button" className="justify-self-start text-[12px] text-muted underline underline-offset-2 hover:text-fg" onClick={() => setShowSecret(true)}>
+            Registered it as a Web app instead? Add its client secret
+          </button>
+        )}
+        {err && <ErrorNote message={err} />}
+        <div className="flex justify-end">
+          <Button size="sm" variant="primary" disabled={busy || (!id.trim() && !secret.trim())} onClick={() => void save()} icon={busy ? <Loader2 size={13} className="animate-spin" /> : undefined}>
+            Save Microsoft app
           </Button>
         </div>
       </div>
@@ -357,6 +444,8 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
   const profiles = useDot((s) => s.profiles);
   const accounts = useDot((s) => s.workspace.accounts);
   const googleReady = useDot((s) => ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'].every((k) => s.credentials.find((c) => c.key === k)?.set));
+  const msReady = useDot((s) => !!s.credentials.find((c) => c.key === 'MS_CLIENT_ID')?.set);
+  const oauth = p.id === 'google' || p.id === 'microsoft';
   const [profileId, setProfileId] = useState(() => profiles.find((x) => x.isDefault)?.id ?? profiles[0]?.id ?? '');
   const [email, setEmail] = useState('');
   const [mailAddress, setMailAddress] = useState('');
@@ -395,6 +484,8 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
   const origin = canvasOrigin(baseUrl);
 
   const googleType = (s: Service): AccountType => (s === 'mail' ? 'gmail' : s === 'drive' ? 'gdrive' : 'gcal');
+  const msType = (s: Service): AccountType => (s === 'mail' ? 'outlook' : 'outlookcal');
+  const oauthType = p.id === 'microsoft' ? msType : googleType;
   /** Google services this address already has in this profile (adding Drive later must not trip over Gmail). */
   const alreadyConnected = accounts.filter((a) => a.profileId === profileId && (a.email ?? '').toLowerCase() === email.trim().toLowerCase()).map((a) => a.type);
 
@@ -402,8 +493,9 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
     const base = { profileId };
     switch (p.id) {
       case 'google':
+      case 'microsoft':
         return services
-          .map(googleType)
+          .map(oauthType)
           .filter((type) => !alreadyConnected.includes(type))
           .map((type) => ({ ...base, type, email: email.trim() }));
       case 'canvas':
@@ -425,7 +517,7 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
     setError(null);
     if (!created.length && !inputs().length) {
       setError({
-        message: p.id === 'google' && services.length ? `${email.trim()} already has ${services.map((s) => TYPE_LABEL[googleType(s)]).join(' and ')} in this profile.` : 'Pick at least one service.',
+        message: oauth && services.length ? `${email.trim()} already has ${services.map((s) => TYPE_LABEL[oauthType(s)]).join(' and ')} in this profile.` : 'Pick at least one service.',
         canForce: false,
       });
       return;
@@ -446,7 +538,7 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
       setError({ message: e instanceof Error ? e.message : 'Couldn’t connect', canForce: e instanceof ApiError && e.status === 422 });
       return;
     }
-    if (p.id === 'google') {
+    if (oauth) {
       const pending = results.find((r) => r.connector?.state === 'needs_auth' && r.connector.authUrl);
       if (pending) {
         window.open(pending.connector!.authUrl!, '_blank', 'noopener');
@@ -464,6 +556,7 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
 
   const missing = (() => {
     if (p.id === 'google') return !googleReady || !email.includes('@') || !services.length;
+    if (p.id === 'microsoft') return !msReady || !email.includes('@') || !services.length;
     if (p.id === 'canvas') return !origin || !secret.trim();
     if (p.id === 'caldav') return !serverUrl.trim() || !username.trim() || !secret;
     if (!services.length || !email.includes('@') || !secret) return true;
@@ -476,14 +569,14 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
     return (
       <div className="py-4 text-center">
         <Loader2 size={22} className="mx-auto animate-spin text-muted" />
-        <div className="mt-3 text-[15px] font-medium">Finish signing in with Google</div>
+        <div className="mt-3 text-[15px] font-medium">Finish signing in with {p.id === 'microsoft' ? 'Microsoft' : 'Google'}</div>
         <p className="mx-auto mt-1 max-w-sm text-[13px] text-muted">
-          A Google tab opened. Pick <b className="text-fg">{email}</b> and allow access — this window updates by itself.
+          A {p.id === 'microsoft' ? 'Microsoft' : 'Google'} tab opened. Pick <b className="text-fg">{email}</b> and allow access — this window updates by itself.
         </p>
         <div className="mt-4 flex justify-center gap-2">
           {authUrl && (
             <Button size="sm" icon={<ExternalLink size={13} />} onClick={() => window.open(authUrl, '_blank', 'noopener')}>
-              Open Google sign-in again
+              Open {p.id === 'microsoft' ? 'Microsoft' : 'Google'} sign-in again
             </Button>
           )}
           <Button size="sm" variant="ghost" onClick={onClose}>
@@ -528,6 +621,26 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
               Cloud project first.
             </p>
           )}
+        </>
+      )}
+
+      {p.id === 'microsoft' && (
+        <>
+          {!msReady && <MicrosoftSetup />}
+          <Field label="Microsoft address">
+            <Input type="email" autoFocus={msReady} placeholder="you@outlook.com" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" />
+          </Field>
+          <div className="flex flex-wrap gap-2">
+            <Check2 checked={services.includes('mail')} onChange={(v) => setServices(v ? [...new Set([...services, 'mail' as const])] : services.filter((s) => s !== 'mail'))}>
+              Outlook mail
+            </Check2>
+            <Check2 checked={services.includes('calendar')} onChange={(v) => setServices(v ? [...new Set([...services, 'calendar' as const])] : services.filter((s) => s !== 'calendar'))}>
+              Outlook Calendar
+            </Check2>
+          </div>
+          <p className="text-[12.5px] leading-snug text-muted">
+            You’ll approve access on Microsoft’s own page. Bearo never sees your Microsoft password, and sending mail or changing your calendar always asks you first.
+          </p>
         </>
       )}
 
@@ -707,15 +820,17 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
   const [busy, setBusy] = useState<null | 'save' | 'remove'>(null);
   const [error, setError] = useState<{ message: string; canForce: boolean } | null>(null);
 
-  const isMail = a.type === 'imap' || a.type === 'gmail';
+  const isMail = a.type === 'imap' || a.type === 'gmail' || a.type === 'outlook';
   const isGoogle = a.type === 'gmail' || a.type === 'gcal' || a.type === 'gdrive';
+  const isMicrosoft = a.type === 'outlook' || a.type === 'outlookcal';
   const secretLabel = a.type === 'canvas' ? 'Access token' : 'Password';
 
   const save = async (force = false) => {
     setBusy('save');
     setError(null);
     const body: Partial<AccountInput> & { force?: boolean } = { label: label || null, profileId, enabled, force };
-    if (isGoogle || a.type === 'imap' || a.type === 'caldav') body.email = email || null;
+    if (isGoogle || isMicrosoft || a.type === 'imap' || a.type === 'caldav') body.email = email || null;
+    if (a.type === 'outlookcal') body.calendars = calendars.split(',').map((s) => s.trim()).filter(Boolean);
     if (a.type === 'imap') Object.assign(body, { username: username || null, imap, smtp });
     if (a.type === 'caldav') Object.assign(body, { username, serverUrl, calendars: calendars.split(',').map((s) => s.trim()).filter(Boolean) });
     if (a.type === 'canvas') body.baseUrl = baseUrl;
@@ -734,7 +849,11 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
 
   const remove = async () => {
     const what = a.email ?? a.baseUrl ?? a.label ?? a.id;
-    const extra = isGoogle ? ' Bearo will also sign out of this Google account if nothing else uses it.' : ' Its saved password is deleted too.';
+    const extra = isGoogle
+      ? ' Bearo will also sign out of this Google account if nothing else uses it.'
+      : isMicrosoft
+        ? ' Bearo will also forget this Microsoft sign-in if nothing else uses it.'
+        : ' Its saved password is deleted too.';
     if (!window.confirm(`Remove ${TYPE_LABEL[a.type]} (${what})?${extra}`)) return;
     setBusy('remove');
     try {
@@ -769,6 +888,16 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
       {isGoogle && (
         <Field label="Google address" hint="Changing it means signing in with Google again.">
           <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+        </Field>
+      )}
+      {isMicrosoft && (
+        <Field label="Microsoft address" hint="Changing it means signing in with Microsoft again.">
+          <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+        </Field>
+      )}
+      {a.type === 'outlookcal' && (
+        <Field label="Only these calendars" hint="Comma-separated names. Leave blank for your main calendar.">
+          <Input value={calendars} placeholder="Calendar, Work" onChange={(e) => setCalendars(e.target.value)} />
         </Field>
       )}
       {a.type === 'imap' && (

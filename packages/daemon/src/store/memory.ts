@@ -295,18 +295,24 @@ export async function contextFor(profiles: string[], query: string) {
   const feedback = all.filter((n) => n.kind === 'feedback');
   const scratchpads = all.filter((n) => n.kind === 'scratchpad' && (n.pinned || now() - n.updatedAt < 14 * 86400_000)).slice(0, 8);
   const skip = new Set([...preferences, ...feedback, ...scratchpads].map((n) => n.id));
-  let relevant: Array<{ title: string; text: string; kind: string; profileId: string | null }> = [];
+  // untrusted: text from the user's files (or a note made from one), which goes to the model as data, never as
+  // part of its instructions.
+  let relevant: Array<{ title: string; text: string; kind: string; profileId: string | null; untrusted: boolean }> = [];
   if (query.trim()) {
     try {
       const hits = await searchIndex(query, profiles, { limit: 8 });
       relevant = hits
         .filter((h) => !(h.ownerKind === 'memory' && skip.has(h.ownerId)))
-        .map((h) => ({
-          title: h.ownerKind === 'memory' ? (getNote(h.ownerId)?.title ?? 'Note') : `Document ${h.ownerId}`,
-          text: truncate(h.text, 700),
-          kind: h.ownerKind,
-          profileId: h.profileId,
-        }));
+        .map((h) => {
+          const note = h.ownerKind === 'memory' ? getNote(h.ownerId) : null;
+          return {
+            title: h.ownerKind === 'memory' ? (note?.title ?? 'Note') : `Document ${h.ownerId}`,
+            text: truncate(h.text, 700),
+            kind: h.ownerKind,
+            profileId: h.profileId,
+            untrusted: h.ownerKind === 'document' || !!note?.sourceDocumentId,
+          };
+        });
     } catch (e) {
       log.warn('memory search failed', e);
     }

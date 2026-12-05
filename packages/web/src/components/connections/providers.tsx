@@ -3,7 +3,7 @@ import { AtSign, Calendar, Cloud, GraduationCap, Mail, Server } from 'lucide-rea
 import type { AccountInfo, AccountType, ServerEndpoint } from '@dot/shared';
 import clsx from 'clsx';
 
-export type ProviderId = 'google' | 'icloud' | 'canvas' | 'yahoo' | 'fastmail' | 'email' | 'caldav' | 'ebay';
+export type ProviderId = 'google' | 'microsoft' | 'icloud' | 'canvas' | 'yahoo' | 'fastmail' | 'email' | 'caldav' | 'ebay';
 export type Service = 'mail' | 'calendar' | 'drive';
 
 export interface Provider {
@@ -33,6 +33,13 @@ export const PROVIDERS: Provider[] = [
     name: 'Google',
     tagline: 'Gmail, Calendar & Drive',
     services: ['mail', 'calendar', 'drive'],
+    minutes: 1,
+  },
+  {
+    id: 'microsoft',
+    name: 'Outlook',
+    tagline: 'Outlook.com, Hotmail & Microsoft 365 mail and calendar',
+    services: ['mail', 'calendar'],
     minutes: 1,
   },
   {
@@ -115,6 +122,7 @@ export const providerById = (id: ProviderId) => PROVIDERS.find((p) => p.id === i
 /** Best guess at which provider an existing account came from (for its logo). */
 export function providerOf(a: Pick<AccountInfo, 'type' | 'imap' | 'serverUrl'>): ProviderId {
   if (a.type === 'gmail' || a.type === 'gcal' || a.type === 'gdrive') return 'google';
+  if (a.type === 'outlook' || a.type === 'outlookcal') return 'microsoft';
   if (a.type === 'canvas') return 'canvas';
   const host = (a.type === 'imap' ? a.imap?.host : a.serverUrl) ?? '';
   if (/(^|\.)(me|icloud)\.com/.test(host)) return 'icloud';
@@ -127,6 +135,8 @@ export const TYPE_LABEL: Record<AccountType, string> = {
   gmail: 'Gmail',
   gcal: 'Google Calendar',
   gdrive: 'Google Drive',
+  outlook: 'Outlook',
+  outlookcal: 'Outlook Calendar',
   imap: 'Email',
   caldav: 'Calendar',
   canvas: 'Canvas',
@@ -148,6 +158,7 @@ function GoogleG({ size }: { size: number }) {
 
 const TILE: Record<ProviderId | 'mcp', { bg: string; fg?: string; icon: (s: number) => ReactNode }> = {
   google: { bg: '#ffffff', icon: (s) => <GoogleG size={s * 0.62} /> },
+  microsoft: { bg: '#0F6CBD', icon: (s) => <Mail size={s * 0.52} strokeWidth={2} /> },
   canvas: { bg: '#E4402C', icon: (s) => <GraduationCap size={s * 0.55} strokeWidth={2} /> },
   icloud: { bg: 'linear-gradient(160deg,#5AB4FF,#2F7BF5)', icon: (s) => <Cloud size={s * 0.55} strokeWidth={2} fill="currentColor" /> },
   yahoo: {

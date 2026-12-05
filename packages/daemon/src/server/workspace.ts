@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -5,6 +6,7 @@ import type {
   AccountInput,
   AccountSaveResult,
   AccountType,
+  McpCatalogInstall,
   McpServerInfo,
   McpServerInput,
   Profile,
@@ -34,8 +36,10 @@ import { errMsg } from '../core/util.js';
 import { keychainDelete, keychainSet, registerSecret } from '../core/vault.js';
 import { connectors } from '../connectors/registry.js';
 import { forgetGoogleToken, isGoogleType } from '../connectors/google.js';
+import { forgetMicrosoftToken, isMicrosoftType } from '../connectors/microsoft.js';
 import { dropProfileTrackers } from '../store/trackers.js';
 import { applyMcpServer, removeMcpServer } from '../mcp/client.js';
+import { catalogEntries, catalogFixedArgs, planInstall } from '../mcp/catalog.js';
 import { replaceCalendarCache, rules } from '../store/misc.js';
 
 /**
@@ -50,7 +54,7 @@ const fail = (status: number, message: string, extra: Record<string, unknown> = 
 const bad = (message: string) => fail(400, message);
 
 const RESERVED_PROFILE_IDS = new Set(['auto', 'all', 'global', 'none']);
-const ACCOUNT_TYPES: AccountType[] = ['gmail', 'gcal', 'gdrive', 'imap', 'caldav', 'canvas'];
+const ACCOUNT_TYPES: AccountType[] = ['gmail', 'gcal', 'gdrive', 'outlook', 'outlookcal', 'imap', 'caldav', 'canvas'];
 const APP_KEYCHAIN = 'keychain:dot-clone/';
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -217,6 +221,7 @@ function mcpInfo(s: McpServerConfig): McpServerInfo {
     headerKeys: Object.keys(s.headers ?? {}),
     profiles: s.profiles ?? [],
     enabled: s.enabled !== false,
+    catalog: s.catalog ?? null,
   };
 }
 
@@ -332,7 +337,7 @@ function findAccountEntry(id: string): { profile: ProfileConfig; account: Accoun
   return null;
 }
 
-const ID_PREFIX: Record<AccountType, string> = { gmail: 'gmail', gcal: 'gcal', gdrive: 'drive', imap: 'mail', caldav: 'calendar', canvas: 'canvas' };
+const ID_PREFIX: Record<AccountType, string> = { gmail: 'gmail', gcal: 'gcal', gdrive: 'drive', outlook: 'outlook', outlookcal: 'outlookcal', imap: 'mail', caldav: 'calendar', canvas: 'canvas' };
 
 function newAccountId(a: AccountConfig): string {
   const who =
@@ -361,9 +366,9 @@ function normalizeAccount(input: Partial<AccountInput>, prev?: AccountInfo): Omi
   out.signature = text(merged.signature, 'Signature', { max: 2000 });
   out.tone = text(merged.tone, 'Tone', { max: 200 });
 
-  if (isGoogleType(type)) {
-    out.email = email(merged.email, 'Google address', true)!.toLowerCase();
-    if (type === 'gcal' && merged.calendars?.length) out.calendars = calendars(merged.calendars);
+  if (isGoogleType(type) || isMicrosoftType(type)) {
+    out.email = email(merged.email, isGoogleType(type) ? 'Google address' : 'Microsoft address', true)!.toLowerCase();
+    if ((type === 'gcal' || type === 'outlookcal') && merged.calendars?.length) out.calendars = calendars(merged.calendars);
   } else if (type === 'imap') {
     out.email = email(merged.email, 'Email address', true);
     out.username = text(merged.username, 'Username', { max: 254 });
@@ -408,7 +413,7 @@ function testMessage(type: AccountType, r: { ok: boolean; detail: string | null;
     if (type === 'caldav') return `Connected — ${r.detail ?? 'calendars found'}`;
     return `Connected${r.detail ? ` — ${r.detail}` : ''}`;
   }
-  if (r.needsAuth) return 'Saved — now sign in with Google';
+  if (r.needsAuth) return isMicrosoftType(type) ? 'Saved — now sign in with Microsoft' : 'Saved — now sign in with Google';
   return r.detail ?? 'Couldn’t connect';
 }
 
@@ -438,7 +443,8 @@ export async function createAccount(input: AccountInput & { force?: boolean }): 
   const f = secretField(n.type);
   const secret = secretValue(input.secret, n.type === 'canvas' ? 'Access token' : 'Password');
   if (f && !secret && n.type !== 'canvas') throw bad(n.type === 'caldav' ? 'Enter the app-specific password' : 'Enter the password (an app password for most providers)');
-  if (isGoogleType(n.type) && findDuplicate(n)) throw bad(`${n.email} is already connected for ${n.type === 'gmail' ? 'mail' : n.type === 'gdrive' ? 'Drive' : 'calendar'} in this profile`);
+  if ((isGoogleType(n.type) || isMicrosoftType(n.type)) && findDuplicate(n))
+    throw bad(`${n.email} is already connected for ${n.type === 'gmail' || n.type === 'outlook' ? 'mail' : n.type === 'gdrive' ? 'Drive' : 'calendar'} in this profile`);
 
   const { profileId, ...fields } = n;
   const account: AccountConfig = { id: newAccountId({ id: '', ...fields }), ...fields };
@@ -501,6 +507,7 @@ export async function updateAccount(id: string, patch: Partial<AccountInput> & {
   connectors.add({ ...account, profileId });
   const connector = await connectors.check(id);
   if (isGoogleType(n.type) && oldEmail && oldEmail !== account.email) await forgetGoogleIfUnused(oldEmail);
+  if (isMicrosoftType(n.type) && oldEmail && oldEmail !== account.email) await forgetMicrosoftIfUnused(oldEmail);
   publish();
   return { account: accountInfo(account, profileId), connector, test };
 }
@@ -508,6 +515,11 @@ export async function updateAccount(id: string, patch: Partial<AccountInput> & {
 async function forgetGoogleIfUnused(addr: string) {
   const stillUsed = config.profiles.some((p) => p.accounts?.some((a) => isGoogleType(a.type) && a.email?.toLowerCase() === addr.toLowerCase()));
   if (!stillUsed) await forgetGoogleToken(addr).catch((e) => log.warn('could not forget Google sign-in', errMsg(e)));
+}
+
+async function forgetMicrosoftIfUnused(addr: string) {
+  const stillUsed = config.profiles.some((p) => p.accounts?.some((a) => isMicrosoftType(a.type) && a.email?.toLowerCase() === addr.toLowerCase()));
+  if (!stillUsed) await forgetMicrosoftToken(addr).catch((e) => log.warn('could not forget Microsoft sign-in', errMsg(e)));
 }
 
 export async function deleteAccount(id: string, opts: { quiet?: boolean } = {}): Promise<void> {
@@ -520,7 +532,8 @@ export async function deleteAccount(id: string, opts: { quiet?: boolean } = {}):
   await forgetSecret(account.password);
   await forgetSecret(account.token);
   if (isGoogleType(account.type) && account.email) await forgetGoogleIfUnused(account.email);
-  if (account.type === 'gcal' || account.type === 'caldav') replaceCalendarCache(id, profile.id, []);
+  if (isMicrosoftType(account.type) && account.email) await forgetMicrosoftIfUnused(account.email);
+  if (account.type === 'gcal' || account.type === 'caldav' || account.type === 'outlookcal') replaceCalendarCache(id, profile.id, []);
   if (!opts.quiet) publish();
   log.info(`connection ${id} removed`);
 }
@@ -586,6 +599,8 @@ export async function deleteLogin(profileId: string, name: string): Promise<void
 // ─── MCP servers ────────────────────────────────────────────────────────────
 
 const MCP_NAME = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$/;
+/** The form a server's name takes in its tool names ("My Server" and "My.Server" would both be mcp__My_Server__…). */
+const mcpToolKey = (n: string) => n.replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase();
 const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 
 async function mergeVars(
@@ -606,18 +621,30 @@ async function mergeVars(
     }
     const value = secretValue(v, k);
     if (value === undefined) continue;
-    out[k] = await replaceSecret(out[k], `mcp:${server}:${kind}:${k}`, value);
+    // A fresh entry name each time: Windows treats credential names case-insensitively, so API_KEY and api_key (or
+    // a server renamed to another's old name) would otherwise share one entry and overwrite or delete each other.
+    out[k] = await replaceSecret(out[k], `mcp:${server}:${kind}:${k}:${randomBytes(4).toString('hex')}`, value);
   }
   return Object.keys(out).length ? out : undefined;
 }
 
-export async function saveMcpServer(input: McpServerInput, originalName?: string): Promise<McpServerInfo> {
+/**
+ * `fixed` carries what only the catalog decides (tool tiers, tools that always ask, where it came from); a hand edit
+ * keeps the stored ones.
+ */
+export async function saveMcpServer(
+  input: McpServerInput,
+  originalName?: string,
+  fixed?: Pick<McpServerConfig, 'toolTiers' | 'alwaysAsk' | 'catalog'>,
+): Promise<McpServerInfo> {
   const prev = originalName ? config.mcp.servers.find((s) => s.name === originalName) : undefined;
   if (originalName && !prev) throw fail(404, 'Unknown MCP server');
   const merged = { ...(prev ? mcpInfo(prev) : {}), ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)) } as McpServerInput;
   const name = text(merged.name, 'Name', { required: true })!;
   if (!MCP_NAME.test(name)) throw bad('Use letters, numbers, spaces, dots or dashes for the name');
   if (config.mcp.servers.some((s) => s !== prev && s.name.toLowerCase() === name.toLowerCase())) throw bad(`There is already a server called ${name}`);
+  const clash = config.mcp.servers.find((s) => s !== prev && mcpToolKey(s.name) === mcpToolKey(name));
+  if (clash) throw bad(`“${name}” is too close to the existing server “${clash.name}” (their tools would share names). Pick another name.`);
   const transport = merged.transport === 'http' ? 'http' : 'stdio';
 
   const cfg: McpServerConfig = { name, enabled: merged.enabled !== false };
@@ -636,7 +663,21 @@ export async function saveMcpServer(input: McpServerInput, originalName?: string
   if (!Array.isArray(ps) || ps.some((p) => !getProfile(p))) throw bad('Unknown profile in the server’s profile list');
   if (ps.length) cfg.profiles = [...new Set(ps)];
   if (prev?.defaultTier) cfg.defaultTier = prev.defaultTier;
-  if (prev?.toolTiers) cfg.toolTiers = prev.toolTiers;
+  // The catalog's list of read-only tools describes the program it installed. A hand edit that points the server at
+  // something else (another address, command or package) leaves that list behind; tools that always ask stay.
+  const sameProgram =
+    !!prev &&
+    (transport === 'http'
+      ? !!prev.url && prev.url === cfg.url
+      : !!prev.command && prev.command === cfg.command && catalogArgsKept(prev.catalog, prev.args ?? [], cfg.args ?? []));
+  const keepCatalog = !!fixed || sameProgram;
+  const toolTiers = fixed?.toolTiers ?? (keepCatalog ? prev?.toolTiers : undefined);
+  if (toolTiers && Object.keys(toolTiers).length) cfg.toolTiers = toolTiers;
+  const alwaysAsk = fixed?.alwaysAsk ?? prev?.alwaysAsk;
+  if (alwaysAsk?.length) cfg.alwaysAsk = alwaysAsk;
+  const catalog = fixed?.catalog ?? (keepCatalog ? prev?.catalog : undefined);
+  if (catalog) cfg.catalog = catalog;
+  else if (prev?.catalog) log.info(`MCP server ${name} no longer matches its catalog entry; its tools now ask unless the server marks them read-only`);
   // Switching transport: drop the other side's stored values.
   if (prev && transport === 'http') for (const v of Object.values(prev.env ?? {})) await forgetSecret(v);
   if (prev && transport === 'stdio') for (const v of Object.values(prev.headers ?? {})) await forgetSecret(v);
@@ -647,6 +688,34 @@ export async function saveMcpServer(input: McpServerInput, originalName?: string
   void applyMcpServer(cfg, originalName).then(() => publish());
   log.info(`MCP server ${name} ${prev ? 'updated' : 'added'}`);
   return mcpInfo(cfg);
+}
+
+/** A hand edit of a catalog server's arguments keeps the catalog's own ones (the package and its version) in front. */
+function catalogArgsKept(catalog: string | undefined, before: string[], after: string[]): boolean {
+  const fixedArgs = catalog ? catalogFixedArgs(catalog) : null;
+  if (fixedArgs) return fixedArgs.every((a, i) => after[i] === a);
+  return before.length === after.length && before.every((a, i) => after[i] === a);
+}
+
+/** Add a server from the one-click catalog: only its keys are asked for; command, version and tool tiers come from the catalog. */
+export async function installCatalogServer(id: string, input: McpCatalogInstall): Promise<McpServerInfo> {
+  const plan = planInstall(id, input ?? { values: {} });
+  const want = text(input?.name, 'Name') ?? plan.def.name;
+  const taken = new Set(config.mcp.servers.map((s) => mcpToolKey(s.name)));
+  let name = want;
+  for (let n = 2; taken.has(mcpToolKey(name)); n++) name = `${want} ${n}`;
+  const body: McpServerInput = {
+    name,
+    transport: plan.transport,
+    enabled: true,
+    profiles: input?.profiles ?? [],
+    ...(plan.transport === 'stdio' ? { command: plan.command, args: plan.args, env: plan.env } : { url: plan.url, headers: plan.headers }),
+  };
+  return saveMcpServer(body, undefined, { toolTiers: plan.toolTiers, alwaysAsk: plan.alwaysAsk, catalog: plan.def.id });
+}
+
+export function mcpCatalog() {
+  return catalogEntries(config.mcp.servers.map(mcpInfo));
 }
 
 export async function deleteMcpServer(name: string): Promise<void> {

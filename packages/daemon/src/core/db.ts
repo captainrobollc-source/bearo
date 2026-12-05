@@ -1,7 +1,37 @@
+import fs from 'node:fs';
 import Database from 'better-sqlite3';
 import { paths } from './config.js';
 
-export const db = new Database(paths.db);
+/** Set when the database was damaged at startup and a fresh one was made: what happened, for a notice. */
+export let dbRecovered: string | null = null;
+
+/**
+ * Open the database. One that is damaged (not a database, or corrupt) would stop Bearo from starting at all, and
+ * the supervisor would restart it forever: it is moved aside (kept, with its journal files) and a fresh one made.
+ */
+function open(): Database.Database {
+  try {
+    const d = new Database(paths.db);
+    d.pragma('user_version', { simple: true });
+    d.prepare('SELECT count(*) FROM sqlite_master').get();
+    return d;
+  } catch (e) {
+    const code = (e as { code?: string }).code ?? '';
+    if (!/SQLITE_(CORRUPT|NOTADB)/.test(code)) throw e;
+    const aside = `${paths.db}.damaged-${Date.now()}`;
+    for (const ext of ['', '-wal', '-shm']) {
+      try {
+        if (fs.existsSync(`${paths.db}${ext}`)) fs.renameSync(`${paths.db}${ext}`, `${aside}${ext}`);
+      } catch {
+        /* leave it */
+      }
+    }
+    dbRecovered = `The database couldn't be read (${code}), so Bearo started with a fresh one: tasks, chat history and trackers are empty. The damaged file is ${aside}.`;
+    return new Database(paths.db);
+  }
+}
+
+export const db = open();
 db.pragma('journal_mode = WAL');
 db.pragma('synchronous = NORMAL');
 db.pragma('foreign_keys = ON');
@@ -160,6 +190,10 @@ const migrations: string[] = [
   UPDATE messages SET chat_id = 'main';
   UPDATE tasks SET chat_id = 'main' WHERE foreground = 1;
   UPDATE activities SET chat_id = 'main' WHERE in_chat = 1;
+  `,
+  // v6: a permission mode per chat (readonly / ask / normal / auto). Existing chats keep the usual behaviour.
+  /* 6 */ `
+  ALTER TABLE chats ADD COLUMN mode TEXT NOT NULL DEFAULT 'normal';
   `,
 ];
 

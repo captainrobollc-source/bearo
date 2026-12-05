@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ROOT, paths } from '../core/config.js';
+import { askSupervisorSync } from '../core/instance.js';
 
 const LABEL = 'com.dotclone.daemon';
 const TASK = 'DotClone Daemon';
@@ -127,14 +128,18 @@ function macPlist() {
 
 const unitPath = () => path.join(os.homedir(), '.config', 'systemd', 'user', 'dot-clone.service');
 
+/** systemd: % starts a specifier; ExecStart splits on spaces unless the word is quoted. */
+const sdPath = (s: string) => s.replace(/%/g, '%%');
+const sdArg = (s: string) => `"${sdPath(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+
 function linuxUnit() {
   return `[Unit]
 Description=Bearo always-on agent daemon
 After=graphical-session.target network-online.target
 
 [Service]
-WorkingDirectory=${ROOT}
-ExecStart=${node} ${supervisor}
+WorkingDirectory=${sdPath(ROOT)}
+ExecStart=${sdArg(node)} ${sdArg(supervisor)}
 Restart=always
 RestartSec=5
 
@@ -203,10 +208,30 @@ export function uninstallService(): string {
   return 'Removed systemd user unit dot-clone.service.';
 }
 
-/** Task Scheduler's /End kills wscript, not node: stop the supervisor via its pid file. */
-function stopByPidFile() {
+/** Is this pid a Node process? (Guards the old pid file, which can name anything after a reboot.) */
+function isNode(pid: number): boolean {
+  if (process.platform === 'win32')
+    return /^"node(\.exe)?"/i.test(sh('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { allowFail: true }).trim());
+  return /(^|\/)node$/.test(sh('ps', ['-p', String(pid), '-o', 'comm='], { allowFail: true }).trim());
+}
+
+/** The running supervisor's pid: it answers on its pipe. A supervisor started before the pipe lock only has a pid file. */
+function livePid(): number | null {
+  const pid = askSupervisorSync();
+  if (pid) return pid;
   try {
-    const pid = Number(fs.readFileSync(path.join(paths.data, 'supervisor.pid'), 'utf8').trim());
+    const old = Number(fs.readFileSync(path.join(paths.data, 'supervisor.pid'), 'utf8').trim());
+    if (Number.isInteger(old) && old > 0 && old !== process.pid && isNode(old)) return old;
+  } catch {
+    /* no pid file */
+  }
+  return null;
+}
+
+/** Task Scheduler's /End kills wscript, not node: stop the supervisor itself. */
+function stopByPidFile() {
+  const pid = livePid();
+  try {
     if (pid) process.kill(pid);
   } catch {
     /* not running */
@@ -226,19 +251,8 @@ export function serviceStatus(): string {
   } else {
     lines.push(sh('systemctl', ['--user', 'status', 'dot-clone.service', '--no-pager'], { allowFail: true }) || 'Unit not installed.');
   }
-  try {
-    const pid = Number(fs.readFileSync(path.join(paths.data, 'supervisor.pid'), 'utf8').trim());
-    let running = false;
-    try {
-      process.kill(pid, 0);
-      running = true;
-    } catch {
-      /* dead */
-    }
-    lines.push(`Supervisor: ${running ? `running (pid ${pid})` : 'not running'}`);
-  } catch {
-    lines.push('Supervisor: not running');
-  }
+  const pid = livePid();
+  lines.push(`Supervisor: ${pid ? `running (pid ${pid})` : 'not running'}`);
   return lines.join('\n');
 }
 

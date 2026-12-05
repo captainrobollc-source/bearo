@@ -141,7 +141,8 @@ export function mountTrackerRoutes(api: Router, json: RequestHandler) {
       for (const pid of withMail) {
         for (const acct of connectors.mailFor([pid])) {
           try {
-            const gmail = acct.cfg.type === 'gmail';
+            // Gmail and Outlook both search with OR and quoted phrases; plain IMAP only finds one word.
+            const gmail = acct.cfg.type === 'gmail' || acct.cfg.type === 'outlook';
             const msgs = await acct.list({ query: gmail ? 'newer_than:21d (shipped OR tracking OR "out for delivery" OR "on its way" OR delivered OR shipment)' : 'tracking', sinceDays: 21, limit: 30 });
             // Oldest first, so each package ends on its latest news.
             for (const m of [...msgs].sort((a, b) => (Date.parse(a.date) || 0) - (Date.parse(b.date) || 0))) {

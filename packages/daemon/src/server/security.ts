@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 import { paths } from '../core/config.js';
+import { registerSecret } from '../core/vault.js';
 
 /**
  * Local-only API security:
@@ -18,12 +19,17 @@ export function sessionToken(): string {
   if (token) return token;
   try {
     const t = fs.readFileSync(paths.token, 'utf8').trim();
-    if (t.length >= 32) return (token = t);
+    if (t.length >= 32) {
+      registerSecret(t);
+      return (token = t);
+    }
   } catch {
     /* first run */
   }
   token = randomBytes(32).toString('base64url');
   fs.writeFileSync(paths.token, token, { mode: 0o600 });
+  // Never shown to the model or stored in a transcript, even if a page or file echoes it.
+  registerSecret(token);
   return token;
 }
 

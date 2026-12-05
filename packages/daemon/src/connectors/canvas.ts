@@ -187,6 +187,8 @@ export class CanvasAccount {
     // (fetch drops the Authorization header itself if Canvas redirects to another origin.)
     const mine = this.onCanvas(url);
     const res = await fetch(url, {
+      // Its own time limit, so a stalled Canvas server can't hang a task (or the heartbeat) forever.
+      signal: AbortSignal.timeout(60_000),
       ...init,
       headers: { ...(mine ? { authorization: `Bearer ${token}` } : {}), accept: 'application/json', ...(init.headers ?? {}) },
     });

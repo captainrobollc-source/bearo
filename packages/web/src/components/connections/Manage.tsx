@@ -8,6 +8,7 @@ import { localNotice, store, useDot } from '../../store';
 import { ProfileDot } from '../pills';
 import { Button, Chip, Collapse, IconButton, Input, Modal, Segmented, Textarea, Toggle, spring } from '../ui';
 import { ErrorNote, Field, ProfileSelect } from './ConnectFlow';
+import { McpCatalog } from './McpCatalog';
 import { ProviderMark } from './providers';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong');
@@ -420,16 +421,17 @@ export function McpServers() {
   const open = (server: McpServerInfo | null) => setModal((m) => ({ open: true, server, key: m.key + 1 }));
   return (
     <>
+      <McpCatalog />
       <div className="rounded-2xl border border-line">
         {servers.length === 0 ? (
-          <div className="px-4 py-3.5 text-[13.5px] text-muted">No MCP servers yet. Add one to give Bearo more tools.</div>
+          <div className="px-4 py-3.5 text-[13.5px] text-muted">No MCP servers yet. Add one above, or any other server by hand.</div>
         ) : (
           servers.map((s) => <McpRow key={s.name} s={s} onEdit={() => open(s)} />)
         )}
       </div>
       <div className="mt-2.5 px-1">
         <Button size="sm" variant="ghost" icon={<Plus size={14} />} onClick={() => open(null)}>
-          Add MCP server
+          Add another server by hand
         </Button>
       </div>
       <McpModal key={modal.key} open={modal.open} server={modal.server} onClose={() => setModal((m) => ({ ...m, open: false }))} />

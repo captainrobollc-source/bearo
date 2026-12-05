@@ -5,7 +5,8 @@ import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import type { AccountConfig } from '../core/config.js';
 import { resolveRef } from '../core/vault.js';
 import { stripHtml, truncate } from '../core/util.js';
-import { gfetch, hasGoogleToken } from './google.js';
+import { GOOGLE_SCOPES, gfetch, hasGoogleToken, missingScope } from './google.js';
+import { hasMicrosoftToken, isGraphNotFound, MicrosoftAuthError, msfetch } from './microsoft.js';
 
 export interface MailSummary {
   id: string;
@@ -35,6 +36,13 @@ export interface OutgoingMail {
   body: string;
   /** Our id of the message being replied to. */
   inReplyTo?: string | null;
+  /** The body is final as the user approved it, signature included (or removed by them): don't add one. */
+  signed?: boolean;
+}
+
+/** The body with the account's signature at the end (unless it's already there). */
+export function signBody(body: string, signature: string | undefined): string {
+  return signature && !body.includes(signature.trim()) ? `${body.trimEnd()}\n\n${signature}` : body;
 }
 
 /** A message the user sent (for follow-up nudges). `id` is Gmail's id, or the Message-ID header for IMAP. */
@@ -173,7 +181,7 @@ export function replyFolders(boxes: ListResponse[]): string[] {
 const rfcIdOf = (q: ReplyQuery) => q.rfcMessageId || (q.messageId.startsWith('<') ? q.messageId : null);
 
 async function compose(from: string, m: OutgoingMail, signature: string | undefined, reply?: MailFull | null): Promise<Buffer> {
-  const body = signature && !m.body.includes(signature.trim()) ? `${m.body.trimEnd()}\n\n${signature}` : m.body;
+  const body = signature && !m.signed && !m.body.includes(signature.trim()) ? `${m.body.trimEnd()}\n\n${signature}` : m.body;
   const mc = new MailComposer({
     from,
     to: m.to,
@@ -184,7 +192,11 @@ async function compose(from: string, m: OutgoingMail, signature: string | undefi
     inReplyTo: reply?.messageId ?? undefined,
     references: reply ? [reply.references, reply.messageId].filter(Boolean).join(' ') || undefined : undefined,
   });
-  return new Promise((resolve, reject) => mc.compile().build((err, msg) => (err ? reject(err) : resolve(msg))));
+  // Without this the Bcc header is left out of the message, and Gmail (which reads the recipients from it, then
+  // removes it) never sends to them. A draft keeps them the same way.
+  const node = mc.compile();
+  (node as unknown as { keepBcc: boolean }).keepBcc = true;
+  return new Promise((resolve, reject) => node.build((err, msg) => (err ? reject(err) : resolve(msg))));
 }
 
 // ─── Gmail (REST) ───────────────────────────────────────────────────────────
@@ -233,6 +245,7 @@ class GmailAccount implements MailAccount {
   async ready() {
     if (!this.cfg.email) return { ok: false, detail: 'Add the Google address for this account in Connections' };
     if (!(await hasGoogleToken(this.cfg.email))) return { ok: false, detail: 'Waiting for Google sign-in', needsAuth: true };
+    if (await missingScope(this.cfg.email, GOOGLE_SCOPES[0]!)) return { ok: false, detail: 'Sign in with Google again to allow Gmail access', needsAuth: true };
     return { ok: true, detail: this.cfg.email };
   }
 
@@ -382,6 +395,8 @@ class ImapAccount implements MailAccount {
       host: this.cfg.imap.host,
       port: this.cfg.imap.port ?? 993,
       secure: this.cfg.imap.secure ?? true,
+      // Without SSL from the start, upgrade with STARTTLS and refuse to send the password unencrypted.
+      doSTARTTLS: (this.cfg.imap.secure ?? true) ? undefined : true,
       auth: await this.creds(),
       logger: false,
       connectionTimeout: 15_000,
@@ -420,6 +435,8 @@ class ImapAccount implements MailAccount {
       host: this.cfg.smtp.host,
       port: this.cfg.smtp.port ?? 587,
       secure: this.cfg.smtp.secure ?? false,
+      // Port 587 and friends: STARTTLS is required, so the password and mail never go out in the clear.
+      requireTLS: !(this.cfg.smtp.secure ?? false),
       auth: this.smtpAuth ?? undefined,
       connectionTimeout: 15_000,
       greetingTimeout: 15_000,
@@ -504,7 +521,7 @@ class ImapAccount implements MailAccount {
     const reply = m.inReplyTo ? await this.read(m.inReplyTo) : null;
     await this.creds();
     const t = this.smtp();
-    const body = this.cfg.signature && !m.body.includes(this.cfg.signature.trim()) ? `${m.body.trimEnd()}\n\n${this.cfg.signature}` : m.body;
+    const body = this.cfg.signature && !m.signed && !m.body.includes(this.cfg.signature.trim()) ? `${m.body.trimEnd()}\n\n${this.cfg.signature}` : m.body;
     const info = await t.sendMail({
       from: this.address,
       to: m.to,
@@ -734,10 +751,309 @@ export function friendlyMailError(e: unknown, side: 'incoming' | 'outgoing', hos
     return 'Wrong email or password. Most providers need an app password here, not your normal password.';
   if (err?.code === 'ENOTFOUND' || err?.code === 'EDNS' || /ENOTFOUND|getaddrinfo/i.test(msg)) return `${where} server “${host}” wasn’t found — check the spelling.`;
   if (/ECONNREFUSED|ETIMEDOUT|ETIMEOUT|timed? ?out|ECONNRESET/i.test(`${err?.code} ${msg}`)) return `Couldn’t reach the ${side} server ${host ?? ''} — check the server and port.`;
-  if (/certificate|SSL|TLS|wrong version number/i.test(msg)) return `${where}: secure connection failed — try flipping the SSL switch or the port (993/465 use SSL, 587 doesn’t).`;
+  if (/STARTTLS|requireTLS|doesn.t support (TLS|STARTTLS)/i.test(msg))
+    return `${where}: the server doesn’t offer an encrypted connection on this port, so Bearo won’t send your password over it. Use the SSL port (993 for IMAP, 465 for SMTP) with SSL on.`;
+  if (/certificate|SSL|TLS|wrong version number/i.test(msg))
+    return `${where}: secure connection failed — check the SSL switch matches the port (993 and 465 use SSL from the start; 143 and 587 switch to it with STARTTLS).`;
   return `${where}: ${(err?.message ?? String(e)).slice(0, 200)}`;
 }
 
+// ─── Outlook (Microsoft Graph) ──────────────────────────────────────────────
+
+interface GraphAddress {
+  emailAddress?: { name?: string; address?: string };
+}
+
+interface GraphMsg {
+  id: string;
+  conversationId?: string;
+  internetMessageId?: string;
+  from?: GraphAddress;
+  toRecipients?: GraphAddress[];
+  ccRecipients?: GraphAddress[];
+  subject?: string;
+  receivedDateTime?: string;
+  sentDateTime?: string;
+  bodyPreview?: string;
+  body?: { contentType?: string; content?: string };
+  isRead?: boolean;
+  isDraft?: boolean;
+  importance?: string;
+  hasAttachments?: boolean;
+  parentFolderId?: string;
+  internetMessageHeaders?: Array<{ name: string; value: string }>;
+}
+
+const SUMMARY_FIELDS = 'id,conversationId,internetMessageId,from,toRecipients,subject,receivedDateTime,bodyPreview,isRead,importance';
+const TEXT_BODY = 'outlook.body-content-type="text"';
+
+const who = (r: GraphAddress | undefined) => {
+  const e = r?.emailAddress;
+  if (!e?.address) return e?.name ?? '';
+  return e.name && e.name.toLowerCase() !== e.address.toLowerCase() ? `${e.name} <${e.address}>` : e.address;
+};
+const whoList = (rs: GraphAddress[] | undefined) => (rs ?? []).map(who).filter(Boolean).join(', ');
+const recipients = (list: string[] | undefined) => (list ?? []).filter(Boolean).map((address) => ({ emailAddress: { address } }));
+const odataString = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+/**
+ * Gmail-style search words the agent tends to use, turned into what Outlook's search understands. Words Outlook has
+ * no filter for (is:unread, newer_than:) become the list options instead.
+ */
+export function outlookQuery(q: string | undefined): { search: string; unread: boolean; sinceDays: number | null; after: number | null; before: number | null } {
+  let s = ` ${q ?? ''} `;
+  let unread = false;
+  let sinceDays: number | null = null;
+  let after: number | null = null;
+  let before: number | null = null;
+  const UNIT: Record<string, number> = { d: 1, w: 7, m: 30, y: 365 };
+  const day = (y: string, m: string, d: string) => new Date(Number(y), Number(m) - 1, Number(d)).getTime();
+  s = s.replace(/\s(is:unread)(?=\s)/gi, () => ((unread = true), ' '));
+  s = s.replace(/\s(?:newer_than|after):(\d+)([dwmy])(?=\s)/gi, (_m, n: string, u: string) => ((sinceDays = Number(n) * UNIT[u.toLowerCase()]!), ' '));
+  s = s.replace(/\solder_than:(\d+)([dwmy])(?=\s)/gi, (_m, n: string, u: string) => ((before = Date.now() - Number(n) * UNIT[u.toLowerCase()]! * DAY), ' '));
+  // after:2026/12/01 and before:2026-12-05 (Gmail's date form): after is from the start of that day, before is up to it.
+  s = s.replace(/\s(after|before):(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?=\s)/gi, (_m, k: string, y: string, mo: string, d: string) => {
+    if (k.toLowerCase() === 'after') after = day(y, mo, d);
+    else before = day(y, mo, d);
+    return ' ';
+  });
+  // Gmail folders and labels mean nothing to Outlook's search: leave them out rather than search for the word.
+  s = s.replace(/\s(?:in:inbox|is:read|-in:chats|in:anywhere|is:important|is:starred|category:\S+|label:\S+|in:\S+)(?=\s)/gi, ' ');
+  s = s.replace(/\shas:attachments?(?=\s)/gi, ' hasattachments:true ');
+  return { search: s.replace(/\s+/g, ' ').trim(), unread, sinceDays, after, before };
+}
+
+class OutlookAccount implements MailAccount {
+  private deletedFolder: Promise<string | null> | null = null;
+  constructor(readonly cfg: AccountConfig & { profileId: string }) {}
+  get address() {
+    return this.cfg.email ?? '';
+  }
+
+  async ready() {
+    if (!this.cfg.email) return { ok: false, detail: 'Add the Microsoft address for this account in Connections' };
+    if (!(await hasMicrosoftToken(this.cfg.email))) return { ok: false, detail: 'Waiting for Microsoft sign-in', needsAuth: true };
+    try {
+      await msfetch(this.address, '/me/mailFolders/inbox?$select=id');
+      return { ok: true, detail: this.cfg.email };
+    } catch (e) {
+      return { ok: false, detail: e instanceof Error ? e.message : String(e), needsAuth: e instanceof MicrosoftAuthError };
+    }
+  }
+
+  private summary(m: GraphMsg): MailSummary {
+    return {
+      id: m.id,
+      threadId: m.conversationId ?? null,
+      from: who(m.from),
+      to: whoList(m.toRecipients),
+      subject: m.subject || '(no subject)',
+      date: m.receivedDateTime ?? m.sentDateTime ?? '',
+      snippet: m.bodyPreview ?? '',
+      unread: m.isRead === false,
+      important: m.importance === 'high',
+    };
+  }
+
+  async list(opts: { query?: string; unreadOnly?: boolean; limit?: number; sinceDays?: number }) {
+    const lim = Math.min(50, opts.limit ?? 15);
+    const q = outlookQuery(opts.query);
+    const unread = !!opts.unreadOnly || q.unread;
+    const since = opts.sinceDays ?? q.sinceDays;
+    const after = Math.max(since ? Date.now() - since * DAY : 0, q.after ?? 0);
+    const before = q.before;
+    if (q.search) {
+      // Outlook can't filter or sort a search, so filter what it finds (newest first already).
+      const p = new URLSearchParams({ $search: `"${q.search.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`, $top: String(Math.min(100, lim * 3)), $select: SUMMARY_FIELDS });
+      const r = await msfetch<{ value?: GraphMsg[] }>(this.address, `/me/mailFolders/inbox/messages?${p}`);
+      return (r.value ?? [])
+        .filter((m) => {
+          const at = Date.parse(m.receivedDateTime ?? '');
+          return (!unread || m.isRead === false) && (!after || at >= after) && (!before || at < before);
+        })
+        .slice(0, lim)
+        .map((m) => this.summary(m));
+    }
+    // A sort needs its property first in the filter, so there always is a receivedDateTime condition.
+    const filter = [
+      `receivedDateTime ge ${new Date(after).toISOString()}`,
+      before ? `receivedDateTime lt ${new Date(before).toISOString()}` : '',
+      unread ? 'isRead eq false' : '',
+    ]
+      .filter(Boolean)
+      .join(' and ');
+    const p = new URLSearchParams({ $top: String(lim), $select: SUMMARY_FIELDS, $filter: filter, $orderby: 'receivedDateTime desc' });
+    const r = await msfetch<{ value?: GraphMsg[] }>(this.address, `/me/mailFolders/inbox/messages?${p}`);
+    return (r.value ?? []).map((m) => this.summary(m));
+  }
+
+  /** A message by Outlook id, or by its Message-ID header (<…@…>, what send() hands back). */
+  private async find(id: string, select: string): Promise<GraphMsg> {
+    if (!id.startsWith('<')) return msfetch<GraphMsg>(this.address, `/me/messages/${encodeURIComponent(id)}?$select=${select}`, { prefer: [TEXT_BODY] });
+    const p = new URLSearchParams({ $filter: `internetMessageId eq ${odataString(id)}`, $select: select, $top: '5' });
+    const r = await msfetch<{ value?: GraphMsg[] }>(this.address, `/me/messages?${p}`, { prefer: [TEXT_BODY] });
+    const m = (r.value ?? []).find((x) => !x.isDraft) ?? r.value?.[0];
+    if (!m) throw new Error('Microsoft couldn’t find that item (it may have been deleted or moved).');
+    return m;
+  }
+
+  async read(id: string): Promise<MailFull> {
+    const m = await this.find(id, `${SUMMARY_FIELDS},ccRecipients,body,hasAttachments,internetMessageHeaders`);
+    const header = (name: string) => m.internetMessageHeaders?.find((h) => h.name.toLowerCase() === name)?.value ?? '';
+    let attachments: MailFull['attachments'] = [];
+    if (m.hasAttachments) {
+      const r = await msfetch<{ value?: Array<{ name?: string; contentType?: string; size?: number; isInline?: boolean }> }>(
+        this.address,
+        `/me/messages/${encodeURIComponent(m.id)}/attachments?$select=name,contentType,size,isInline`,
+      );
+      attachments = (r.value ?? []).filter((x) => !x.isInline).map((x) => ({ filename: x.name ?? 'attachment', mime: x.contentType ?? '', size: x.size ?? 0 }));
+    }
+    const content = m.body?.content ?? '';
+    return {
+      ...this.summary(m),
+      cc: whoList(m.ccRecipients),
+      body: m.body?.contentType?.toLowerCase() === 'html' ? stripHtml(content) : content,
+      messageId: m.internetMessageId ?? null,
+      references: header('references') || null,
+      attachments,
+    };
+  }
+
+  private withSignature(body: string, signed = false) {
+    const sig = this.cfg.signature;
+    return sig && !signed && !body.includes(sig.trim()) ? `${body.trimEnd()}\n\n${sig}` : body;
+  }
+
+  /** A draft in Outlook's Drafts folder; a reply is made from the original, so it stays in the conversation. */
+  private async makeDraft(m: OutgoingMail): Promise<GraphMsg> {
+    if (m.inReplyTo) {
+      const original = await this.find(m.inReplyTo, 'id');
+      // The text goes in as the reply's comment, above the quoted original, like a reply typed in Outlook.
+      return msfetch<GraphMsg>(this.address, `/me/messages/${encodeURIComponent(original.id)}/createReply`, {
+        method: 'POST',
+        body: JSON.stringify({
+          message: { toRecipients: recipients(m.to), ccRecipients: recipients(m.cc), bccRecipients: recipients(m.bcc), ...(m.subject ? { subject: m.subject } : {}) },
+          comment: this.withSignature(m.body, m.signed),
+        }),
+      });
+    }
+    return msfetch<GraphMsg>(this.address, '/me/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        subject: m.subject,
+        body: { contentType: 'Text', content: this.withSignature(m.body, m.signed) },
+        toRecipients: recipients(m.to),
+        ccRecipients: recipients(m.cc),
+        bccRecipients: recipients(m.bcc),
+      }),
+    });
+  }
+
+  async draft(m: OutgoingMail) {
+    return (await this.makeDraft(m)).id;
+  }
+
+  /**
+   * Sends via a draft, so the sent message keeps the draft's Message-ID — which is the id handed back (and what
+   * listSent reports), so follow-up tracking matches it however Outlook files the sent copy.
+   */
+  async send(m: OutgoingMail) {
+    const d = await this.makeDraft(m);
+    await msfetch(this.address, `/me/messages/${encodeURIComponent(d.id)}/send`, { method: 'POST' });
+    if (d.internetMessageId) return d.internetMessageId;
+    const sent = await msfetch<GraphMsg>(this.address, `/me/messages/${encodeURIComponent(d.id)}?$select=internetMessageId`).catch(() => null);
+    return sent?.internetMessageId ?? d.id;
+  }
+
+  async listSent(opts: SentQuery): Promise<SentMail[]> {
+    const after = opts.after ?? Date.now() - Math.max(1, opts.sinceDays) * DAY;
+    const p = new URLSearchParams({
+      $filter: `sentDateTime ge ${new Date(after).toISOString()}`,
+      $orderby: 'sentDateTime desc',
+      $top: String(Math.min(100, opts.limit ?? 40)),
+      $select: 'id,conversationId,internetMessageId,toRecipients,ccRecipients,subject,sentDateTime,body',
+    });
+    const r = await msfetch<{ value?: GraphMsg[] }>(this.address, `/me/mailFolders/sentitems/messages?${p}`, { prefer: [TEXT_BODY] });
+    const out: SentMail[] = [];
+    for (const m of r.value ?? []) {
+      const id = m.internetMessageId ?? m.id;
+      if (opts.skip?.(id)) continue;
+      const content = m.body?.content ?? '';
+      out.push({
+        id,
+        threadId: m.conversationId ?? null,
+        rfcMessageId: m.internetMessageId ?? null,
+        to: [whoList(m.toRecipients), whoList(m.ccRecipients)].filter(Boolean).join(', '),
+        subject: m.subject || '(no subject)',
+        date: Date.parse(m.sentDateTime ?? '') || Date.now(),
+        text: (m.body?.contentType?.toLowerCase() === 'html' ? stripHtml(content) : content).slice(0, 6000),
+      });
+    }
+    return out;
+  }
+
+  private deletedItems(): Promise<string | null> {
+    this.deletedFolder ??= msfetch<{ id: string }>(this.address, '/me/mailFolders/deleteditems?$select=id')
+      .then((f) => f.id)
+      .catch(() => {
+        this.deletedFolder = null;
+        return null;
+      });
+    return this.deletedFolder;
+  }
+
+  async hasReply(q: ReplyQuery): Promise<ReplyState> {
+    const rfc = q.rfcMessageId ?? (q.messageId.startsWith('<') ? q.messageId : null);
+    let threadId = q.threadId;
+    if (!threadId) {
+      try {
+        threadId = (await this.find(q.messageId, 'id,conversationId')).conversationId ?? null;
+      } catch (e) {
+        if (isGraphNotFound(e)) return 'missing';
+        throw e;
+      }
+      if (!threadId) return 'missing';
+    }
+    const p = new URLSearchParams({
+      $filter: `conversationId eq ${odataString(threadId)}`,
+      $select: 'id,from,subject,receivedDateTime,internetMessageId,internetMessageHeaders,parentFolderId,isDraft',
+      $top: '50',
+    });
+    const msgs = (await msfetch<{ value?: GraphMsg[] }>(this.address, `/me/messages?${p}`)).value ?? [];
+    const me = this.address.trim().toLowerCase();
+    const isOriginal = (m: GraphMsg) => m.id === q.messageId || (!!rfc && m.internetMessageId === rfc);
+    const original = msgs.find((m) => isOriginal(m) && !m.isDraft);
+    let superseded = false;
+    let bounced = false;
+    for (const m of msgs) {
+      if (isOriginal(m) || m.isDraft) continue;
+      if (!(Date.parse(m.receivedDateTime ?? '') > q.sentAt + 1000)) continue;
+      const hdr = (name: string) => m.internetMessageHeaders?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? '';
+      const get = (name: string) => (name.toLowerCase() === 'from' ? hdr('from') || who(m.from) : name.toLowerCase() === 'subject' ? hdr('subject') || (m.subject ?? '') : hdr(name));
+      if (me && (m.from?.emailAddress?.address ?? '').toLowerCase() === me) {
+        superseded = true;
+        continue;
+      }
+      const kind = classifyIncoming(get);
+      if (kind === 'human') return 'replied';
+      if (kind === 'bounce') bounced = true;
+    }
+    if (!original) return 'missing';
+    const deleted = await this.deletedItems();
+    if (deleted && original.parentFolderId === deleted) return 'missing';
+    if (superseded) return 'superseded';
+    return bounced ? 'bounced' : false;
+  }
+
+  async hasReplies(qs: ReplyQuery[]): Promise<Array<ReplyState | Error>> {
+    const out: Array<ReplyState | Error> = [];
+    for (const q of qs) out.push(await this.hasReply(q).catch((e: unknown) => (e instanceof Error ? e : new Error(String(e)))));
+    return out;
+  }
+}
+
 export function makeMailAccount(cfg: AccountConfig & { profileId: string }): MailAccount {
-  return cfg.type === 'gmail' ? new GmailAccount(cfg) : new ImapAccount(cfg);
+  if (cfg.type === 'gmail') return new GmailAccount(cfg);
+  if (cfg.type === 'outlook') return new OutlookAccount(cfg);
+  return new ImapAccount(cfg);
 }

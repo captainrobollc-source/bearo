@@ -71,7 +71,7 @@ function ConnectionRow({ a, onEdit, now }: { a: AccountInfo; onEdit: () => void;
       </div>
       {state === 'needs_auth' && c?.authUrl ? (
         <Button size="sm" variant="primary" icon={<ExternalLink size={13} />} onClick={() => window.open(c.authUrl!, '_blank', 'noopener')}>
-          Sign in with Google
+          Sign in with {a.type === 'outlook' || a.type === 'outlookcal' ? 'Microsoft' : 'Google'}
         </Button>
       ) : (
         <Chip tone={st.tone}>
@@ -238,6 +238,8 @@ export function ConnectionsView() {
     [profiles, accounts],
   );
   const hasGoogle = accounts.some((a) => a.type === 'gmail' || a.type === 'gcal' || a.type === 'gdrive');
+  const hasMicrosoft = accounts.some((a) => a.type === 'outlook' || a.type === 'outlookcal');
+  const msReady = useDot((s) => !!s.credentials.find((c) => c.key === 'MS_CLIENT_ID')?.set);
   const ebaySet = useDot((s) => ['EBAY_CLIENT_ID', 'EBAY_CLIENT_SECRET'].every((k) => s.credentials.find((c) => c.key === k)?.set));
 
   const yours = (
@@ -250,6 +252,17 @@ export function ConnectionsView() {
         >
           <TriangleAlert size={15} className="shrink-0" />
           <span className="flex-1">Google accounts need a one-time key before they can sign in.</span>
+          <span className="font-medium underline underline-offset-2">Set it up</span>
+        </button>
+      )}
+      {hasMicrosoft && !msReady && (
+        <button
+          type="button"
+          onClick={() => setAdding('microsoft')}
+          className="mb-3 flex w-full items-center gap-2.5 rounded-xl bg-warn/10 px-3.5 py-2.5 text-left text-[13px] text-warn hover:bg-warn/15"
+        >
+          <TriangleAlert size={15} className="shrink-0" />
+          <span className="flex-1">Outlook accounts need a one-time app registration before they can sign in.</span>
           <span className="font-medium underline underline-offset-2">Set it up</span>
         </button>
       )}

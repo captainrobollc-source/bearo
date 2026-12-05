@@ -23,9 +23,19 @@ interface ServerState {
 const servers = new Map<string, ServerState>();
 const safe = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_');
 
-async function resolveEnv(env: Record<string, string> | undefined) {
+/**
+ * What a server program inherits from Bearo besides its own settings: only what Windows/npm need to start a program and
+ * reach the network (the SDK adds PATH, the user folders and the like). Never Bearo's own keys, which live in its
+ * environment too.
+ */
+const PASS_THROUGH = [
+  'PATHEXT', 'COMSPEC', 'TMP', 'WINDIR', 'ProgramData', 'ProgramFiles(x86)', 'CommonProgramFiles', 'NUMBER_OF_PROCESSORS', 'OS',
+  'LANG', 'LC_ALL', 'TZ', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS',
+];
+
+export async function resolveEnv(env: Record<string, string> | undefined) {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) out[k] = v;
+  for (const k of PASS_THROUGH) if (process.env[k] !== undefined) out[k] = process.env[k]!;
   for (const [k, v] of Object.entries(env ?? {})) {
     // A plain setting (NODE_ENV=production, a folder) is not a secret: registering it would blank that word out of
     // every reply. A secret reference, or a plain value under a secret-looking name, is.
@@ -33,6 +43,17 @@ async function resolveEnv(env: Record<string, string> | undefined) {
     out[k] = plain ? v : ((await resolveRef(v)) ?? '');
   }
   return out;
+}
+
+/** Say what went wrong in words a person can act on; keep the original text when it is unfamiliar. */
+function friendlyMcpError(e: unknown, cfg: McpServerConfig) {
+  const m = errMsg(e).replace(/^Streamable HTTP error: Error POSTing to endpoint:\s*/i, '').trim();
+  if (/unauthori[sz]ed|authentication failed|invalid (api )?(key|token)|forbidden|(^|\D)40[13](\D|$)/i.test(m))
+    return `The key or token was refused (${truncate(m, 80)}). Check it in this server’s settings.`;
+  if (cfg.command && /ENOENT|is not recognized|spawn .* ENOENT/i.test(m)) return `Couldn’t start “${cfg.command}”. Is Node.js installed and on PATH?`;
+  if (cfg.command && /Connection closed/i.test(m)) return 'The server program quit as it started — often a missing or wrong key, or a folder that doesn’t exist.';
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|fetch failed/i.test(m)) return `Can’t reach the server (${truncate(m, 80)}).`;
+  return m;
 }
 
 function status(s: ServerState): ConnectorStatus {
@@ -67,14 +88,20 @@ async function connect(cfg: McpServerConfig) {
     unregisterPrefix(`mcp__${safe(cfg.name)}__`);
     const defs: ToolDef[] = tools.map((t) => {
       const name = `mcp__${safe(cfg.name)}__${safe(t.name)}`.slice(0, 64);
-      const readOnly = t.annotations?.readOnlyHint === true;
-      const tier = cfg.toolTiers?.[t.name] ?? (readOnly ? 1 : (cfg.defaultTier ?? 3));
+      // Own keys only: a tool called "constructor" must not pick up Object.prototype's.
+      const listed = cfg.toolTiers && Object.hasOwn(cfg.toolTiers, t.name) ? cfg.toolTiers[t.name] : undefined;
+      const readOnly = t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint !== true;
+      // A catalog server's tools are judged by the catalog's list; one it doesn't list (a newer version's) isn't
+      // trusted just because the server calls it read-only.
+      const tier: 1 | 3 = listed === 1 || listed === 3 ? listed : readOnly && !cfg.catalog ? 1 : cfg.defaultTier === 1 ? 1 : 3;
+      // Some tools (permanent deletes, uploads of local files, anything through Zapier) are asked about every time.
+      const ruleOk = !cfg.alwaysAsk?.some((x) => x === '*' || x === t.name);
       const schema = (t.inputSchema ?? { type: 'object', properties: {} }) as JsonSchema;
       return {
         name,
         group: `mcp:${cfg.name}`,
         tier,
-        whitelistable: true,
+        whitelistable: ruleOk,
         inChat: true,
         description: truncate(`[MCP ${cfg.name}] ${t.description ?? t.name}`, 1000),
         parameters: { type: 'object', properties: schema.properties ?? {}, required: schema.required ?? [] },
@@ -86,10 +113,15 @@ async function connect(cfg: McpServerConfig) {
                 kind: 'mcp',
                 title: `${cfg.name} → ${t.name}`,
                 summary: truncate(t.description ?? '', 160),
-                reason: 'External tool that may change things (no read-only hint).',
+                reason:
+                  listed === 3
+                    ? 'External tool that changes things.'
+                    : cfg.catalog
+                      ? 'External tool the catalog doesn’t list as read-only.'
+                      : 'External tool that may change things (no read-only hint).',
                 payload: { server: cfg.name, tool: t.name, arguments: args },
                 editable: [],
-                whitelistable: true,
+                whitelistable: ruleOk,
                 profileId: ctx.profile,
               })
             : undefined,
@@ -119,7 +151,7 @@ async function connect(cfg: McpServerConfig) {
     log.info(`MCP ${cfg.name}: ${tools.length} tools`);
   } catch (e) {
     st.state = 'error';
-    st.detail = truncate(errMsg(e), 200);
+    st.detail = truncate(friendlyMcpError(e, cfg), 200);
     log.warn(`MCP ${cfg.name} failed`, errMsg(e));
   }
   hub.send({ type: 'connector', connector: status(st) });

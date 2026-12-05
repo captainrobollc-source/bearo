@@ -6,9 +6,10 @@ import { resolveProfileSecret, resolveProfileUsername, secretConfig, secretNames
 import { hostMatches, hostOf, sleep, truncate, uid } from '../core/util.js';
 import { HARD_FLAGS, sensitiveFlags } from '../agent/permissions.js';
 import { register, S, ok, fail, type Args, type Gate, type ToolContext, type ToolDef, type ToolResult } from '../agent/tools.js';
-import { browser, type Session } from '../browser/manager.js';
+import { browser, type FocusInfo, type Session } from '../browser/manager.js';
 import { assertChatPage, attachToChat, chatState, endChat, openChat, PROVIDERS, sendChat, transcript, waitForReply } from '../browser/support-chat.js';
 import { connectors } from '../connectors/registry.js';
+import { isLocalHost } from '../core/net.js';
 import { MAIN_CHAT } from '../store/chats.js';
 import { createNote } from '../store/memory.js';
 import { docs } from '../store/misc.js';
@@ -91,26 +92,36 @@ async function credentialTarget(a: Args, ctx: ToolContext) {
   }
   const host = browser.refHost(s, a.ref);
   const key = grantKey(profile, String(a.secret), host);
-  const onItsSites = !!host && !!cfg.domains?.length && hostMatches(host, cfg.domains);
-  return { s, profile, cfg, host, key, allowed: onItsSites || !!credentialGrants.get(ctx.task.id)?.has(key) };
+  // Only over an encrypted connection: on plain http:// anyone on the network could read what's typed.
+  const protocol = await browser
+    .locator(s, a.ref)
+    .evaluate(() => location.protocol)
+    .catch(() => '');
+  const secure = protocol === 'https:' || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(host);
+  const onItsSites = secure && !!host && !!cfg.domains?.length && hostMatches(host, cfg.domains);
+  return { s, profile, cfg, host, key, secure, allowed: onItsSites || !!credentialGrants.get(ctx.task.id)?.has(key) };
 }
 
-async function settle(s: Session) {
+/** After an action: let the page load and stop changing (for at most `maxMs`) before reading it. */
+async function settle(s: Session, maxMs = 2500) {
   await s.page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => undefined);
-  await sleep(400);
+  await browser.quiet(s, 400, maxMs);
 }
 
 async function pageSummary(s: Session, withText = true): Promise<string> {
   const snap = await browser.snapshot(s);
+  const blocked = SIGN_IN_BLOCKED.test(snap.text)
+    ? '\n\nNOTE: this site refuses to sign in inside Bearo’s browser. Don’t retry or try another way: call browser_sign_in_by_hand so the user signs in once in a normal Chrome window.'
+    : '';
   return `URL: ${snap.url}\nTitle: ${snap.title}\n${snap.scroll}\n\nInteractive elements (use the [ref] number):\n${snap.elements.join('\n') || '(none)'}${
     withText ? `\n\nVisible text:\n${snap.text}` : ''
-  }`;
+  }${blocked}`;
 }
 
 // ─── risk classification for clicks / submits ──────────────────────────────
 
-const MONEY = /\b(pay|payment|purchase|buy|place (your |my )?order|checkout|check out|complete (order|purchase)|subscribe|upgrade|donate|transfer|send money|confirm (payment|purchase|order)|add (a )?(payment|card)|start (free )?trial|book now|reserve now|paypal|venmo|cash ?app|klarna|affirm|afterpay|zelle|apple pay|google pay|shop ?pay)\b/i;
-const DESTRUCTIVE = /\b(delete|remove|erase|trash|empty( the)? (trash|bin|folder|spam|cart)|permanently|wipe|purge|factory reset|cancel (my |this )?(account|subscription|order|membership|plan)|close (my )?account|deactivate|unsubscribe|discard)\b/i;
+const MONEY = /\b(pay|payment|purchase|buy|place (your |my |an? )?(order|bid)|bid now|order now|pre-?order|checkout|check out|complete (order|purchase|booking|reservation)|confirm (booking|reservation)|subscribe|upgrade|donate|transfer|send money|withdraw (funds|money|cash)|confirm (payment|purchase|order)|add (a )?(payment|card)|start (free )?trial|book now|reserve now|rent now|paypal|venmo|cash ?app|klarna|affirm|afterpay|zelle|apple pay|google pay|shop ?pay)\b/i;
+const DESTRUCTIVE = /\b(delete|remove|erase|trash|empty( the)? (trash|bin|folder|spam|cart)|clear (all|history|everything)|permanently|wipe|purge|factory reset|revoke|withdraw|cancel (my |this )?(account|subscription|order|membership|plan|booking|reservation)|close (my )?account|deactivate|unsubscribe|discard)\b/i;
 const TERMS = /\b(i agree|agree( and continue)?|accept( all| terms| and continue)?|consent|i understand)\b/i;
 /** A cookie banner's privacy answers: the whole label, so "Decline offer" or "Reject and send" isn't one. */
 const PRIVACY_CHOICE =
@@ -118,9 +129,12 @@ const PRIVACY_CHOICE =
 /** "OK" / "Yes" that answers a dialog: what the dialog says decides. */
 const DIALOG_ANSWER = /^(ok(ay)?|yes|yes,? (do it|i'?m sure|continue)|continue|proceed|i'?m sure|do it)$/i;
 /** Buttons that only move around, sign in, dismiss something or show more. */
+/** Buttons that only look something up, even in a form with no method (many sites wrap the whole page in one). */
+const LOOKUP = /^(search|(show|see|view) results)$/i;
 const SAFE_NAV =
   /^((sign|log) ?in( with [\w .'-]{1,30})?|continue( with (google|apple|microsoft|facebook|github|linkedin|x|twitter|email|phone|sso|your (school|work|organization) account)| as [\w .@'-]{1,40})?|next|verify|search|go|ok(ay)?|back|close|dismiss|got it|show more|load more|see more|view( all| more)?|details|expand|collapse|menu|skip( for now)?|not now|no,? thanks|maybe later|remind me later|use another account|(show|see|view) results)$/i;
-const SUBMITTY = /\b(submit|send|post|publish|confirm|apply|sign ?up|register|save( changes)?|update|request|file (a )?claim|start (a )?return|report)\b/i;
+const SUBMITTY =
+  /\b(submit|send|post|publish|confirm|apply|sign ?up|register|save( changes)?|update|request|file (a )?claim|start (a )?return|report|turn in|hand in|reply|comment|tweet|retweet|repost|share|invite|enrol+|join|rsvp|book|reserve|bid|mark as (done|complete|completed|finished)|archive|leave( (the )?(group|team|channel|chat|class|course))?|block|reset|follow)\b/i;
 /** Words that still ask even in a form that only loads a page. */
 const SENDS = /\b(submit|send|post|publish|confirm|sign ?up|register|save|request|report|file (a )?claim|start (a )?return)\b/i;
 /** "Apply" / "Show 240 results" / "Done" in a filter or sort panel: it only changes what the page shows. */
@@ -139,19 +153,58 @@ function onSignInPage(url: string): boolean {
   }
 }
 
+/** A "Sign in with…" consent screen: answering it gives another site access to the account. */
+// Only "consent" in the path: Microsoft's whole sign-in runs under /authorize, so the page text decides elsewhere.
+const GRANT_URL = /(^|[/_-])consent([/_?-]|$)/i;
+const GRANT_TEXT = /\b(wants (to )?access|wants (additional )?access|will be able to|is requesting (access|permission)|wants permission|allow .{1,60} to (access|see|view|manage))\b/i;
+
+/** Saying no on a consent screen gives nothing away. */
+const DECLINE = /^(cancel|deny|decline|back|no,? thanks|not now|don'?t allow|use another account)$/i;
+
+async function grantsAccess(s: Session): Promise<boolean> {
+  try {
+    if (GRANT_URL.test(new URL(s.page.url()).pathname)) return true;
+  } catch {
+    /* not a URL */
+  }
+  return GRANT_TEXT.test(await browser.visibleText(s).catch(() => ''));
+}
+
+/** A link that loads another page (not "#", a same-page anchor or javascript:, which work like buttons). */
+function opensPage(href: string | null, current: string): boolean {
+  if (!href) return false;
+  try {
+    const to = new URL(href);
+    if (!/^https?:$/.test(to.protocol)) return false;
+    const here = new URL(current);
+    return !(to.origin === here.origin && to.pathname === here.pathname && to.search === here.search);
+  } catch {
+    return false;
+  }
+}
+
 async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
   const s = await existing(ctx);
   const d = await browser.describe(s, a.ref);
-  const text = d.text || a.intent || '';
+  // What the element says (its visible text and its screen-reader label together). The agent's own description of
+  // the click never stands in for it.
+  const text = d.text;
   const label = text.trim();
   const intent = String(a.intent ?? '').toLowerCase();
+  // A link's address can say what it does when its text doesn't (an icon linking to /account/delete?confirm=1).
+  let hrefPath = '';
+  try {
+    if (d.href) hrefPath = decodeURIComponent(`${new URL(d.href).pathname} ${new URL(d.href).search}`).replace(/[/_?=&-]+/g, ' ');
+  } catch {
+    /* not a URL */
+  }
   let hard = false;
   let reason = '';
   let dialog = '';
   if (MONEY.test(text) || intent === 'purchase' || intent === 'pay') {
     hard = true;
     reason = 'Looks like it spends money or starts a paid commitment.';
-  } else if (DESTRUCTIVE.test(text) || intent === 'delete') {
+  } else if (DESTRUCTIVE.test(text) || DESTRUCTIVE.test(hrefPath) || intent === 'delete') {
     hard = true;
     reason = 'Looks destructive (delete / cancel / remove).';
   } else if ((TERMS.test(text) && !PRIVACY_CHOICE.test(label)) || intent === 'agree') {
@@ -161,7 +214,21 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
     // "OK" on "Permanently delete 120 messages?" is the delete.
     hard = true;
     reason = `Confirms: “${truncate(dialog, 120)}”`;
-  } else if (SAFE_NAV.test(label) || PRIVACY_CHOICE.test(label)) {
+  } else if (
+    (ctx.chatMode === 'ask' || ctx.chatMode === 'readonly') &&
+    !DECLINE.test(label) &&
+    onSignInPage(s.page.url()) &&
+    (await grantsAccess(s))
+  ) {
+    // Ask first and Read-only chats: "Continue" or "Allow" on a "Sign in with…" consent screen hands a site access to
+    // the account, so it isn't the plain sign-in step the rule below lets through.
+    reason = 'Gives a site access to your account.';
+  } else if (
+    PRIVACY_CHOICE.test(label) ||
+    (SAFE_NAV.test(label) && !(d.isSubmit && d.sendsForm && !onSignInPage(s.page.url()) && !(LOOKUP.test(label) && !d.personalForm)))
+  ) {
+    // "Continue" / "Next" only move along when they don't send a form. On a sign-up or checkout form the same word
+    // submits it (and whatever boxes were ticked), so it asks; on a sign-in page it's just the next step of logging in.
     return null;
   } else if (SIGN_IN_ANSWER.test(label) && onSignInPage(s.page.url()) && STAY_SIGNED_IN.test(await browser.visibleText(s))) {
     // Answering "Stay signed in?" on a sign-in page is part of logging in, not sending anything.
@@ -171,13 +238,26 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
     return null;
   } else if (d.isSubmit || SUBMITTY.test(text) || intent === 'submit' || intent === 'send') {
     reason = 'Submits a form or sends something on your behalf.';
+  } else if (!label && !d.href && /^(button|input)$/.test(d.tag) && !/^(navigate|expand|select)$/.test(intent)) {
+    // A button with no words at all (an icon): Bearo can't tell what it does.
+    reason = 'A button with no label: Bearo can’t tell what it does.';
+  } else if (
+    (ctx.chatMode === 'ask' || ctx.chatMode === 'readonly') &&
+    !opensPage(d.href, s.page.url()) &&
+    // ("Cancel" on a sign-in page backs out; elsewhere a lone "Cancel" can cancel an order, so it still asks.)
+    !(onSignInPage(s.page.url()) && (DECLINE.test(label) || !(await grantsAccess(s))))
+  ) {
+    // Ask first and Read-only chats: anything but following a link (a toggle, "Add to cart", "Like", a tab that saves)
+    // might change something, so only plain navigation goes ahead on its own. Picking your account on a sign-in page
+    // is logging in; a screen that gives a site access to your account is not.
+    reason = 'This chat is set to Ask first, and this click may change something (it isn’t just following a link).';
   } else return null;
   const payload: BrowserActionPayload = {
     url: s.page.url(),
     action: 'click',
-    target: `${d.tag}${d.type ? `[${d.type}]` : ''} “${truncate(text, 80)}”`,
-    reason: a.why ?? reason,
-    screenshot: await browser.screenshot(s, 45).catch(() => null),
+    target: `${d.tag}${d.type ? `[${d.type}]` : ''} “${truncate(text || a.intent || 'no label', 80)}”`,
+    reason: a.why ? `${reason} (Bearo: ${truncate(String(a.why), 120)})` : reason,
+    screenshot: await browser.screenshotForModel(s, 45).catch(() => null),
   };
   return {
     kind: 'browser_action',
@@ -222,6 +302,31 @@ const browserOpen: ToolDef = {
     "Open a URL in the profile's persistent Chrome (real logins/cookies). Returns the page's interactive elements with [ref] numbers and visible text. Reuses the task's tab.",
   parameters: S.obj({ url: S.str('URL'), ...sessionArg }, ['url']),
   title: (a) => `Opened ${hostOf(String(a.url).includes('://') ? a.url : `https://${a.url}`) || a.url}`,
+  // An address on this computer or the home network (router, printer, a local app) opens with the profile's logins,
+  // so it asks first; public sites open freely.
+  async gate(a, ctx): Promise<Gate | null> {
+    const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(String(a.url)) ? String(a.url) : `https://${a.url}`;
+    let host: string;
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      return null; // goto explains a bad address
+    }
+    if (!(await isLocalHost(host))) return null;
+    const reason = 'This address is on this computer or your local network (a router, printer or local app). Bearo’s browser is signed in to your accounts, so it asks first.';
+    const payload: BrowserActionPayload = { url, action: 'open', target: host, reason, screenshot: null };
+    return {
+      kind: 'browser_action',
+      title: `Open ${host} (local network)`,
+      summary: url,
+      reason,
+      payload: payload as unknown as Record<string, unknown>,
+      editable: [],
+      whitelistable: true,
+      profileId: ctx.profile,
+      args: { ...a, url },
+    };
+  },
   async run(a, ctx) {
     const s = await session(ctx);
     await browser.goto(s, a.url);
@@ -294,15 +399,19 @@ const browserType: ToolDef = {
         target: `${d.tag} “${d.text}”`,
         reason: flags.join(', ') || 'submit',
         text: a.text,
-        screenshot: await browser.screenshot(s, 45).catch(() => null),
+        screenshot: await browser.screenshotForModel(s, 45).catch(() => null),
       },
       editable: ['text'],
       whitelistable: flags.length === 0,
       profileId: s.profileId || ctx.profile,
+      // Typed only into the field and site that were approved (see stillApproved).
+      args: { ...a, expect: { text: norm(d.text), host: hostOf(s.page.url()), session: s.id } },
     };
   },
   async run(a, ctx) {
     const s = await existing(ctx);
+    const changed = await stillApproved(s, a);
+    if (changed) return fail(changed);
     const loc = browser.locator(s, a.ref);
     const editable = await loc.evaluate((el) => (el as HTMLElement).isContentEditable).catch(() => false);
     if (editable) {
@@ -335,53 +444,114 @@ const browserSelect: ToolDef = {
   },
 };
 
+/**
+ * What pressing `key` with this focus could send, submit or press (hard: spends, deletes or agrees, so no rule may
+ * pre-approve it), or null when it can't do any of that.
+ */
+async function pressRisk(s: Session, key: string, f: FocusInfo, ctx: ToolContext): Promise<{ what: string; hard: boolean } | null> {
+  // Enter (with any modifier: Ctrl+Enter sends mail in Gmail and Outlook) and Space can send, submit or press
+  // whatever has focus. Every other key just moves around or types.
+  const parts = key.split('+');
+  const main = parts.pop() ?? '';
+  const modified = parts.length > 0;
+  const enter = isEnter(main);
+  const space = main === ' ' || /^(space|spacebar)$/i.test(main);
+  if (!enter && !space) return null;
+  if (f.kind === 'none' || f.kind === 'toggle') return null;
+  if (space && f.kind === 'text') return null;
+  // Enter in a search box or a form that only loads a page looks something up.
+  if (enter && !modified && f.kind === 'text' && (f.getForm || (await browser.focusedIsSearch(s)))) return null;
+  if (f.kind === 'button') {
+    // Enter or Space on a button clicks it, so the click rules decide: "Close" goes ahead, "Place order" asks.
+    const ref = await browser.focusRef(s);
+    const g = ref ? await clickGate({ ref }, ctx).catch(() => undefined) : undefined;
+    if (g === null) return null;
+    return { what: `press “${f.label || 'the focused button'}”`, hard: g ? !g.whitelistable : false };
+  }
+  return { what: f.kind === 'frame' ? 'press a key in an embedded frame' : 'send or submit', hard: false };
+}
+// Playwright also presses Enter for "\n" and "\r".
+const isEnter = (key: string) => /^(enter|numpadenter|return|\n|\r)$/i.test(key.split('+').pop() ?? '');
+const isEnterOrSpace = (key: string) => isEnter(key) || /^(space|spacebar| )$/i.test(key.split('+').pop() ?? '');
+const MAX_KEYS_TEXT = 200;
+
 const browserPress: ToolDef = {
   name: 'browser_press',
   group: 'browser',
   tier: 1,
   inChat: false,
   description:
-    'Press a key on the focused element (e.g. "Escape", "Tab", "ArrowDown", "Enter", "Control+Enter"). Enter or Space that could submit, send or press a button is treated like a click on it.',
-  parameters: S.obj({ key: S.str('Key name') }, ['key']),
-  title: (a) => `Pressed ${a.key}`,
+    'Press keys. key: one key or chord on the focused element ("Escape", "Tab", "ArrowDown", "Enter", "Control+Enter"). text: characters to type as key presses first, for games and pages that listen to the keyboard instead of a text field (a word-game guess is text "crane" with key "Enter", in one call). Returns the page after Enter or typed text. Enter or Space that could submit, send or press a button is treated like a click on it.',
+  parameters: S.obj({ text: S.str('Characters to type, one key press each, before key'), key: S.str('Key or chord to press, after text') }),
+  title: (a) => (a.text ? `Typed “${truncate(String(a.text), 30)}”${a.key ? ` + ${a.key}` : ''}` : `Pressed ${a.key}`),
   async gate(a, ctx) {
-    // Enter (with any modifier: Ctrl+Enter sends mail in Gmail and Outlook) and Space can send, submit or press
-    // whatever has focus. Every other key just moves around or types.
-    const parts = String(a.key ?? '').split('+');
-    const main = parts.pop() ?? '';
-    const modified = parts.length > 0;
-    const enter = /^(enter|numpadenter|return)$/i.test(main);
-    const space = main === ' ' || /^(space|spacebar)$/i.test(main);
-    if (!enter && !space) return null;
+    const text = String(a.text ?? '');
+    const key = String(a.key ?? '');
+    if (!text && !key) throw new Error('Give text to type, a key to press, or both.');
+    if (/[\r\n\t]/.test(text)) throw new Error("text can't hold Enter or Tab: pass that as key.");
+    if (text.length > MAX_KEYS_TEXT) throw new Error(`text is for short key sequences (up to ${MAX_KEYS_TEXT} characters). To fill a field, use browser_type.`);
+    if (!text && !isEnterOrSpace(key)) return null;
     const s = await existing(ctx);
     const f = await browser.focusInfo(s);
-    if (f.kind === 'none' || f.kind === 'toggle') return null;
-    if (space && f.kind === 'text') return null;
-    // Enter in a search box or a form that only loads a page looks something up.
-    if (enter && !modified && f.kind === 'text' && (f.getForm || (await browser.focusedIsSearch(s)))) return null;
-    const what = f.kind === 'button' ? `press “${f.label || 'the focused button'}”` : f.kind === 'frame' ? 'press a key in an embedded frame' : 'send or submit';
+    if (text && f.password) throw new Error('Refusing to type into a password field. Use browser_fill_credential.');
+    const flags = sensitiveFlags(text).filter((x) => HARD_FLAGS.test(x));
+    // A space typed while a button has focus presses it, just like the Space key.
+    const spaceRisk = text.includes(' ') ? await pressRisk(s, ' ', f, ctx) : null;
+    const keyRisk = key ? await pressRisk(s, key, f, ctx) : null;
+    const risk = spaceRisk ?? keyRisk;
+    if (!flags.length && !risk) return null;
+    const steps = [text && `type “${truncate(text, 60)}”`, key && `press ${key}`].filter(Boolean).join(', then ');
     return {
       kind: 'browser_action',
-      title: `${f.kind === 'button' ? `Press “${truncate(f.label || 'button', 40)}”` : 'Send or submit'} on ${hostOf(s.page.url())}`,
-      summary: `Press ${a.key}${f.label ? ` on “${truncate(f.label, 60)}”` : ''}`,
-      reason: `Pressing ${a.key} here could ${what} on your behalf.`,
+      title: flags.length
+        ? `Enter sensitive data on ${hostOf(s.page.url())}`
+        : `${f.kind === 'button' ? `Press “${truncate(f.label || 'button', 40)}”` : 'Send or submit'} on ${hostOf(s.page.url())}`,
+      summary: `${steps.charAt(0).toUpperCase()}${steps.slice(1)}${f.label ? ` on “${truncate(f.label, 60)}”` : ''}`,
+      reason: flags.length ? `Contains ${flags.join(', ')}.` : `${spaceRisk ? 'Typing a space' : `Pressing ${key}`} here could ${risk!.what} on your behalf.`,
       payload: {
         url: s.page.url(),
-        action: `press ${a.key}`,
-        target: f.label || (f.kind === 'frame' ? 'embedded frame' : 'focused field'),
-        reason: 'submit',
-        screenshot: await browser.screenshot(s, 45).catch(() => null),
+        action: steps,
+        target: f.label || (f.kind === 'frame' ? 'embedded frame' : f.kind === 'none' ? 'the page' : 'focused field'),
+        reason: flags.join(', ') || 'submit',
+        ...(text ? { text } : {}),
+        screenshot: await browser.screenshotForModel(s, 45).catch(() => null),
       },
       editable: [],
-      whitelistable: true,
+      whitelistable: flags.length === 0 && !spaceRisk?.hard && !keyRisk?.hard,
       profileId: s.profileId || ctx.profile,
+      // What was approved: run() checks the focus and site are still these before pressing anything.
+      args: { ...a, expect: { kind: f.kind, label: f.label, host: hostOf(s.page.url()), session: s.id } },
     };
   },
   async run(a, ctx) {
     const s = await existing(ctx);
-    await s.page.keyboard.press(a.key);
-    await settle(s);
-    return ok('Pressed.');
+    const text = String(a.text ?? '').slice(0, MAX_KEYS_TEXT);
+    const key = String(a.key ?? '');
+    const e = a.expect as { kind: string; label: string; host: string; session: string } | undefined;
+    if (e) {
+      if (s.id !== e.session || hostOf(s.page.url()) !== e.host) return fail("The page changed after you approved this, so nothing was pressed. Look at the page again.");
+      const now = await browser.focusInfo(s);
+      if (now.kind !== e.kind || now.label !== e.label)
+        return fail(`The focus moved after you approved this (it's now on ${now.label ? `“${truncate(now.label, 60)}”` : `a ${now.kind}`}), so nothing was pressed. Look at the page again.`);
+    }
+    if (text) {
+      const before = key ? await browser.focusInfo(s) : null;
+      await s.page.keyboard.type(text, { delay: 40 });
+      if (before) {
+        // Typing can move focus (a site's keyboard shortcut): the key must not land somewhere nobody checked.
+        const after = await browser.focusInfo(s);
+        if ((after.kind !== before.kind || after.label !== before.label) && (await pressRisk(s, key, after, ctx))) {
+          await settle(s);
+          return ok(
+            `Typed “${text}”, but didn't press ${key}: typing moved the focus to ${after.label ? `“${after.label}”` : `a ${after.kind}`}. Check the page, then press it on its own if you still mean to.\n\n${await pageSummary(s)}`,
+          );
+        }
+      }
+    }
+    if (key) await s.page.keyboard.press(key);
+    // A game revealing its tiles or a page answering a search takes a moment: wait for it before reading.
+    await settle(s, text || isEnter(key) ? 4000 : 2500);
+    return ok(text || isEnter(key) ? await pageSummary(s) : 'Pressed.');
   },
 };
 
@@ -458,7 +628,7 @@ const browserScreenshot: ToolDef = {
   title: () => 'Looked at the page',
   async run(_a, ctx): Promise<ToolResult> {
     const s = await existing(ctx);
-    const data = await browser.screenshot(s, 65);
+    const data = await browser.screenshotForModel(s, 65);
     return { content: [{ type: 'text', text: `Screenshot of ${s.page.url()}` }, { type: 'image', mime: 'image/jpeg', data }], summary: hostOf(s.page.url()) };
   },
 };
@@ -510,8 +680,8 @@ const browserFillCredential: ToolDef = {
       summary: t.cfg.domains?.length
         ? `Saved for ${t.cfg.domains.join(', ')}. Approving covers the username and password here for this task. To skip this next time, add ${t.host} to the login’s sites under Connections → Saved logins.`
         : 'No sites are set for this login. Approving covers the username and password here for this task.',
-      reason: 'Enters a stored credential on a site it is not bound to.',
-      payload: { url: t.s.page.url(), action: 'fill_credential', target: a.secret, reason: `Host ${where}`, screenshot: await browser.screenshot(t.s, 45).catch(() => null) },
+      reason: t.secure ? 'Enters a stored credential on a site it is not bound to.' : 'Enters a stored credential on a page that isn’t encrypted (http://), where it could be read on the network.',
+      payload: { url: t.s.page.url(), action: 'fill_credential', target: a.secret, reason: `Host ${where}`, screenshot: await browser.screenshotForModel(t.s, 45).catch(() => null) },
       editable: [],
       whitelistable: false,
       profileId: t.profile,
@@ -545,7 +715,10 @@ const browserFillCredential: ToolDef = {
     }
     const value = await resolveProfileSecret(t.profile, a.secret);
     if (!value) return fail(`Secret "${a.secret}" could not be resolved (keychain/1Password locked or missing).`);
-    await browser.locator(t.s, a.ref).fill(value, { timeout: 10_000 });
+    const loc = browser.locator(t.s, a.ref);
+    await loc.fill(value, { timeout: 10_000 });
+    // Marked, so snapshots and screenshots keep it hidden even if a "show password" toggle reveals it.
+    await loc.evaluate((el) => el.setAttribute('data-bearo-cred', '1')).catch(() => undefined);
     return ok(`Filled ${a.secret} (value hidden).`, 'Filled (hidden)');
   },
 };
@@ -555,9 +728,11 @@ const browserUpload: ToolDef = {
   group: 'browser',
   tier: 3,
   inChat: true,
-  description: 'Upload a stored document (by document id) into a file input / upload button. Requires approval unless a rule allows that site.',
+  description: 'Upload a stored document (by document id) into a file input / upload button. Always needs the user’s approval.',
   parameters: S.obj({ ref: S.str('File input or upload button ref'), document_id: S.str('Document id') }, ['ref', 'document_id']),
   title: () => 'Upload a document',
+  // Sharing one of your documents with a website is always your call.
+  whitelistable: false,
   async gate(a, ctx) {
     const d = docs.get(a.document_id);
     if (!d || !ctx.profiles.includes(d.profileId)) throw new Error('No such document in scope.');
@@ -567,14 +742,18 @@ const browserUpload: ToolDef = {
       title: `Upload “${d.name}” to ${hostOf(s.page.url())}`,
       summary: d.summary ? truncate(d.summary, 160) : d.name,
       reason: 'Shares one of your documents with a website.',
-      payload: { url: s.page.url(), action: 'upload', target: d.name, documentId: d.id, reason: d.docType ?? 'document', screenshot: await browser.screenshot(s, 45).catch(() => null) },
+      payload: { url: s.page.url(), action: 'upload', target: d.name, documentId: d.id, reason: d.docType ?? 'document', screenshot: await browser.screenshotForModel(s, 45).catch(() => null) },
       editable: [],
-      whitelistable: true,
+      whitelistable: false,
       profileId: d.profileId,
+      // Uploaded only to the site and button that were approved.
+      args: { ...a, expect: { text: norm((await browser.describe(s, a.ref).catch(() => null))?.text), host: hostOf(s.page.url()), session: s.id } },
     };
   },
   async run(a, ctx) {
     const s = await existing(ctx);
+    const changed = await stillApproved(s, a);
+    if (changed) return fail(changed);
     const d = docs.get(a.document_id)!;
     if (!fs.existsSync(d.path)) return fail('The stored file is missing.');
     const loc = browser.locator(s, a.ref);
@@ -609,6 +788,45 @@ const browserTakeover: ToolDef = {
       profileId: s.profileId,
     });
     return { content: 'Waiting for the user.', summary: truncate(a.reason, 60), control: { type: 'wait_takeover', sessionId: s.id, reason: a.reason } };
+  },
+};
+
+/** Google's refusal to sign in inside an automated browser. */
+export const SIGN_IN_BLOCKED = /couldn.?t sign you in[\s\S]{0,300}(browser or app may not be secure|try using a different browser)/i;
+
+const browserSignInByHand: ToolDef = {
+  name: 'browser_sign_in_by_hand',
+  group: 'browser',
+  tier: 1,
+  inChat: true,
+  description:
+    'When a site refuses to sign in inside Bearo’s browser (Google: "Couldn’t sign you in. This browser or app may not be secure"), open the profile’s browser as an ordinary Chrome window Bearo doesn’t control, so the user signs in there themselves. The sign-in then carries over to Bearo’s browser once they close the window. Bearo’s own tab for the profile closes meanwhile. Never try to get past such a block any other way.',
+  parameters: S.obj(
+    { url: S.str('Where the user should sign in (default https://accounts.google.com/)'), reason: S.str('One line for the user, e.g. "Google blocks sign-in in my browser"') },
+    [],
+  ),
+  title: () => 'Opened Chrome for you to sign in',
+  async run(a, ctx) {
+    const url = String(a.url || 'https://accounts.google.com/');
+    const profile = ctx.profile;
+    try {
+      await browser.openByHand(profile, url, (taskId) => taskId !== ctx.task.id && isRunningNow(taskId));
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e), 'Couldn’t open Chrome');
+    }
+    ctx.task.browserSessionId = null;
+    const where = hostOf(url) || url;
+    const ask = `${a.reason ? `${String(a.reason).replace(/[.\s]+$/, '')}. ` : ''}I opened a normal Chrome window for your ${profileName(profile)} profile at ${where}. Sign in there yourself, then close that window and tell me when you’re done.`;
+    hub.notice({ level: 'urgent', title: `Sign in to ${where} (${profileName(profile)})`, body: 'A Chrome window is open for you. Close it when you’re signed in.', taskId: ctx.task.id, profileId: profile });
+    if (ctx.task.foreground) {
+      return ok(
+        `A normal Chrome window is open on ${where} for the user. Your browser tab for this profile is closed until they close that window. Now tell the user, in your reply, exactly this and stop: "${ask}" When they say they are done, open the page again with browser_open.`,
+        'Waiting for you to sign in',
+      );
+    }
+    const { addMessage } = await import('../store/messages.js');
+    const msg = addMessage({ role: 'assistant', text: ask, profileIds: ctx.task.profileIds, taskId: ctx.task.id, source: ctx.task.replyChannel === 'telegram' ? 'telegram' : 'task', chatId: ctx.task.chatId });
+    return { content: 'Asked the user to sign in; waiting for them.', summary: 'Waiting for you to sign in', control: { type: 'wait_human', question: ask, messageId: msg.id } };
   },
 };
 
@@ -661,6 +879,7 @@ function supportGate(a: Args, ctx: ToolContext, attachment?: { documentId: strin
   const payload: SupportChatPayload & { intent: string | null } = {
     site: st.site,
     url: st.url,
+    chatHost: st.chatHost,
     message: attachment ? `[Attach file: ${attachment.name}]` : String(a.message ?? ''),
     flags: [...flags],
     attachment: attachment ?? null,
@@ -671,7 +890,9 @@ function supportGate(a: Args, ctx: ToolContext, attachment?: { documentId: strin
     kind: 'support_chat',
     title: attachment ? `Share “${attachment.name}” with ${st.site} support` : `Message ${st.site} support`,
     summary: truncate(payload.message, 160),
-    reason: hard.length ? `Contains ${hard.join(', ')} — always needs your OK.` : 'Speaks for you in a live support chat.',
+    reason:
+      (hard.length ? `Contains ${hard.join(', ')} — always needs your OK.` : 'Speaks for you in a live support chat.') +
+      (st.chatHost && st.chatHost !== st.site ? ` The chat box is served by ${st.chatHost}.` : ''),
     payload: payload as unknown as Record<string, unknown>,
     editable: attachment ? [] : ['message'],
     whitelistable: hard.length === 0,
@@ -836,6 +1057,7 @@ register(
   browserFillCredential,
   browserUpload,
   browserTakeover,
+  browserSignInByHand,
   browserClose,
   supportOpen,
   supportSend,

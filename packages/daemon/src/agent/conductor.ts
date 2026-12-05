@@ -1,4 +1,4 @@
-import type { AttachmentRef, Chat, ChatMessage, ChatRequest, RewindResult } from '@dot/shared';
+import type { AttachmentRef, Chat, ChatMessage, ChatMode, ChatRequest, RewindResult } from '@dot/shared';
 import { config, mentionedProfiles, profileName } from '../core/config.js';
 import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
@@ -89,6 +89,8 @@ export async function handleUserMessage(req: {
   chatId?: string | null;
   /** Start a new sub-chat with this message. */
   newChat?: boolean;
+  /** With newChat: its permission mode. */
+  mode?: ChatMode;
 }): Promise<{ message: ChatMessage; chat: Chat }> {
   const text = req.text.trim();
   if (req.chatId && !req.newChat && !chats.exists(req.chatId)) throw Object.assign(new Error('That chat was deleted.'), { status: 404 });
@@ -110,7 +112,7 @@ export async function handleUserMessage(req: {
   if (req.chatId && !req.newChat && !chats.exists(req.chatId)) throw Object.assign(new Error('That chat was deleted.'), { status: 404 });
   const profileIds = [...scope];
 
-  const chatId = req.newChat ? chats.create().id : req.chatId || MAIN_CHAT;
+  const chatId = req.newChat ? chats.create(undefined, req.mode ?? 'normal').id : req.chatId || MAIN_CHAT;
   const userMsg = addMessage({
     role: 'user',
     text,
@@ -122,7 +124,8 @@ export async function handleUserMessage(req: {
   const chat = nameChat(chatId, text || atts.map((a) => a.name).join(', '));
 
   const history = historyFor(chatId, profileIds, userMsg.id);
-  const content = `${text || '(sent attachments)'}${describeAttachments(atts)}`;
+  // The stored (redacted) text: a saved secret typed into chat never reaches the model.
+  const content = `${userMsg.text || '(sent attachments)'}${describeAttachments(atts)}`;
   const task = createTask({
     title: text || atts.map((a) => a.name).join(', ') || 'Chat',
     goal: content,

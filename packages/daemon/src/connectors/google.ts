@@ -16,6 +16,11 @@ export const GOOGLE_SCOPES = [
 /** Asked for only by a Google Drive connection's own sign-in: read any file, write only files Bearo creates. */
 export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.readonly', 'https://www.googleapis.com/auth/drive.file'];
 
+/** Also asked for by the Drive sign-in: changing existing Sheets and Docs (each change still needs the user's approval). */
+export const SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
+export const DOCS_SCOPE = 'https://www.googleapis.com/auth/documents';
+export const EDIT_SCOPES = [SHEETS_SCOPE, DOCS_SCOPE];
+
 export const isGoogleType = (t: string) => t === 'gmail' || t === 'gcal' || t === 'gdrive';
 
 interface StoredToken {
@@ -46,6 +51,7 @@ export function buildConsentUrl(accountId: string, nonce: string): string {
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   const state = randomBytes(16).toString('base64url');
+  for (const [k, v] of pending) if (Date.now() - v.at > 15 * 60_000 || pending.size > 50) pending.delete(k);
   pending.set(state, { accountId, verifier, email: acct.email ?? '', at: Date.now() });
   const p = new URLSearchParams({
     client_id: env.googleClientId,
@@ -70,7 +76,16 @@ export function buildConsentUrl(accountId: string, nonce: string): string {
  * buildConsentUrl) makes Google fold earlier grants into the new token, so signing in for one never drops the other.
  */
 function scopesFor(type: string): string[] {
-  return type === 'gdrive' ? ['openid', 'email', ...DRIVE_SCOPES] : GOOGLE_SCOPES;
+  return type === 'gdrive' ? ['openid', 'email', ...DRIVE_SCOPES, ...EDIT_SCOPES] : GOOGLE_SCOPES;
+}
+
+/**
+ * Is the stored sign-in for this address missing a permission this connection needs? (A Drive-only sign-in doesn't
+ * cover Gmail.) A token saved before Bearo recorded scopes says nothing, and counts as fine.
+ */
+export async function missingScope(email: string, needed: string): Promise<boolean> {
+  const scopes = await grantedScopes(email);
+  return scopes.length > 0 && !scopes.includes(needed);
 }
 
 /** Scopes the stored sign-in for this address actually has. */
@@ -188,7 +203,8 @@ export class GoogleAuthError extends Error {
 /** Authenticated fetch that hands back the raw response (downloads, exports, uploads). */
 export async function gfetchRaw(email: string, url: string, init: RequestInit = {}): Promise<Response> {
   const token = await accessToken(email);
-  const res = await fetch(url, { ...init, headers: { authorization: `Bearer ${token}`, ...(init.headers ?? {}) } });
+  // Its own time limit (downloads and uploads get longer), so a stalled connection can't hang a task forever.
+  const res = await fetch(url, { signal: AbortSignal.timeout(180_000), ...init, headers: { authorization: `Bearer ${token}`, ...(init.headers ?? {}) } });
   if (res.status === 401) throw new GoogleAuthError(`Google rejected the token for ${email}; reconnect it in Connections.`);
   if (!res.ok) throw new Error(friendlyGoogleError(res.status, (await res.text()).slice(0, 600)));
   return res;
@@ -196,10 +212,18 @@ export async function gfetchRaw(email: string, url: string, init: RequestInit = 
 
 /** Google's API errors, in words a person can act on. */
 export function friendlyGoogleError(status: number, body: string): string {
-  const api = body.match(/(Gmail|Calendar|Drive|Google Drive) API has not been used|accessNotConfigured|SERVICE_DISABLED/i);
+  const api = body.match(/(Gmail|Calendar|Drive|Google Drive|Google Sheets|Google Docs) API has not been used|accessNotConfigured|SERVICE_DISABLED/i);
   if (api) {
-    const which = /drive/i.test(body) ? 'Google Drive API' : /calendar/i.test(body) ? 'Calendar API' : /gmail/i.test(body) ? 'Gmail API' : 'API';
-    const lib = which === 'Google Drive API' ? 'drive.googleapis.com' : which === 'Calendar API' ? 'calendar-json.googleapis.com' : 'gmail.googleapis.com';
+    // The error names the service it is about; the API names are a fallback.
+    const SERVICES: Array<[string, string, RegExp]> = [
+      ['sheets.googleapis.com', 'Google Sheets API', /sheets/i],
+      ['docs.googleapis.com', 'Google Docs API', /google docs/i],
+      ['drive.googleapis.com', 'Google Drive API', /drive/i],
+      ['calendar-json.googleapis.com', 'Calendar API', /calendar/i],
+      ['gmail.googleapis.com', 'Gmail API', /gmail/i],
+    ];
+    const hit = SERVICES.find(([host]) => body.includes(host)) ?? SERVICES.find(([, , re]) => re.test(body));
+    const [lib, which] = hit ?? ['gmail.googleapis.com', 'API'];
     return `Turn on the ${which} in your Google Cloud project (console.cloud.google.com/apis/library/${lib}), wait a minute, then check again.`;
   }
   if (status === 403 && /insufficient|scope/i.test(body)) return 'Google didn’t grant that permission — sign in with Google again from Connections and allow everything Bearo asks for.';
@@ -211,6 +235,7 @@ export function friendlyGoogleError(status: number, body: string): string {
 export async function gfetch<T>(email: string, url: string, init: RequestInit = {}): Promise<T> {
   const token = await accessToken(email);
   const res = await fetch(url, {
+    signal: AbortSignal.timeout(60_000),
     ...init,
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(init.headers ?? {}) },
   });

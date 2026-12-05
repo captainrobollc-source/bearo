@@ -24,6 +24,7 @@ export function computeStatus(): DaemonStatus {
     pendingApprovals: pending,
     waitingOnHuman,
     takeoverActive,
+    signingInByHand: browser.openByHandProfiles(),
     foregroundBusy: runner.foregroundBusy(),
     llm: llm.current(),
     nextHeartbeatAt: heartbeat.nextAt,

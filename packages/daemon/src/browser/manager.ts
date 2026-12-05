@@ -1,3 +1,5 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, type BrowserContext, type CDPSession, type Frame, type Page } from 'playwright-core';
 import type { BrowserInputEvent, BrowserSession } from '@dot/shared';
@@ -5,7 +7,7 @@ import { config, env, expandHome, getProfile, paths } from '../core/config.js';
 import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
-import { AbortError, hostOf, now, uid } from '../core/util.js';
+import { AbortError, hostOf, now, sleep, uid } from '../core/util.js';
 
 const log = logger('browser');
 
@@ -26,6 +28,8 @@ export interface Session {
   frames: Frame[];
   /** A plugin-test tab in a throwaway offline browser: never shown, listed or handed to real tasks. */
   sandbox?: boolean;
+  /** Tabs that opened the pop-up this session now shows, newest last: it goes back to them when the pop-up closes. */
+  openers?: Page[];
 }
 
 const OFFSCREEN = { left: -12000, top: -12000 };
@@ -38,6 +42,52 @@ const VK: Record<string, number> = {
 };
 
 export type PingHandler = (page: Page) => void;
+
+/** What has keyboard focus: decides whether Enter or Space could send or press something. */
+export interface FocusInfo {
+  kind: 'text' | 'button' | 'frame' | 'toggle' | 'none';
+  inForm: boolean;
+  getForm: boolean;
+  label: string;
+  password: boolean;
+}
+
+/** An address that reaches Bearo's own server: a loopback host on its port, however it's spelled. */
+export function isControlCenter(u: URL): boolean {
+  const port = Number(u.port || (u.protocol === 'https:' ? 443 : u.protocol === 'http:' ? 80 : 0));
+  if (port !== env.port) return false;
+  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    /^127\.\d+\.\d+\.\d+$/.test(h) ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h === '::' ||
+    /^::ffff:(127\.|7f)/.test(h) ||
+    /^0:0:0:0:0:(0|ffff):/.test(h)
+  );
+}
+
+/** The browser Bearo's Chrome runs on (the configured one, else the installed Chrome or Edge), or null. */
+export function chromeExecutable(): string | null {
+  if (config.browser.executablePath) return fs.existsSync(config.browser.executablePath) ? config.browser.executablePath : null;
+  const ch = config.browser.channel;
+  if (ch === 'chromium') {
+    const p = chromium.executablePath();
+    return p && fs.existsSync(p) ? p : null;
+  }
+  const win = ch === 'msedge' ? ['Microsoft', 'Edge', 'Application', 'msedge.exe'] : ['Google', 'Chrome', 'Application', 'chrome.exe'];
+  const candidates =
+    process.platform === 'win32'
+      ? [process.env.LOCALAPPDATA, process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)']].filter((d): d is string => !!d).map((d) => path.join(d, ...win))
+      : process.platform === 'darwin'
+        ? [ch === 'msedge' ? '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
+        : ch === 'msedge'
+          ? ['/opt/microsoft/msedge/msedge', '/usr/bin/microsoft-edge']
+          : ['/opt/google/chrome/chrome', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'];
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
+}
 
 class BrowserManager {
   private contexts = new Map<string, Promise<BrowserContext>>();
@@ -64,7 +114,75 @@ class BrowserManager {
     return p;
   }
 
+  // ─── signing in by hand ──────────────────────────────────────────────────
+
+  /** Profiles open in a plain Chrome window the user is signing in with (one Chrome per profile folder at a time). */
+  private byHand = new Map<string, ChildProcess | null>();
+
+  openByHandProfiles(): string[] {
+    return [...this.byHand.keys()];
+  }
+
+  /**
+   * Open the profile's own Chrome folder in an ordinary Chrome window that Bearo doesn't drive, so the user can sign
+   * in where a site refuses automated browsers (Google: "This browser or app may not be secure"). Nothing is hidden
+   * from the site: it simply isn't automated. Bearo's Chrome for the profile closes first (a folder can't be open
+   * twice), and can't start again until the user closes the window; the sign-in then carries over.
+   * `inUse(taskId)`: a task still working in the profile's browser, which this would interrupt.
+   */
+  async openByHand(profileId: string, url: string, inUse: (taskId: string) => boolean = () => false): Promise<void> {
+    if (!getProfile(profileId)) throw new Error(`Unknown profile "${profileId}".`);
+    if (this.byHand.has(profileId)) throw new Error('A Chrome window for this profile is already open. Sign in there, then close it.');
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      throw new Error(`Not a web address: ${url}`);
+    }
+    if (!/^https?:$/.test(u.protocol) || isControlCenter(u)) throw new Error('Only ordinary web pages can be opened this way.');
+    const busy = [...this.sessions.values()].find((s) => s.profileId === profileId && !s.sandbox && s.taskId && inUse(s.taskId));
+    if (busy) throw new Error(`Bearo is using this profile's browser for another task right now (${hostOf(busy.page.url()) || 'a tab'}). Let it finish or stop it, then try again.`);
+    const exe = chromeExecutable();
+    if (!exe) throw new Error('Couldn’t find Chrome on this computer. Set browser.executablePath in the config.');
+    // Held from here on, so no task starts Bearo's Chrome on the folder while it closes.
+    this.byHand.set(profileId, null);
+    let child: ChildProcess;
+    try {
+      const running = this.contexts.get(profileId);
+      if (running) {
+        this.contexts.delete(profileId);
+        log.info(`closing Chrome for ${profileId} so it can be opened by hand`);
+        await running.then((c) => c.close()).catch(() => undefined);
+      }
+      const dir = this.userDataDir(profileId);
+      child = spawn(exe, [`--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--disable-background-mode', '--new-window', u.href], {
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+    } catch (e) {
+      this.byHand.delete(profileId);
+      throw e;
+    }
+    this.byHand.set(profileId, child);
+    const done = (why: string) => {
+      if (this.byHand.get(profileId) !== child) return;
+      this.byHand.delete(profileId);
+      log.info(`hand sign-in window for ${profileId} ${why}`);
+      hub.notice({ level: 'info', title: 'Chrome window closed', body: 'Bearo can use this profile’s browser again, with whatever you signed in to.', profileId });
+      hub.emit('status.dirty');
+    };
+    child.once('exit', () => done('closed'));
+    child.once('error', (e) => {
+      log.warn(`couldn't open Chrome by hand for ${profileId}`, e);
+      done('failed');
+    });
+    hub.emit('status.dirty');
+    log.info(`opened ${u.host} in a plain Chrome window for ${profileId}`);
+  }
+
   private async launch(profileId: string): Promise<BrowserContext> {
+    if (this.byHand.has(profileId))
+      throw new Error('This profile’s Chrome is open in a window you’re signing in with. Close that window (when you’re done signing in), then try again.');
     const { width, height } = config.browser;
     const mode = getSettings().browserWindowMode;
     const args = [`--window-size=${width},${height + 88}`];
@@ -78,10 +196,12 @@ class BrowserManager {
       args,
       acceptDownloads: true,
     });
-    // The agent's Chrome must never reach the Control Center (it could approve its own actions there).
-    for (const host of ['localhost', '127.0.0.1', '[::1]', '*.localhost']) {
-      await ctx.route(`http://${host}:${env.port}/**`, (route) => route.abort('blockedbyclient'));
-    }
+    // The agent's Chrome must never reach the Control Center (it could approve its own actions there). Checked on
+    // the parsed address, so "user@localhost", "LOCALHOST." or https:// spellings can't slip past a pattern.
+    await ctx.route(
+      (u: URL) => isControlCenter(u),
+      (route) => route.abort('blockedbyclient'),
+    );
     await ctx.exposeBinding('__dotChatPing', ({ page }) => {
       for (const fn of this.pingHandlers) fn(page);
     });
@@ -186,15 +306,7 @@ class BrowserManager {
       frames: [],
     };
     this.sessions.set(s.id, s);
-    page.on('framenavigated', (f) => {
-      if (f === page.mainFrame()) void this.emit(s);
-    });
-    page.on('close', () => this.dropSession(s));
-    page.on('dialog', (d) => {
-      // Never let a JS dialog wedge the agent; record and dismiss (confirm() -> false).
-      log.info(`dialog on ${page.url()}: ${d.type()} "${d.message().slice(0, 120)}"`);
-      void d.dismiss().catch(() => undefined);
-    });
+    this.watchPage(s, page);
     if (opts.url) await this.goto(s, opts.url);
     await this.emit(s);
     return s;
@@ -270,11 +382,74 @@ class BrowserManager {
     return this.open(profileId, { taskId });
   }
 
+  /** Events of a page a session shows (its first tab, or a pop-up it followed). */
+  private watchPage(s: Session, page: Page) {
+    page.on('framenavigated', (f) => {
+      if (s.page === page && f === page.mainFrame()) void this.emit(s);
+    });
+    page.on('close', () => this.pageClosed(s, page));
+    page.on('dialog', (d) => {
+      // Never let a JS dialog wedge the agent; record and dismiss (confirm() -> false).
+      log.info(`dialog on ${page.url()}: ${d.type()} "${d.message().slice(0, 120)}"`);
+      void d.dismiss().catch(() => undefined);
+    });
+    page.on('popup', (p) => void this.followPopup(s, page, p));
+  }
+
+  /**
+   * A link with target=_blank or a sign-in pop-up opened a new tab: the session moves to it (the agent and the live
+   * view see the page the user would), and comes back to the tab that opened it when it closes. A pop-up from a tab
+   * the session already left is closed, so tabs don't pile up.
+   */
+  private async followPopup(s: Session, opener: Page, popup: Page) {
+    if (!this.sessions.has(s.id) || s.page !== opener || popup.isClosed()) {
+      await popup.close().catch(() => undefined);
+      return;
+    }
+    const openers = (s.openers ??= []);
+    openers.push(opener);
+    // A chain of pop-ups: keep the last few to come back to.
+    while (openers.length > 4) await openers.shift()!.close().catch(() => undefined);
+    log.info(`session ${s.id} followed a new tab`);
+    this.watchPage(s, popup);
+    await this.showPage(s, popup);
+  }
+
+  private pageClosed(s: Session, page: Page) {
+    if (s.page !== page) {
+      // A tab behind the current one closed: it's no longer one to come back to.
+      if (s.openers) s.openers = s.openers.filter((p) => p !== page);
+      return;
+    }
+    let back = s.openers?.pop();
+    while (back?.isClosed()) back = s.openers?.pop();
+    if (back && this.sessions.has(s.id)) void this.showPage(s, back);
+    else this.dropSession(s);
+  }
+
+  /** Point a session at another of its tabs; a live view follows. */
+  private async showPage(s: Session, page: Page) {
+    const casting = s.screencasting;
+    s.screencasting = false;
+    const old = s.cdp;
+    s.cdp = null;
+    await old?.detach().catch(() => undefined);
+    s.page = page;
+    s.frames = [];
+    s.updatedAt = now();
+    if (casting && s.subscribers > 0) await this.startCast(s);
+    await this.emit(s);
+  }
+
   private dropSession(s: Session) {
     if (!this.sessions.has(s.id)) return;
     this.sessions.delete(s.id);
+    // A tab closed during Take Over: hand control back so nothing waits on it forever.
+    const wasHuman = s.controller === 'human';
+    s.controller = 'idle';
     s.humanWaiters.splice(0).forEach((r) => r());
     if (s.sandbox) return;
+    if (wasHuman) hub.emit('takeover.released', { sessionId: s.id, url: '', title: '', closed: true });
     hub.send({ type: 'browser.closed', id: s.id });
     hub.emit('status.dirty');
   }
@@ -283,6 +458,8 @@ class BrowserManager {
     const s = this.sessions.get(id);
     if (!s) return;
     this.dropSession(s);
+    // The tabs it came from through pop-ups go too.
+    for (const p of s.openers?.splice(0) ?? []) await p.close().catch(() => undefined);
     await s.page.close().catch(() => undefined);
   }
 
@@ -290,6 +467,15 @@ class BrowserManager {
     const u = /^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `https://${url}`;
     // Web pages only: file:// would read local files into the chat, chrome:// is the browser's own settings.
     if (!/^https?:\/\//i.test(u)) throw new Error('Bearo’s browser only opens web pages (addresses starting with http:// or https://).');
+    let parsed: URL;
+    try {
+      parsed = new URL(u);
+    } catch {
+      throw new Error(`“${url}” isn’t a web address.`);
+    }
+    // "https://bank.com@evil.com" reads as bank.com but opens evil.com; a name or password in the address is never needed.
+    if (parsed.username || parsed.password) throw new Error('That address has a user name or password before the “@”, which hides where it really goes. Use the plain address.');
+    if (isControlCenter(parsed)) throw new Error('Bearo’s browser can’t open its own Control Center.');
     const before = s.page.url();
     let download: string | null = null;
     const onDownload = (d: { suggestedFilename(): string }) => {
@@ -343,6 +529,10 @@ class BrowserManager {
       void this.pushStill(s);
       return;
     }
+    await this.startCast(s);
+  }
+
+  private async startCast(s: Session) {
     try {
       const cdp = await this.cdpFor(s);
       const vp = s.page.viewportSize() ?? { width: config.browser.width, height: config.browser.height };
@@ -403,6 +593,7 @@ class BrowserManager {
   async awaitAgentTurn(s: Session, signal: AbortSignal) {
     while (s.controller === 'human') {
       if (signal.aborted) throw new AbortError();
+      if (!this.sessions.has(s.id)) break;
       await new Promise<void>((resolve, reject) => {
         s.humanWaiters.push(resolve);
         signal.addEventListener('abort', () => reject(new AbortError()), { once: true });
@@ -550,7 +741,18 @@ class BrowserManager {
       const form = h.closest('form');
       const type = (h.getAttribute('type') || '').toLowerCase();
       const tag = h.tagName.toLowerCase();
-      const text = (h.getAttribute('aria-label') || h.innerText || (h as HTMLInputElement).value || h.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const clean = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
+      // Everything a person or a screen reader would take this element to say, so a button can't hide "Pay $500" behind
+      // aria-label="Continue". A field's typed value never counts (it could be a password Bearo filled).
+      const parts: string[] = [clean(h.getAttribute('aria-label')), clean(h.innerText)];
+      if (tag === 'input' && /^(submit|button|reset|image)$/.test(type)) parts.push(clean((h as HTMLInputElement).value));
+      // A checkbox or radio is named by its label: "I agree to the Terms and a $49/month charge".
+      if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+        for (const l of Array.from((h as HTMLInputElement).labels ?? [])) parts.push(clean((l as HTMLElement).innerText));
+      }
+      for (const id of (h.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)) parts.push(clean((document.getElementById(id) as HTMLElement | null)?.innerText));
+      if (!parts.some(Boolean)) parts.push(clean(h.getAttribute('title')), clean(h.getAttribute('alt')));
+      const text = [...new Set(parts.filter(Boolean))].join(' · ').slice(0, 300);
       // A form that says method="get" only loads a page (search, filters, sort): it can't send a message or save
       // anything. Only an explicit "get" counts (script-driven forms often leave it out and post anyway), and one that
       // holds a password, file, message box or email/phone field is never treated that way.
@@ -571,6 +773,10 @@ class BrowserManager {
         text,
         inForm: !!form,
         getForm: method === 'get' && !personal,
+        /** In a form that can send something (not one that only loads a page). */
+        sendsForm: !!form && !(method === 'get' && !personal),
+        /** In a form that takes a password, file, message, email or phone number. */
+        personalForm: !!form && personal,
         inFilters,
         isSubmit: type === 'submit' || (tag === 'button' && !!form && (type === '' || type === 'submit')),
         isFile: tag === 'input' && type === 'file',
@@ -607,17 +813,18 @@ class BrowserManager {
    * can't be seen), or nothing in particular. Plus its form, and whether that form only loads a page
    * (method="get", nothing personal).
    */
-  async focusInfo(s: Session): Promise<{ kind: 'text' | 'button' | 'frame' | 'toggle' | 'none'; inForm: boolean; getForm: boolean; label: string }> {
+  async focusInfo(s: Session): Promise<FocusInfo> {
     return s.page
       .evaluate(() => {
         const el = document.activeElement as HTMLElement | null;
+        const password = el?.tagName === 'INPUT' && (el as HTMLInputElement).type.toLowerCase() === 'password';
         // A field is named by its label, never by what's typed in it (that could be a password).
         const isField = !!el && (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable || (el.tagName === 'INPUT' && !/^(submit|button|image|reset)$/i.test((el as HTMLInputElement).type)));
         const raw = el?.getAttribute('aria-label') || (isField ? el?.getAttribute('placeholder') || el?.getAttribute('name') : el?.innerText || (el as HTMLInputElement | null)?.value) || '';
         const label = raw.replace(/\s+/g, ' ').trim().slice(0, 80);
         const form = el?.closest('form') ?? null;
         const personal = !!form?.querySelector('input[type=password], input[type=file], input[type=email], input[type=tel], textarea');
-        const base = { inForm: !!form, getForm: !!form && (form.getAttribute('method') || '').toLowerCase() === 'get' && !personal, label };
+        const base = { inForm: !!form, getForm: !!form && (form.getAttribute('method') || '').toLowerCase() === 'get' && !personal, label, password };
         if (!el || el === document.body || el === document.documentElement) return { ...base, kind: 'none' as const };
         const tag = el.tagName;
         if (tag === 'IFRAME' || tag === 'FRAME' || tag === 'OBJECT' || tag === 'EMBED') return { ...base, kind: 'frame' as const };
@@ -627,7 +834,63 @@ class BrowserManager {
         if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || el.isContentEditable) return { ...base, kind: 'text' as const };
         return { ...base, kind: 'button' as const };
       })
-      .catch(() => ({ kind: 'frame' as const, inForm: false, getForm: false, label: '' }));
+      .catch(() => ({ kind: 'frame' as const, inForm: false, getForm: false, label: '', password: false }));
+  }
+
+  /** A ref for the focused element of the page itself (not inside a frame), so the click rules can judge a key press on it. */
+  async focusRef(s: Session): Promise<string | null> {
+    return s.page
+      .evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body || el === document.documentElement) return null;
+        const have = el.getAttribute('data-dot-ref');
+        if (have && /^\d+$/.test(have)) return have;
+        document.querySelectorAll('[data-dot-ref="9999"]').forEach((e) => e.removeAttribute('data-dot-ref'));
+        el.setAttribute('data-dot-ref', '9999');
+        return '9999';
+      })
+      .catch(() => null);
+  }
+
+  /**
+   * Wait for the page to stop changing: no DOM changes for `idleMs` and no finite animation still running
+   * (a game revealing its tiles, a menu sliding open), for at most `maxMs`.
+   */
+  async quiet(s: Session, idleMs = 400, maxMs = 3000): Promise<void> {
+    const inPage = ([idle, max]: [number, number]) =>
+      new Promise<void>((resolve) => {
+        const deadline = Date.now() + max;
+        const left = () => Math.max(0, deadline - Date.now());
+        const stillFor = () =>
+          new Promise<void>((done) => {
+            const finish = () => {
+              mo.disconnect();
+              clearTimeout(t);
+              clearTimeout(cap);
+              done();
+            };
+            let t = setTimeout(finish, Math.min(idle, left()));
+            const cap = setTimeout(finish, left());
+            const mo = new MutationObserver(() => {
+              clearTimeout(t);
+              t = setTimeout(finish, Math.min(idle, left()));
+            });
+            mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+          });
+        const loop = async () => {
+          while (left() > 0) {
+            await stillFor();
+            const running = document
+              .getAnimations()
+              .filter((a) => a.playState === 'running' && Number.isFinite(Number(a.effect?.getComputedTiming().endTime)));
+            if (!running.length) return;
+            await Promise.race([Promise.all(running.map((a) => a.finished.catch(() => undefined))), new Promise((r) => setTimeout(r, left()))]);
+          }
+        };
+        loop().then(resolve, () => resolve());
+      });
+    // A navigation mid-wait throws (the page it ran in is gone); a hung page never answers. Either way, move on.
+    await Promise.race([s.page.evaluate(inPage, [idleMs, maxMs] as [number, number]).catch(() => sleep(idleMs)), sleep(maxMs + 1000)]);
   }
 
   /** The start of the page's visible text (to tell what kind of page a button is on). */
@@ -637,6 +900,41 @@ class BrowserManager {
 
   async screenshot(s: Session, quality = 60): Promise<string> {
     return (await s.page.screenshot({ type: 'jpeg', quality })).toString('base64');
+  }
+
+  /**
+   * A screenshot the model will see. A field Bearo filled from a saved login is drawn as dots for the shot even if the
+   * site's "show password" toggle turned it into plain text.
+   */
+  async screenshotForModel(s: Session, quality = 60): Promise<string> {
+    const frames = s.page.frames();
+    const mask = (on: boolean) =>
+      Promise.all(
+        frames.map((f) =>
+          f
+            .evaluate((hide) => {
+              if (hide) {
+                for (const el of Array.from(document.querySelectorAll('input[data-bearo-cred]')) as HTMLInputElement[]) {
+                  if (el.type === 'password') continue;
+                  el.setAttribute('data-bearo-type', el.type);
+                  el.type = 'password';
+                }
+              } else {
+                for (const el of Array.from(document.querySelectorAll('input[data-bearo-type]')) as HTMLInputElement[]) {
+                  el.type = el.getAttribute('data-bearo-type') || 'text';
+                  el.removeAttribute('data-bearo-type');
+                }
+              }
+            }, on)
+            .catch(() => undefined),
+        ),
+      );
+    await mask(true);
+    try {
+      return await this.screenshot(s, quality);
+    } finally {
+      await mask(false);
+    }
   }
 }
 
@@ -700,7 +998,8 @@ const SNAPSHOT_FN = (prefix: string) => {
     let val = '';
     if (tag === 'input' || tag === 'textarea') {
       const v = (h as HTMLInputElement).value || '';
-      val = type === 'password' ? (v ? '••••' : '') : v.slice(0, 60);
+      // A field Bearo filled from a saved login stays hidden even after a "show password" toggle turns it into text.
+      val = type === 'password' || h.hasAttribute('data-bearo-cred') ? (v ? '••••' : '') : v.slice(0, 60);
     }
     if (tag === 'select') {
       const s = h as HTMLSelectElement;
@@ -716,7 +1015,16 @@ const SNAPSHOT_FN = (prefix: string) => {
       }${href}${inView ? '' : ' (offscreen)'}`,
     );
   }
-  const text = (document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
+  let text = (document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
+  // Tiles and icons that say what they mean only in a label (a game board's colors, a star rating, a status dot).
+  const labeled: string[] = [];
+  for (const el of Array.from(document.querySelectorAll('[role="img"][aria-label]:not(img)'))) {
+    if (labeled.length >= 60) break;
+    if (el.closest('[data-dot-ref]') || !visible(el)) continue;
+    const l = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (l) labeled.push(l);
+  }
+  if (labeled.length) text += `\n\nLabeled graphics: ${labeled.join(' · ')}`;
   return { elements: out, text, scrollY: scrollY, scrollHeight: document.documentElement.scrollHeight, innerHeight };
 };
 

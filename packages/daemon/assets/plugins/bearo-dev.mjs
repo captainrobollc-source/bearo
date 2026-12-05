@@ -50,7 +50,6 @@ function resolveFolder(arg) {
 
 function findLinks(dir, rel = '') {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (e.name === '.git') continue;
     const abs = path.join(dir, e.name);
     const r = rel ? `${rel}/${e.name}` : e.name;
     const st = fs.lstatSync(abs);

@@ -28,13 +28,13 @@ const resolvePath = (p: string, base = ROOT) => path.resolve(base, expandHome(p)
 
 // ─── Config shapes (dot.config.yaml) ────────────────────────────────────────
 
-export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive';
+export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive' | 'outlook' | 'outlookcal';
 
 export interface AccountConfig {
   id: string;
   type: AccountType;
   label?: string;
-  /** gmail/gcal/gdrive: the Google account; imap: From address. */
+  /** gmail/gcal/gdrive: the Google account; outlook/outlookcal: the Microsoft account; imap: From address. */
   email?: string;
   /** Mail tone/signature used when drafting from this account. */
   signature?: string;
@@ -90,6 +90,10 @@ export interface McpServerConfig {
   defaultTier?: 1 | 3;
   /** Per-tool overrides. */
   toolTiers?: Record<string, 1 | 3>;
+  /** Tools a custom rule may never pre-approve ("*" = all of them). */
+  alwaysAsk?: string[];
+  /** The one-click catalog entry it was added from. */
+  catalog?: string;
   enabled?: boolean;
 }
 
@@ -139,7 +143,7 @@ function normalizeProfiles(profiles: ProfileConfig[]) {
     }
 }
 
-function loadConfig(): { config: DotConfig; path: string; exists: boolean; workspacePath: string; imported: boolean } {
+function loadConfig(): { config: DotConfig; path: string; exists: boolean; workspacePath: string; imported: boolean; recovered: string | null } {
   const cfgPath = resolvePath(process.env.DOT_CONFIG || 'dot.config.yaml');
   let raw: Partial<DotConfig> & { profiles?: ProfileConfig[] } = {};
   const exists = fs.existsSync(cfgPath);
@@ -151,10 +155,33 @@ function loadConfig(): { config: DotConfig; path: string; exists: boolean; works
 
   const workspacePath = path.join(dataDir, 'workspace.json');
   let ws: WorkspaceFile | null = null;
+  let recovered: string | null = null;
+  const read = (p: string) => {
+    const v = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^﻿/, '')) as WorkspaceFile;
+    if (!v || typeof v !== 'object' || !Array.isArray(v.profiles)) throw new Error('not a workspace file');
+    return v;
+  };
   if (fs.existsSync(workspacePath)) {
-    ws = JSON.parse(fs.readFileSync(workspacePath, 'utf8')) as WorkspaceFile;
+    try {
+      ws = read(workspacePath);
+    } catch (e) {
+      // A damaged file (edited by hand, a disk error) would stop Bearo from starting at all: keep it aside, and
+      // carry on from the last good copy if there is one.
+      const aside = `${workspacePath}.damaged-${Date.now()}`;
+      try {
+        fs.renameSync(workspacePath, aside);
+      } catch {
+        /* leave it */
+      }
+      try {
+        ws = read(`${workspacePath}.bak`);
+        recovered = `workspace.json couldn't be read (${e instanceof Error ? e.message : e}); restored the last good copy. The damaged file is ${aside}.`;
+      } catch {
+        recovered = `workspace.json couldn't be read (${e instanceof Error ? e.message : e}) and there was no good copy, so profiles and connections start fresh. The damaged file is ${aside}.`;
+      }
+    }
   }
-  const imported = !ws;
+  const imported = !ws || !!recovered;
   if (!ws) {
     const profiles: ProfileConfig[] =
       raw.profiles && raw.profiles.length ? raw.profiles : [{ id: 'personal', name: 'Personal', accounts: [], secrets: {} }];
@@ -187,7 +214,7 @@ function loadConfig(): { config: DotConfig; path: string; exists: boolean; works
     userName: raw.userName ?? process.env.DOT_USER_NAME ?? os.userInfo().username,
     timezone: raw.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
   };
-  return { config, path: cfgPath, exists, workspacePath, imported };
+  return { config, path: cfgPath, exists, workspacePath, imported, recovered };
 }
 
 const loaded = loadConfig();
@@ -197,8 +224,10 @@ export const configExists = loaded.exists;
 export const workspacePath = loaded.workspacePath;
 /** True when this boot created data/workspace.json (from dot.config.yaml or defaults). */
 export const workspaceImported = loaded.imported;
+/** Set when workspace.json was damaged at startup: what happened, for a notice. */
+export const workspaceRecovered = loaded.recovered;
 
-/** Persist profiles / accounts / logins / MCP servers (atomic write). */
+/** Persist profiles / accounts / logins / MCP servers (atomic write; the previous copy is kept as .bak). */
 export function saveWorkspace() {
   const out: WorkspaceFile = {
     version: 1,
@@ -208,6 +237,11 @@ export function saveWorkspace() {
   };
   const tmp = `${workspacePath}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
+  try {
+    if (fs.existsSync(workspacePath)) fs.copyFileSync(workspacePath, `${workspacePath}.bak`);
+  } catch {
+    /* a backup is a nice-to-have */
+  }
   fs.renameSync(tmp, workspacePath);
 }
 if (workspaceImported) saveWorkspace();
@@ -251,6 +285,9 @@ export const env = {
   get embedProvider() { return e('DOT_EMBED_PROVIDER', 'auto'); },
   get googleClientId() { return e('GOOGLE_CLIENT_ID'); },
   get googleClientSecret() { return e('GOOGLE_CLIENT_SECRET'); },
+  get msClientId() { return e('MS_CLIENT_ID'); },
+  get msClientSecret() { return e('MS_CLIENT_SECRET'); },
+  get msTenant() { return e('MS_TENANT', 'common'); },
   get telegramToken() { return e('TELEGRAM_BOT_TOKEN'); },
   get telegramChatId() { return e('TELEGRAM_ALLOWED_CHAT_ID'); },
 };

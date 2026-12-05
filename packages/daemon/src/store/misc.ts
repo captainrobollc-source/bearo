@@ -126,8 +126,16 @@ export const docs = {
     return r ? toDoc(r) : null;
   },
   list(profiles?: string[] | null, limit = 300): DocFull[] {
-    const rows = db.prepare('SELECT * FROM documents ORDER BY created_at DESC LIMIT ?').all(limit) as DocRow[];
-    return rows.filter((r) => !profiles || profiles.includes(r.profile_id)).map(toDoc);
+    // Filter in SQL: another profile's newer documents must not push this profile's out of the limit.
+    if (profiles && !profiles.length) return [];
+    const rows = (
+      profiles
+        ? db
+            .prepare(`SELECT * FROM documents WHERE profile_id IN (${profiles.map(() => '?').join(',')}) ORDER BY created_at DESC LIMIT ?`)
+            .all(...profiles, limit)
+        : db.prepare('SELECT * FROM documents ORDER BY created_at DESC LIMIT ?').all(limit)
+    ) as DocRow[];
+    return rows.map(toDoc);
   },
   remove(id: string): DocFull | null {
     const d = docs.get(id);
@@ -367,15 +375,18 @@ export interface CachedEvent {
   start: number;
   end: number;
   allDay: boolean;
+  /** Shown as busy (not "free"/transparent). Kept in the row's data column. */
+  busy?: boolean;
 }
 
 export function replaceCalendarCache(accountId: string, profileId: string, events: CachedEvent[]) {
   db.transaction(() => {
     db.prepare('DELETE FROM calendar_cache WHERE account_id = ?').run(accountId);
     const ins = db.prepare(
-      'INSERT OR REPLACE INTO calendar_cache (id, account_id, profile_id, calendar, title, start_ts, end_ts, all_day, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO calendar_cache (id, account_id, profile_id, calendar, title, start_ts, end_ts, all_day, data, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     );
-    for (const e of events) ins.run(`${accountId}:${e.id}`, accountId, profileId, e.calendar, e.title, e.start, e.end, e.allDay ? 1 : 0, now());
+    for (const e of events)
+      ins.run(`${accountId}:${e.id}`, accountId, profileId, e.calendar, e.title, e.start, e.end, e.allDay ? 1 : 0, JSON.stringify({ busy: e.busy !== false }), now());
   })();
 }
 
@@ -390,6 +401,7 @@ export function cachedEvents(from: number, to: number): CachedEvent[] {
       start_ts: number;
       end_ts: number;
       all_day: number;
+      data: string | null;
     }>
   ).map((r) => ({
     id: r.id,
@@ -400,5 +412,12 @@ export function cachedEvents(from: number, to: number): CachedEvent[] {
     start: r.start_ts,
     end: r.end_ts,
     allDay: !!r.all_day,
+    busy: (() => {
+      try {
+        return r.data ? (JSON.parse(r.data) as { busy?: boolean }).busy !== false : true;
+      } catch {
+        return true;
+      }
+    })(),
   }));
 }

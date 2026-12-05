@@ -29,6 +29,8 @@ export interface RunnerState {
   inFlight?: string;
   /** A heartbeat triage's observations, put back for the next triage if this one fails. */
   observationIds?: string[];
+  /** A follow-up drafting task's follow-ups, waiting again if it fails (so they're drafted next time, not dropped). */
+  followupIds?: string[];
   /** Set when the thing we were waiting on is resolved; consumed by the runner. */
   resolution?:
     | { type: 'approval'; approved: boolean; args: Record<string, unknown>; note: string | null }

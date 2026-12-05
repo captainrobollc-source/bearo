@@ -165,7 +165,9 @@ function evaluate(w: WatchFull, page: { html: string; text: string }, t: number)
       case 'appears':
       case 'vanishes': {
         const present = norm(page.text).includes(norm(w.target ?? ''));
-        const met = w.mode === 'appears' ? present : !present;
+        // "Gone" only counts once it has been seen there: a typo, or a page that loaded without it (a sign-in wall),
+        // would otherwise report it gone on the very first check.
+        const met = w.mode === 'appears' ? present : !present && (w.lastValue === 'On the page' || !!w.triggeredAt);
         const value = present ? 'On the page' : 'Not on the page';
         if (met && !w.triggeredAt) {
           const what = w.mode === 'appears' ? `“${w.target}” is on the page now.` : `“${w.target}” is gone from the page.`;

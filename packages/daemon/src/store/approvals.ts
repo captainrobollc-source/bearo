@@ -101,11 +101,12 @@ export function createApproval(a: Omit<ApprovalRecord, 'id' | 'status' | 'create
     rec.status,
     rec.createdAt,
     rec.toolCallId,
-    json(rec.args),
+    // What runs is what the card showed: a secret in the arguments is stored (and later run) redacted, like the payload.
+    json(redactDeep(rec.args)),
     rec.activityId,
   );
   hub.send({ type: 'approval', approval: publicApproval(rec) });
-  hub.emit('approval.created', rec);
+  hub.emit('approval.created', { ...rec, payload: redactDeep(rec.payload), args: redactDeep(rec.args) });
   return rec;
 }
 
@@ -117,7 +118,7 @@ export function getApproval(id: string): ApprovalRecord | null {
 export function saveApproval(a: ApprovalRecord) {
   db.prepare(
     'UPDATE approvals SET status=?, payload=?, decided_at=?, decided_via=?, note=?, args=?, telegram_message_id=? WHERE id=?',
-  ).run(a.status, json(redactDeep(a.payload)), a.decidedAt, a.decidedVia, a.note, json(a.args), a.telegramMessageId, a.id);
+  ).run(a.status, json(redactDeep(a.payload)), a.decidedAt, a.decidedVia, a.note, json(redactDeep(a.args)), a.telegramMessageId, a.id);
   hub.send({ type: 'approval', approval: publicApproval(a) });
 }
 

@@ -5,7 +5,7 @@ import { kindLabel, type DriveAccount } from '../connectors/drive.js';
 import { connectors } from '../connectors/registry.js';
 import { mdToHtml } from '../docs/markdown.js';
 
-function pickDrive(account: string | undefined, ctx: ToolContext): DriveAccount {
+export function pickDrive(account: string | undefined, ctx: ToolContext): DriveAccount {
   const list = connectors.driveFor(ctx.profiles);
   if (account) {
     const a = list.find((x) => x.cfg.id === account);
@@ -58,7 +58,7 @@ const driveRead: ToolDef = {
   group: 'drive',
   tier: 1,
   inChat: 'foreground',
-  description: 'Read a Drive file as text (Google Docs/Slides as text, Sheets as CSV of the first tab, PDFs and Word files parsed; folders list their contents).',
+  description: 'Read a Drive file as text (Google Docs/Slides as text, Sheets as CSV of the first tab — use sheets_read for other tabs, cell addresses or formulas —, PDFs, Word, Excel and PowerPoint files parsed; folders list their contents).',
   parameters: S.obj({ account: accountArg, id: S.str('File id from drive_search'), offset: S.num('Character offset for long files') }, ['id']),
   available: (p) => connectors.driveFor(p).length > 0,
   title: () => 'Read a Drive file',

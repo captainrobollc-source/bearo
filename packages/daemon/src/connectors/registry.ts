@@ -10,6 +10,7 @@ import { CanvasAccount } from './canvas.js';
 import { DriveAccount } from './drive.js';
 import { authStartUrl, googleConfigured, isGoogleType } from './google.js';
 import { makeMailAccount, type MailAccount } from './mail.js';
+import { isMicrosoftType, microsoftConfigured, msAuthStartUrl } from './microsoft.js';
 
 const log = logger('connectors');
 
@@ -35,8 +36,8 @@ class Connectors {
       this.statuses.set(a.id, this.base(a, 'disabled', 'Turned off'));
       return;
     }
-    if (a.type === 'gmail' || a.type === 'imap') this.mail.set(a.id, makeMailAccount(a));
-    else if (a.type === 'gcal' || a.type === 'caldav') this.calendars.set(a.id, makeCalendarAccount(a));
+    if (a.type === 'gmail' || a.type === 'imap' || a.type === 'outlook') this.mail.set(a.id, makeMailAccount(a));
+    else if (a.type === 'gcal' || a.type === 'caldav' || a.type === 'outlookcal') this.calendars.set(a.id, makeCalendarAccount(a));
     else if (a.type === 'canvas') this.canvas.set(a.id, new CanvasAccount(a));
     else if (a.type === 'gdrive') this.drive.set(a.id, new DriveAccount(a));
     this.statuses.set(a.id, this.base(a, 'syncing', 'Checking…'));
@@ -63,9 +64,9 @@ class Connectors {
   /** Account-only test: build a throwaway connector from a draft config and run its check. */
   async probe(a: Acct): Promise<{ ok: boolean; detail: string | null; needsAuth?: boolean }> {
     const c =
-      a.type === 'gmail' || a.type === 'imap'
+      a.type === 'gmail' || a.type === 'imap' || a.type === 'outlook'
         ? makeMailAccount(a)
-        : a.type === 'gcal' || a.type === 'caldav'
+        : a.type === 'gcal' || a.type === 'caldav' || a.type === 'outlookcal'
           ? makeCalendarAccount(a)
           : a.type === 'gdrive'
             ? new DriveAccount(a)
@@ -90,7 +91,7 @@ class Connectors {
       state,
       detail,
       lastSyncAt: this.statuses.get(a.id)?.lastSyncAt ?? null,
-      authUrl: isGoogleType(kind) && googleConfigured() ? authStartUrl(a.id) : null,
+      authUrl: isGoogleType(kind) && googleConfigured() ? authStartUrl(a.id) : isMicrosoftType(kind) && microsoftConfigured() ? msAuthStartUrl(a.id) : null,
       tools: [],
     };
   }

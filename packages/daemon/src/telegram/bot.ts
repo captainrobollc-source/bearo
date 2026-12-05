@@ -148,6 +148,17 @@ class TelegramBridge {
     return j.result;
   }
 
+  /** A JPEG (base64) as a photo, with a plain-text caption. */
+  private async sendPhoto(jpegBase64: string, caption: string): Promise<void> {
+    const form = new FormData();
+    form.set('chat_id', String(env.telegramChatId));
+    form.set('caption', redact(caption).slice(0, 1000));
+    form.set('photo', new Blob([Buffer.from(jpegBase64, 'base64')], { type: 'image/jpeg' }), 'page.jpg');
+    const res = await fetch(`${API()}/sendPhoto`, { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) });
+    const j = (await res.json()) as { ok: boolean; description?: string };
+    if (!j.ok) throw new Error(`Telegram sendPhoto: ${j.description}`);
+  }
+
   /** Send a message. `html` = text is already Telegram HTML; otherwise Markdown is converted. */
   async send(text: string, extra: Record<string, unknown> = {}, html = false): Promise<number | null> {
     if (!this.configured) return null;
@@ -456,6 +467,7 @@ class TelegramBridge {
       if (p.description) lines.push('', esc(cut(String(p.description), 600)));
     } else if (a.kind === 'support_chat') {
       const tail = (p.transcriptTail as Array<{ author: string; text: string }> | undefined) ?? [];
+      lines.push(`<b>Chat:</b> ${esc(String(p.site ?? ''))}${p.chatHost && p.chatHost !== p.site ? ` (box served by ${esc(String(p.chatHost))})` : ''}`);
       if (tail.length) lines.push(...tail.slice(-4).map((t) => `${t.author === 'me' ? '➡️' : '💬'} ${esc(truncate(t.text, 200))}`), '');
       lines.push(`<b>Will send:</b> ${esc(cut(String(p.message ?? ''), 1500))}`);
       if ((p.flags as string[] | undefined)?.length) lines.push(`⚠️ ${list(p.flags)}`);
@@ -483,6 +495,14 @@ class TelegramBridge {
       };
       // Only an app-only preview can still be too long; Approve cards always fit whole.
       const html = this.approvalText(a, !appOnly);
+      // A browser action is approved on what the page shows: send the card's screenshot first (saved-login fields are
+      // drawn as dots in it), so the phone shows what the app shows.
+      const shot = (a.payload as Record<string, unknown>).screenshot;
+      if (a.kind === 'browser_action' && typeof shot === 'string' && shot) {
+        await this.sendPhoto(shot, `What Bearo sees: ${truncate(String((a.payload as Record<string, unknown>).url ?? ''), 200)}`).catch((e) =>
+          log.warn(`approval screenshot not sent: ${(e as Error).message}`),
+        );
+      }
       const r = await this.call<{ message_id: number }>('sendMessage', {
         chat_id: env.telegramChatId,
         text: html.length > TG_MESSAGE_MAX ? html.slice(0, TG_MESSAGE_MAX) : html,

@@ -47,6 +47,22 @@ export async function assertPublic(url: string) {
   if (!addrs.length || addrs.some((x) => isPrivate(x.address))) throw new Error('Refusing to fetch a local/private network address.');
 }
 
+/**
+ * Is this host on this computer or the local network (a router, a printer, a dev server)? Names that only resolve
+ * locally (.local, .lan, a bare name) count too. A name that doesn't resolve isn't local: opening it just fails.
+ */
+export async function isLocalHost(hostname: string): Promise<boolean> {
+  const h = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (net.isIP(h)) return isPrivate(h);
+  if (!h.includes('.') || /\.(local|lan|home|internal|intranet|corp|localhost|home\.arpa)$/.test(h)) return true;
+  try {
+    const addrs = await dns.promises.lookup(h, { all: true });
+    return addrs.some((x) => isPrivate(x.address));
+  } catch {
+    return false;
+  }
+}
+
 const PRIVATE_ERR = 'Refusing to fetch a local/private network address.';
 
 /** DNS lookup that refuses private answers, used at connect time so a name can't switch to a private address later. */

@@ -1,4 +1,4 @@
-import type { CustomRule, RuleCondition } from '@dot/shared';
+import type { ChatMode, CustomRule, RuleCondition } from '@dot/shared';
 import { getPath, hostMatches, luhn } from '../core/util.js';
 import { rules } from '../store/misc.js';
 import type { Args, Gate, ToolContext, ToolDef } from './tools.js';
@@ -9,6 +9,13 @@ import type { Args, Gate, ToolContext, ToolDef } from './tools.js';
  *   Tier 2  rule-based     a gated action that matches an enabled Custom Rule
  *   Tier 3  approval gate  everything else that is gated: pause the task and ask
  *
+ * A chat's permission mode (set by the user, see ChatMode) shifts the line for tasks in that chat:
+ *   readonly  every gated action is refused (no card), and so are the CHANGES below
+ *   ask       Custom Rules don't apply, and the CHANGES below ask too
+ *   normal    as above
+ *   auto      a gated action a Custom Rule could pre-approve runs without asking; one no rule may pre-approve
+ *             (money, sensitive data, agreeing, deleting/overwriting, shell commands, always-ask tools) still asks
+ *
  * Enforcement is deterministic code, never an LLM judgement: rules match on
  * tool names + structured conditions over the action's arguments/payload.
  */
@@ -16,7 +23,40 @@ import type { Args, Gate, ToolContext, ToolDef } from './tools.js';
 export type Decision =
   | { kind: 'auto'; tier: 1 }
   | { kind: 'rule'; tier: 2; rule: CustomRule; gate: Gate }
-  | { kind: 'approval'; tier: 3; gate: Gate };
+  /** Run without asking because the chat is set to Auto-approve. */
+  | { kind: 'mode'; tier: 2; gate: Gate }
+  | { kind: 'approval'; tier: 3; gate: Gate }
+  /** Not run: the chat is Read-only. `tier` is what it would have been. */
+  | { kind: 'refused'; tier: 1 | 3; reason: string };
+
+/**
+ * Built-in tools that run without asking in the usual mode but still save, create or change something (notes,
+ * files, drafts, trackers, calendar entries, other tasks). Read-only chats refuse them; Ask-first chats ask first.
+ * Plugin and connector tools that run without asking are declared read-only by their maker, so they aren't listed.
+ */
+export const CHANGES: ReadonlySet<string> = new Set([
+  'memory_write',
+  'memory_update',
+  'file_create',
+  'save_draft',
+  'email_draft',
+  'drive_create_doc',
+  'sheets_create',
+  'calendar_create_event',
+  'bill_track',
+  'bill_update',
+  'package_track',
+  'followup_dismiss',
+  'watch_create',
+  'watch_remove',
+  'assignment_start',
+  'cancel_task',
+]);
+
+export const MODE_LABEL: Record<ChatMode, string> = { readonly: 'Read-only', ask: 'Ask first', normal: 'Normal', auto: 'Auto-approve' };
+
+const readonlyRefusal = (what: string) =>
+  `Not done: this chat is set to Read-only, so ${what} is off. Nothing was changed. Tell the user what you would do, and that they can change this chat's mode (next to the message box) if they want it done.`;
 
 export function defaultGate(tool: ToolDef, args: Args, ctx: ToolContext): Gate {
   return {
@@ -32,15 +72,32 @@ export function defaultGate(tool: ToolDef, args: Args, ctx: ToolContext): Gate {
 }
 
 export async function authorize(tool: ToolDef, args: Args, ctx: ToolContext): Promise<Decision> {
+  const mode: ChatMode = ctx.chatMode ?? 'normal';
+  // Read-only: a gated tool is refused before its gate runs (a gate can read files or take screenshots).
+  if (mode === 'readonly' && tool.tier === 3) return { kind: 'refused', tier: 3, reason: readonlyRefusal('anything that needs approval') };
   let gate = tool.gate ? await tool.gate(args, ctx) : null;
   if (tool.tier === 3 && !gate) gate = defaultGate(tool, args, ctx);
-  if (!gate) return { kind: 'auto', tier: 1 };
+  if (!gate) {
+    if (!CHANGES.has(tool.name)) return { kind: 'auto', tier: 1 };
+    if (mode === 'readonly') return { kind: 'refused', tier: 1, reason: readonlyRefusal('saving or changing anything (notes, files, drafts, trackers, calendar, tasks)') };
+    if (mode === 'ask') return { kind: 'approval', tier: 3, gate: { ...defaultGate(tool, args, ctx), reason: ASK_FIRST_REASON, whitelistable: false } };
+    return { kind: 'auto', tier: 1 };
+  }
+  if (mode === 'readonly') return { kind: 'refused', tier: 3, reason: readonlyRefusal('anything that needs approval') };
+  // Ask first: no Custom Rule skips the card.
+  if (mode === 'ask') return { kind: 'approval', tier: 3, gate };
   if (gate.whitelistable) {
-    const rule = matchRule(tool.name, { ...args, ...gate.payload }, gate.profileId ?? ctx.profile);
+    // Only arguments the tool declares count: the model can't satisfy a rule by inventing extra fields.
+    const declared = Object.keys((tool.parameters as { properties?: Record<string, unknown> }).properties ?? {});
+    const known = Object.fromEntries(Object.entries(args).filter(([k]) => declared.includes(k)));
+    const rule = matchRule(tool.name, { ...known, ...gate.payload }, gate.profileId ?? ctx.profile);
     if (rule) return { kind: 'rule', tier: 2, rule, gate };
+    if (mode === 'auto') return { kind: 'mode', tier: 2, gate };
   }
   return { kind: 'approval', tier: 3, gate };
 }
+
+export const ASK_FIRST_REASON = 'This chat is set to Ask first, so Bearo checks with you before changing anything.';
 
 function toolMatches(pattern: string, name: string) {
   return pattern.endsWith('*') ? name.startsWith(pattern.slice(0, -1)) : pattern === name;
@@ -51,15 +108,29 @@ export function matchRule(toolName: string, subject: Record<string, unknown>, pr
     if (!r.enabled) continue;
     if (r.profileId && r.profileId !== profileId) continue;
     if (!r.tools.some((p) => toolMatches(p, toolName))) continue;
-    if (r.conditions.every((c) => evalCondition(getPath(subject, c.field), c))) return r;
+    if (r.conditions.every((c) => evalCondition(fieldValue(subject, c.field), c))) return r;
   }
   return null;
 }
 
+/**
+ * The value a condition tests. For an email, "to" means everyone it goes to (To, Cc and Bcc): a rule about who may
+ * receive mail must not pass an email that also Bccs someone else.
+ */
+function fieldValue(subject: Record<string, unknown>, field: string): unknown {
+  if (field === 'to' && Array.isArray(subject.recipients)) return subject.recipients;
+  return getPath(subject, field);
+}
+
 const lc = (v: unknown) => String(v ?? '').toLowerCase();
 
+/** The domain of one email address or URL; '' (matches nothing) for anything that isn't exactly one. */
 function domainOf(v: string): string {
-  if (v.includes('@') && !v.includes('/')) return v.split('@').pop()!.toLowerCase().replace(/>$/, '');
+  if (v.includes('@') && !v.includes('/')) {
+    const m = /<([^<>]+)>\s*$/.exec(v);
+    const addr = (m ? m[1]! : v).trim();
+    return /^[^\s@<>,;]+@([^\s@<>,;]+)$/.exec(addr)?.[1]!.toLowerCase() ?? '';
+  }
   try {
     return new URL(v.includes('://') ? v : `https://${v}`).hostname.toLowerCase();
   } catch {
@@ -70,6 +141,9 @@ function domainOf(v: string): string {
 export function evalCondition(v: unknown, c: RuleCondition): boolean {
   const list = Array.isArray(c.value) ? c.value.map(String) : c.value != null ? String(c.value).split(',').map((s) => s.trim()) : [];
   const isEmpty = v == null || v === '' || (Array.isArray(v) && v.length === 0);
+  // A field the action doesn't have proves nothing: "bcc is empty" or "to doesn't contain x" must not pass
+  // because the field is missing.
+  if (v === undefined) return false;
   switch (c.op) {
     case 'empty':
       return isEmpty;

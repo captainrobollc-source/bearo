@@ -77,20 +77,82 @@ export interface SavedDraft {
   file: string;
 }
 
+/** A sub-folder of Bearo Drafts (blank for the top), refusing anything that would land outside it. */
+function draftsFolder(folder?: string | null): string {
+  const root = draftsRoot();
+  // A blank folder (or one that sanitizes to nothing, like "..") means the top of Bearo Drafts.
+  const sub = folder?.trim() ? safeFileName(folder.trim(), 80, '') : '';
+  const dir = path.resolve(root, sub);
+  const rel = path.relative(root, dir);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error(`Draft folder “${folder}” would be outside ${root}.`);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Extensions Windows runs, installs, mounts or opens as a shortcut when double-clicked. */
+const RISKY_EXT =
+  /^(exe|com|bat|cmd|ps1|psm1|psd1|ps1xml|vbs|vbe|js|jse|wsf|wsh|wsc|msi|msp|mst|scr|lnk|hta|reg|dll|cpl|ocx|sys|jar|pif|scf|inf|url|application|gadget|sh|appx|msix|msixbundle|appinstaller|chm|iso|img|vhd|vhdx|library|settingcontent|xll|xlam|ppam|docm|xlsm|pptm|dotm|xltm|potm|website)$/;
+
+/**
+ * Save a file Bearo made (a spreadsheet, a deck, a chart) in Documents\Bearo Drafts\<folder>\ under a new name, and
+ * list it in the document library with its text so it can be found and read later.
+ */
+export function saveMadeFile(opts: {
+  profileId: string;
+  title: string;
+  ext: string;
+  mime: string;
+  data: Buffer;
+  /** What the file says, for search and for reading it back. */
+  text: string;
+  folder?: string | null;
+  note?: string | null;
+}): SavedDraft {
+  const title = opts.title.trim() || 'File';
+  // A plain extension only, and never one Windows would run or mount on a double-click: those are kept as text.
+  let bare = opts.ext.replace(/^\./, '').toLowerCase();
+  if (!/^[a-z0-9]{1,10}$/.test(bare)) bare = 'bin';
+  const risky = RISKY_EXT.test(bare);
+  if (risky) bare = `${bare}.txt`;
+  const ext = `.${bare}`;
+  const mime = risky ? 'text/plain' : opts.mime;
+  const file = writeNew(draftsFolder(opts.folder), safeFileName(title, 100, 'File'), ext, opts.data);
+  const id = uid('doc');
+  const libDir = path.join(paths.files, opts.profileId);
+  fs.mkdirSync(libDir, { recursive: true });
+  // The library keeps its own copy: deleting it there must never delete the user's file.
+  const libPath = path.join(libDir, `${id}__${safeFileName(path.basename(file))}`);
+  fs.writeFileSync(libPath, opts.data);
+  const doc = docs.insert({
+    id,
+    profileId: opts.profileId,
+    name: path.basename(file),
+    mime,
+    size: opts.data.length,
+    sha256: sha256(opts.data),
+    path: libPath,
+    source: 'draft',
+    status: 'ready',
+    title,
+    docType: 'draft',
+    summary: truncate(`Made by Bearo${opts.note ? ` — ${opts.note}` : ''}. Saved as ${file}`, 500),
+    facts: [{ label: 'File', value: file }],
+    dates: [],
+    text: truncate(opts.text, 200_000),
+    error: null,
+  });
+  indexOwner('document', doc.id, opts.profileId, `${title}\n${truncate(opts.text, 50_000)}`);
+  log.info(`saved ${file}`);
+  return { doc, file };
+}
+
 /**
  * Save a draft for the user to review: a Word file in Documents\Bearo Drafts\<folder>\ (a new file every time),
  * plus the Markdown source in Bearo's document library (which is what gets submitted later).
  */
 export async function saveDraft(opts: { profileId: string; title: string; markdown: string; folder?: string | null; note?: string | null }): Promise<SavedDraft> {
   const title = opts.title.trim() || 'Draft';
-  const root = draftsRoot();
-  // A blank folder (or one that sanitizes to nothing, like "..") means the top of Bearo Drafts.
-  const sub = opts.folder?.trim() ? safeFileName(opts.folder.trim(), 80, '') : '';
-  const dir = path.resolve(root, sub);
-  const rel = path.relative(root, dir);
-  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error(`Draft folder “${opts.folder}” would be outside ${root}.`);
-  fs.mkdirSync(dir, { recursive: true });
-  const file = writeNew(dir, safeFileName(title, 100, 'Draft'), '.docx', await mdToDocx(opts.markdown, title));
+  const file = writeNew(draftsFolder(opts.folder), safeFileName(title, 100, 'Draft'), '.docx', await mdToDocx(opts.markdown, title));
 
   const id = uid('doc');
   const libDir = path.join(paths.files, opts.profileId);

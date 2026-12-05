@@ -55,7 +55,8 @@ export function addMessage(m: {
   const msg: ChatMessage = {
     id: m.id ?? uid('msg'),
     role: m.role,
-    text: m.role === 'user' ? m.text : redact(m.text),
+    // A saved password typed into chat is kept (and indexed) as [REDACTED], never in plain text.
+    text: redact(m.text),
     profileIds: m.profileIds,
     taskId: m.taskId ?? null,
     source: m.source,
