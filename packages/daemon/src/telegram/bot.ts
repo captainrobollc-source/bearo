@@ -62,6 +62,21 @@ function toHtml(md: string): string {
   return s.replace(/\u0000(\d+)\u0000/g, (_, i: string) => blocks[Number(i)]!);
 }
 
+/** Which profile a message is about ("Personal", "Personal + Business"); '' when it isn't about one. */
+export function profileLabel(ids: Array<string | null | undefined>): string {
+  return [...new Set(ids.filter((x): x is string => !!x))].map((id) => profileName(id)).join(' + ');
+}
+
+/**
+ * A reply in Markdown with its profile in front: on the first line, or on a line of its own when the reply starts
+ * with a heading, list, quote, table or code block (a prefix would break those).
+ */
+export function withProfile(label: string, md: string): string {
+  if (!label) return md;
+  const tag = `**[${label}]**`;
+  return /^\s*(#|```|>|[-*•] |\d+[.)] |\|)/.test(md) ? `${tag}\n${md}` : `${tag} ${md}`;
+}
+
 function split(text: string, max = 3800): string[] {
   const out: string[] = [];
   let cur = '';
@@ -336,7 +351,13 @@ class TelegramBridge {
       }
       case 'tasks': {
         const live = liveTasks().filter((t) => !t.foreground);
-        await this.send(live.length ? live.map((t) => `• <b>${esc(t.title)}</b> — ${t.status}${t.progress ? `\n  ${esc(truncate(t.progress, 120))}` : ''}`).join('\n') : 'No background tasks.', {}, true);
+        const line = (t: (typeof live)[number]) => {
+          const label = profileLabel(t.profileIds);
+          // Background titles often end with the profile already ("Triage 3 new items · Business").
+          const who = label && !t.title.includes(label) ? `[${esc(label)}] ` : '';
+          return `• ${who}<b>${esc(t.title)}</b> — ${t.status}${t.progress ? `\n  ${esc(truncate(t.progress, 120))}` : ''}`;
+        };
+        await this.send(live.length ? live.map(line).join('\n') : 'No background tasks.', {}, true);
         return true;
       }
       case 'approvals': {
@@ -470,7 +491,7 @@ class TelegramBridge {
     await this.call('editMessageText', {
       chat_id: env.telegramChatId,
       message_id: fresh.telegramMessageId,
-      text: `${verdict}${fresh.decidedVia === 'app' ? ' in the app' : ''} · ${esc(fresh.title)}`,
+      text: `${verdict}${fresh.decidedVia === 'app' ? ' in the app' : ''} · ${esc(profileName(fresh.profileId))} · ${esc(fresh.title)}`,
       parse_mode: 'HTML',
     }).catch(() => undefined);
   }
@@ -499,7 +520,7 @@ class TelegramBridge {
     const task = m.taskId ? getTask(m.taskId) : null;
     const isTelegramThread = m.source === 'telegram' || task?.replyChannel === 'telegram';
     if (!isTelegramThread) return;
-    const id = await this.send(m.text);
+    const id = await this.send(withProfile(profileLabel(m.profileIds?.length ? m.profileIds : (task?.profileIds ?? [])), m.text));
     // Replying (swipe-reply) to a task's message routes the answer to that task if it is waiting.
     if (id && task && !task.foreground) this.questionMap.set(id, task.id);
   }
@@ -516,8 +537,10 @@ class TelegramBridge {
     // Don't double-send things already mirrored as chat messages of a Telegram thread.
     const t = n.taskId ? getTask(n.taskId) : null;
     if (t?.replyChannel === 'telegram' && !urgent) return;
+    let label = profileLabel(n.profileId ? [n.profileId] : (t?.profileIds ?? []));
+    if (label && n.title.includes(label)) label = ''; // "Take over the browser (Personal)" already says it
     const id = await this.send(
-      `${urgent ? '🔴' : n.level === 'warning' ? '🟠' : n.level === 'success' ? '🟢' : '🔵'} <b>${esc(n.title)}</b>${n.body ? `\n${esc(n.body)}` : ''}`,
+      `${urgent ? '🔴' : n.level === 'warning' ? '🟠' : n.level === 'success' ? '🟢' : '🔵'} ${label ? `[${esc(label)}] ` : ''}<b>${esc(n.title)}</b>${n.body ? `\n${esc(n.body)}` : ''}`,
       { disable_notification: quiet },
       true,
     );

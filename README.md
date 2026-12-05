@@ -180,6 +180,8 @@ The bot uses long polling, so it needs no open ports or webhook. It answers only
 - chat with Bearo, and send photos, documents and voice notes (voice is transcribed with Whisper);
 - get proactive alerts, and approval cards with **Approve / Reject / Pause task** buttons. These stay in sync with the desktop: approving in one place updates the other.
 
+Every message says which profile it's about, like **[Business]** at the start of a reply or alert, or "Approval needed · Personal" on a card. Messages about the whole app, like "Bearo is paused", have no label.
+
 Commands: `/new` (fresh start in the main chat; memory and rules stay), `/status`, `/tasks`, `/approvals`, `/profile`, `/pause`, `/resume`, `/heartbeat`, `/help`.
 
 Telegram always talks to the main chat. Side chats live in the Control Center.
