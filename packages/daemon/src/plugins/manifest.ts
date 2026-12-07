@@ -48,17 +48,19 @@ export interface SkillFile {
   instructions: string;
 }
 
+/** The biggest bearo-plugin.json Bearo reads (checked before parsing it). */
+export const MAX_MANIFEST_BYTES = 256 * 1024;
+
 /**
  * Validate a parsed bearo-plugin.json. `fileExists(rel)` says whether a path inside the plugin folder exists.
  * Returns the normalized manifest when there are no errors.
  */
-/** Limits that keep a manifest from stalling the daemon (every tool's schema goes into every model call). */
-export const MAX_MANIFEST_BYTES = 256 * 1024;
-const MAX_TOOLS = 64;
-const MAX_SCHEMA = 16_000;
-const MAX_SECRETS = 20;
-
 export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean): ManifestCheck {
+  // Limits that keep a manifest from stalling the daemon (every tool's schema goes into every model call). They live
+  // in here, not beside the function: its source is copied into bearo-dev.mjs, and anything outside it isn't.
+  const MAX_TOOLS = 64;
+  const MAX_SCHEMA = 16_000;
+  const MAX_SECRETS = 20;
   const errors: string[] = [];
   const warnings: string[] = [];
   const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -230,10 +232,28 @@ export interface TestCallMatch {
   element: string | null;
 }
 
+/** A tool call a test makes itself, without the AI. Its result must not be an error, unless "fails" says it should. */
+export interface TestStepCall {
+  tool: string;
+  args: Record<string, unknown>;
+  fails: boolean;
+}
+
+/** A table cell a test checks at the end: what it shows (the value in its box, or its text). */
+export interface TestCellMatch {
+  table: string | null;
+  row: string;
+  column: string;
+  value: string;
+}
+
 export interface PluginTest {
   name: string;
   description: string;
+  /** What the user asks. Empty for a test that runs its own "steps". */
   request: string;
+  /** Tool calls run in order without the AI (same pages, approvals and checks). Empty: the AI does the request. */
+  steps: TestStepCall[];
   /** A page already open in the tab when the test starts. */
   start: string | null;
   /** "https://site/path" or "POST https://site/path" -> its versions (most have one). */
@@ -259,6 +279,7 @@ export interface PluginTest {
     reply: string[];
     notReply: string[];
     url: string | null;
+    cells: TestCellMatch[];
   };
   maxSteps: number;
 }
@@ -287,7 +308,9 @@ export function checkTest(name: string, raw: unknown, fileExists: (rel: string) 
   if (!isObj(raw)) return { test: null, errors: [...errors, 'A test file must be a JSON object.'], warnings };
 
   const request = str(raw.request);
-  if (!request) errors.push('"request" is required: what the user asks Bearo, e.g. "What should I pack for Chicago this weekend?"');
+  // A test with "steps" makes those tool calls itself, without the AI, so it has no request.
+  if (!request && raw.steps === undefined)
+    errors.push('"request" is required: what the user asks Bearo, e.g. "What should I pack for Chicago this weekend?" (or give "steps" to run tool calls without the AI).');
   if (request.length > 4000) errors.push('"request" must be at most 4,000 characters.');
   const description = str(raw.description).slice(0, 300);
 
@@ -460,8 +483,22 @@ export function checkTest(name: string, raw: unknown, fileExists: (rel: string) 
     } else errors.push('"approvals" must be "approve", "reject", or { "tool_name": "approve" | "reject", "*": … }.');
   }
 
+  const steps: TestStepCall[] = [];
+  if (raw.steps !== undefined) {
+    if (!Array.isArray(raw.steps) || !raw.steps.length) errors.push('"steps" must be a list of tool calls: [{ "tool": "browser_fill_cell", "args": { "row": "1", "column": "Debit", "text": "100" } }].');
+    else if (raw.steps.length > 60) errors.push('"steps" can have at most 60 tool calls.');
+    else
+      raw.steps.forEach((t: unknown, i: number) => {
+        if (!isObj(t) || !TOOL.test(str(t.tool))) errors.push(`"steps" #${i + 1} must be { "tool": "tool_name", "args": { … } } (got ${JSON.stringify(t)}).`);
+        else if (t.args !== undefined && !isObj(t.args)) errors.push(`"steps" #${i + 1} (${str(t.tool)}): "args" must be an object.`);
+        else if (t.fails !== undefined && typeof t.fails !== 'boolean') errors.push(`"steps" #${i + 1} (${str(t.tool)}): "fails" must be true or false.`);
+        else steps.push({ tool: str(t.tool), args: isObj(t.args) ? t.args : {}, fails: t.fails === true });
+      });
+    if (request) warnings.push('"request" is ignored in a test with "steps": the steps run as written, without the AI.');
+  }
+
   const ex = raw.expect === undefined ? {} : raw.expect;
-  const expect: PluginTest['expect'] = { skill: null, tools: [], notTools: [], approvals: [], requests: [], notRequests: [], reply: [], notReply: [], url: null };
+  const expect: PluginTest['expect'] = { skill: null, tools: [], notTools: [], approvals: [], requests: [], notRequests: [], reply: [], notReply: [], url: null, cells: [] };
   const callMatch = (t: unknown, field: string): TestCallMatch | null => {
     if (typeof t === 'string' && TOOL.test(t.trim())) return { tool: t.trim(), args: {}, element: null };
     if (isObj(t) && TOOL.test(str(t.tool))) {
@@ -516,10 +553,27 @@ export function checkTest(name: string, raw: unknown, fileExists: (rel: string) 
     expect.notReply = strList(ex.notReply, 'expect.notReply');
     expect.url = str(ex.url) || null;
     for (const t of expect.notTools) if (!TOOL.test(t)) errors.push(`"${t}" in "expect" isn't a tool name.`);
+    if (ex.cells !== undefined) {
+      if (!Array.isArray(ex.cells)) errors.push('"expect.cells" must be a list: [{ "row": "1", "column": "Debit", "value": "1,200.00" }].');
+      else
+        ex.cells.forEach((c: unknown, i: number) => {
+          const text = (v: unknown) => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '');
+          if (!isObj(c) || !text(c.row) || !text(c.column) || (typeof c.value !== 'string' && typeof c.value !== 'number'))
+            errors.push(`"expect.cells" #${i + 1} needs "row" (a number, or words in the row), "column" (its header or number) and "value" (what the cell shows; "" for empty), plus "table" when the page has several.`);
+          else expect.cells.push({ table: text(c.table) || null, row: text(c.row), column: text(c.column), value: String(c.value) });
+        });
+    }
   }
   const e = expect;
-  if (!e.skill && !e.tools.length && !e.notTools.length && !e.approvals.length && !e.requests.length && !e.notRequests.length && !e.reply.length && !e.notReply.length && !e.url)
-    warnings.push('"expect" checks nothing yet, so this test only shows what Bearo did. Add "skill", "tools", "approvals", "requests", "reply" or "url".');
+  // A test with steps has no AI: nothing loads a skill or writes a reply.
+  if (steps.length && (e.skill || e.reply.length || e.notReply.length))
+    errors.push('"skill", "reply" and "notReply" check what the AI does and says, but a test with "steps" doesn\'t use the AI. Check "cells", "requests", "approvals" or "url" instead.');
+  if (!e.skill && !e.tools.length && !e.notTools.length && !e.approvals.length && !e.requests.length && !e.notRequests.length && !e.reply.length && !e.notReply.length && !e.url && !e.cells.length)
+    warnings.push(
+      steps.length
+        ? '"expect" checks nothing yet, so this test only checks that every step runs. Add "cells", "requests", "approvals" or "url".'
+        : '"expect" checks nothing yet, so this test only shows what Bearo did. Add "skill", "tools", "approvals", "requests", "reply", "url" or "cells".',
+    );
 
   let maxSteps = 20;
   if (raw.maxSteps !== undefined) {
@@ -530,5 +584,5 @@ export function checkTest(name: string, raw: unknown, fileExists: (rel: string) 
 
   return errors.length
     ? { test: null, errors, warnings }
-    : { test: { name, description, request, start, pages, tools, realTools, secrets, storage, logins, approvals, expect, maxSteps }, errors, warnings };
+    : { test: { name, description, request, steps, start, pages, tools, realTools, secrets, storage, logins, approvals, expect, maxSteps }, errors, warnings };
 }

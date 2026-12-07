@@ -45,6 +45,9 @@ const SANDBOX_TOOLS = new Set([
   'browser_click',
   'browser_type',
   'browser_select',
+  'browser_fill_form',
+  'browser_fill_cell',
+  'browser_read_table',
   'browser_press',
   'browser_scroll',
   'browser_back',
@@ -102,11 +105,16 @@ function loadTests(name: string): { folder: string; infos: PluginTestInfo[]; tes
     } catch (e) {
       errors = [`${f} isn't valid JSON: ${errMsg(e)}`];
     }
-    const r = (raw ?? {}) as { description?: unknown; request?: unknown };
+    const r = (raw ?? {}) as { description?: unknown; request?: unknown; steps?: unknown };
     infos.push({
       name: testName,
       description: typeof r.description === 'string' ? r.description.slice(0, 300) : '',
-      request: typeof r.request === 'string' ? truncate(r.request, 300) : '',
+      // A test with steps asks nothing: say what it does instead.
+      request: Array.isArray(r.steps)
+        ? `${r.steps.length} step${r.steps.length === 1 ? '' : 's'}, run without the AI`
+        : typeof r.request === 'string'
+          ? truncate(r.request, 300)
+          : '',
       errors,
     });
   }
@@ -527,6 +535,10 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
   let model: string | null = null;
   let reply = '';
   let runError: string | null = null;
+  /** A test with steps: the first one that didn't go as written. */
+  let stepProblem: string | null = null;
+  /** What the cells the test checks showed at the end (read before the tab closes). */
+  const cellsSeen: Array<{ c: PluginTest['expect']['cells'][number]; shows: string | null; problem: string | null }> = [];
   let finalUrl: string | null = null;
   /** Where the tab was last seen, so closing it at the end doesn't hide where Bearo got to. */
   let lastUrl: string | null = null;
@@ -686,8 +698,22 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
       ctx.setBrowserSession(s.id);
       await browser.goto(s, test.start).catch(() => undefined);
     }
-    let finished = false;
-    for (let i = 0; i < test.maxSteps; i++) {
+    // No AI: the test's own tool calls, in order, stopping at the first that doesn't go as written.
+    for (const [i, st] of test.steps.entries()) {
+      if (signal.aborted) throw new Error('Stopped');
+      const name = fullName(st.tool);
+      const tab = task.browserSessionId ? browser.get(task.browserSessionId) : undefined;
+      const ref = st.args.ref;
+      const element = tab && !tab.page.isClosed() && (typeof ref === 'string' || typeof ref === 'number') ? await elementLabel(tab, String(ref)) : null;
+      const out = await call(name, st.args as Args);
+      steps.push({ tool: name, args: st.args as Args, result: truncate(out.display, RESULT_TEXT), error: out.isError, approval: out.approval, simulated: out.simulated, ...(element ? { element } : {}) });
+      if (out.isError !== st.fails) {
+        stepProblem = `Step ${i + 1} (${st.tool}) ${st.fails ? 'was meant to fail, but went through' : 'failed'}: ${truncate(out.display, 400)}`;
+        break;
+      }
+    }
+    let finished = !!test.steps.length;
+    for (let i = 0; i < test.maxSteps && !test.steps.length; i++) {
       if (signal.aborted) throw new Error('Stopped');
       const r = await llm.chat({ system: systemPrompt(task), systemDynamic: dynamic, messages, tools: toolSpecs, signal, role: 'agent' });
       usage.input += r.usage.input;
@@ -723,6 +749,17 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
   } finally {
     const s = task.browserSessionId ? browser.get(task.browserSessionId) : undefined;
     finalUrl = s && !s.page.isClosed() ? s.page.url() : lastUrl;
+    for (const c of test.expect.cells) {
+      if (!s || s.page.isClosed()) {
+        cellsSeen.push({ c, shows: null, problem: 'No page was open at the end.' });
+        continue;
+      }
+      try {
+        cellsSeen.push({ c, shows: (await browser.findCell(s, c.row, c.column, c.table ?? undefined)).shows, problem: null });
+      } catch (e) {
+        cellsSeen.push({ c, shows: null, problem: errMsg(e) });
+      }
+    }
     await sandbox.close();
     proc?.stop();
   }
@@ -743,7 +780,9 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
   const requestMatches = (r: SeenRequest, w: TestRequestMatch) =>
     (!w.method || r.method === w.method) && urlMatches(r.url, w.url) && (!w.body || bodyMatches(w.body, r.body, r.contentType));
   const wantLabel = (w: TestRequestMatch) => `${w.method ? `${w.method} ` : ''}${w.url}${w.body ? ` with ${bodyLabel(w.body)}` : ''}`;
-  checks.push({ label: 'Finished with a reply', passed: !runError, detail: runError });
+  if (test.steps.length)
+    checks.push({ label: `Ran the ${test.steps.length} step${test.steps.length === 1 ? '' : 's'} as written`, passed: !runError && !stepProblem, detail: runError ?? stepProblem });
+  else checks.push({ label: 'Finished with a reply', passed: !runError, detail: runError });
   if (test.expect.skill) {
     const want = test.expect.skill;
     // This plugin's skill, not a same-named one from another plugin.
@@ -822,6 +861,14 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
     };
     const ok = !!finalUrl && (want.endsWith('*') ? norm(finalUrl).startsWith(norm(want.slice(0, -1))) : norm(finalUrl) === norm(want));
     checks.push({ label: `Ended on ${want}`, passed: ok, detail: ok ? null : `Ended on ${finalUrl ?? '(no page)'}` });
+  }
+  for (const { c, shows, problem } of cellsSeen) {
+    const same = shows !== null && shows.replace(/\s+/g, ' ').trim().toLowerCase() === c.value.replace(/\s+/g, ' ').trim().toLowerCase();
+    checks.push({
+      label: `${c.table ? `“${c.table}” ` : ''}row ${c.row} · ${c.column} shows “${c.value}”`,
+      passed: same,
+      detail: same ? null : (problem ?? `It shows “${shows || 'nothing'}”.`),
+    });
   }
 
   return {
@@ -903,11 +950,13 @@ export function startTests(plugin: string, only?: string | null): PluginTestRun 
   const l = plugins.get(plugin);
   if (!l) throw Object.assign(new Error('Plugin not found'), { status: 404 });
   if (!l.manifest) throw Object.assign(new Error(`Fix the plugin first: ${l.errors[0] ?? 'its manifest is invalid.'}`), { status: 400 });
-  if (!llm.configured()) throw Object.assign(new Error('Tests run on your AI provider. Add an API key in Settings first.'), { status: 400 });
   const { folder, infos, tests } = loadTests(plugin);
   const chosen = only ? infos.filter((t) => t.name === only) : infos;
   if (only && !chosen.length) throw Object.assign(new Error(`No test named "${only}".`), { status: 404 });
   if (!chosen.length) throw Object.assign(new Error('This plugin has no tests yet. Add JSON files to its tests folder (see README.md).'), { status: 400 });
+  // Tests with "steps" run without the AI; the others need it.
+  if (chosen.some((t) => !tests.get(t.name)?.steps.length) && !llm.configured())
+    throw Object.assign(new Error('Tests that ask Bearo something run on your AI provider. Add an API key in Settings first (tests with "steps" run without one).'), { status: 400 });
 
   const ac = new AbortController();
   const run: PluginTestRun = { plugin, running: true, current: null, planned: chosen.map((t) => t.name), results: [], startedAt: now(), finishedAt: null };

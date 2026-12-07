@@ -4,6 +4,7 @@ import { logger } from './log.js';
 import { errMsg } from './util.js';
 import { keychainDelete, keychainGet, keychainSet, registerSecret } from './vault.js';
 import { ebayCheck, isSandboxKey } from '../connectors/ebay.js';
+import { isOllama, ollamaModels, serverRoot } from '../llm/ollama.js';
 
 /**
  * API keys and service credentials the user can enter in the Control Center.
@@ -24,6 +25,8 @@ interface Def {
   help: string | null;
   helpUrl: string | null;
   validate?: (v: string) => string | null;
+  /** Tidies what was typed before it's checked and saved. */
+  normalize?: (v: string) => Promise<string>;
 }
 
 const DEFS: Def[] = [
@@ -59,17 +62,23 @@ const DEFS: Def[] = [
     label: 'Local model server',
     group: 'llm',
     secret: false,
-    placeholder: 'http://127.0.0.1:11434/v1',
-    help: 'Any OpenAI-compatible server: Ollama, LM Studio, vLLM, llama.cpp.',
+    placeholder: 'http://127.0.0.1:1234/v1',
+    help: 'Any OpenAI-compatible server: LM Studio, vLLM, llama.cpp, or Ollama on another computer.',
     helpUrl: null,
-    validate: (v) => (/^https?:\/\/[^\s]+$/i.test(v) ? null : 'Enter an http(s) URL, e.g. http://127.0.0.1:11434/v1'),
+    validate: (v) => (/^https?:\/\/[^\s]+$/i.test(v) ? null : 'Enter an http(s) URL, e.g. http://127.0.0.1:1234/v1'),
+    normalize: async (v) => {
+      let u = v.replace(/\/+$/, '');
+      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(u)) u = `http://${u}`;
+      // Ollama's own address (as its docs and app show it) has no /v1: Bearo uses its root plus /v1.
+      return (await isOllama(u, true)) ? `${serverRoot(u)}/v1` : u;
+    },
   },
   {
     key: 'LOCAL_LLM_MODEL',
     label: 'Local model name',
     group: 'llm',
     secret: false,
-    placeholder: 'llama3.1',
+    placeholder: 'qwen3.5:9b',
     help: 'Model id served by the local server.',
     helpUrl: null,
   },
@@ -213,9 +222,10 @@ export function listCredentials(): CredentialStatus[] {
 
 export async function saveCredential(key: string, raw: string): Promise<CredentialStatus> {
   const d = def(key);
-  const value = raw.trim();
+  let value = raw.trim();
   if (!value) throw Object.assign(new Error('Enter a value (or use Remove to clear it).'), { status: 400 });
   if (value.length > 4000 || /[\r\n]/.test(value)) throw Object.assign(new Error('That value doesn’t look right.'), { status: 400 });
+  if (d.normalize) value = await d.normalize(value);
   const problem = d.validate?.(value);
   if (problem) throw Object.assign(new Error(problem), { status: 400 });
   const where = await keychainSet(account(d.key), value);
@@ -282,9 +292,21 @@ export async function testCredential(key: string): Promise<CredentialTest> {
     case 'GEMINI_API_KEY':
       return probe('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': v } }, count);
     case 'LOCAL_LLM_BASE_URL':
+      if (await isOllama(v, true)) {
+        const models = await ollamaModels(serverRoot(v)).catch(() => []);
+        const tools = models.filter((m) => m.tools && !m.embeddingOnly).length;
+        return { ok: true, message: `Ollama is running: ${models.length} model${models.length === 1 ? '' : 's'}, ${tools} of them can use tools` };
+      }
       return probe(`${v.replace(/\/+$/, '')}/models`, { headers: { authorization: `Bearer ${process.env.LOCAL_LLM_API_KEY || 'local'}` } }, (j) =>
         count(j).replace('Key works', 'Server reachable'),
       );
+    case 'LOCAL_LLM_MODEL': {
+      const base = process.env.LOCAL_LLM_BASE_URL ?? '';
+      if (!base || !(await isOllama(base, true))) return { ok: true, message: 'Saved' };
+      const m = (await ollamaModels(serverRoot(base)).catch(() => [])).find((x) => x.name === v || x.name === `${v}:latest`);
+      if (!m) return { ok: false, message: `Ollama has no model “${v}”. Download it from the Ollama card, or run: ollama pull ${v}` };
+      return m.tools ? { ok: true, message: 'Ollama has this model' } : { ok: false, message: 'Ollama has this model, but it can’t use tools, so Bearo’s agent can’t work with it. Pick one that can.' };
+    }
     case 'TELEGRAM_BOT_TOKEN':
       return probe(`https://api.telegram.org/bot${v}/getMe`, {}, (j) => {
         const u = (j as { result?: { username?: string } } | null)?.result?.username;

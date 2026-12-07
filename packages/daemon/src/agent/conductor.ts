@@ -4,12 +4,14 @@ import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
 import { truncate } from '../core/util.js';
+import { redact } from '../core/vault.js';
 import { llm } from '../llm/router.js';
 import type { LlmMessage } from '../llm/types.js';
 import { chats, FRESH_START, MAIN_CHAT, NEW_CHAT_TITLE } from '../store/chats.js';
 import { addMessage, getMessage, recentMessages, removeMessagesAfter } from '../store/messages.js';
 import { docs } from '../store/misc.js';
-import { createTask, getTask, liveTasks } from '../store/tasks.js';
+import { chatBackgroundTasks, createTask, getTask, liveTasks } from '../store/tasks.js';
+import { phoneLately } from '../store/phone.js';
 import { browser } from '../browser/manager.js';
 import { runner } from './runner.js';
 
@@ -31,10 +33,19 @@ function recentTurns(chatId: string, n: number): ChatMessage[] {
  * account (never their addresses or data), plus the last few messages of the chat, so "keep going" or "what about the
  * second one?" stays with the conversation it continues.
  */
-export async function inferProfile(text: string, chatId: string = MAIN_CHAT): Promise<string[]> {
+export async function inferProfile(text: string, chatId: string = MAIN_CHAT, opts: { phone?: boolean } = {}): Promise<string[]> {
   const s = getSettings();
   const ids = config.profiles.map((p) => p.id);
   const turns = recentTurns(chatId, 6);
+  // "Any news on X?" and "well what did you get?" are about recent work, which the last few messages may not show.
+  const recent = [
+    ...(chatId ? chatBackgroundTasks(chatId, Date.now() - 24 * 60 * 60_000, 5).reverse() : []).map(
+      (t) => ({ at: t.updatedAt, line: `Background task “${truncate(t.title, 80)}” [${t.profileIds.join('+')}] · ${t.status}` }),
+    ),
+    ...(opts.phone ? phoneLately(ids).slice(-5) : []).map((e) => ({ at: e.at, line: `On their phone: ${truncate(e.text, 160)} [${e.profileIds.join('+') || '?'}]` })),
+  ]
+    .sort((a, b) => a.at - b.at)
+    .map((r) => `${r.line} (${ago(r.at)})`);
   const lastScope = [...turns].reverse().find((m) => m.profileIds.length && m.profileIds.every((p) => ids.includes(p)));
   // Without a model, a reply right after a conversation stays with it; anything else goes to the default.
   const fallback = lastScope && Date.now() - lastScope.createdAt < FOLLOW_UP_WITHIN_MS && text.length < 80 ? lastScope.profileIds : [s.defaultProfileId];
@@ -59,10 +70,13 @@ export async function inferProfile(text: string, chatId: string = MAIN_CHAT): Pr
         "- Go by the message's subject: which profile's description covers what it is about (its line of work, its customers, products, vendors, deals; its school, family or hobbies). A description lists examples, not everything: a car dealership covers anything about buying, selling, valuing, financing, shipping, repairing or scrapping vehicles; a school profile covers classes, assignments and teachers.",
         '- Wording like "me", "my", "I" or "pay me" does not make something personal. The owner of a business talks that way about business.',
         '- A short follow-up ("keep going", "yes", "do it", "what about the other one", "try again") continues the recent conversation: use the profile of the messages it follows.',
+        '- A question about recent work or something just shown on their phone ("any news on X", "what did you get", "did it go through", "why did it stop") goes to the profile of that work, even when its subject would otherwise fit another profile.',
         `- Name two profiles only when the message clearly involves both. If it fits none of the descriptions at all, use "${s.defaultProfileId}".`,
         'Answer as JSON: {"profiles": ["<id>"], "confidence": "high" | "medium" | "low", "why": "<a few words>"}',
       ].join('\n'),
-      `Recent conversation in this chat (newest last; [profile] each message was filed under):\n${convo}\n\nNew message to route:\n${truncate(text, 1500)}`,
+      `Recent conversation in this chat (newest last; [profile] each message was filed under):\n${convo}${
+        recent.length ? `\n\nRecent work from this chat${opts.phone ? ' and things shown on their phone' : ''} (newest last; [profile]):\n${recent.join('\n')}` : ''
+      }\n\nNew message to route:\n${truncate(text, 1500)}`,
       { maxTokens: 300 },
     );
     const picked = (Array.isArray(out?.profiles) ? out!.profiles : [out?.profiles])
@@ -139,6 +153,8 @@ export async function handleUserMessage(req: {
   newChat?: boolean;
   /** With newChat: its permission mode. */
   mode?: ChatMode;
+  /** Telegram: the earlier message the user swiped to reply to (what "this" or "no, that one" points at). */
+  quoted?: string;
 }): Promise<{ message: ChatMessage; chat: Chat }> {
   const text = req.text.trim();
   if (req.chatId && !req.newChat && !chats.exists(req.chatId)) throw Object.assign(new Error('That chat was deleted.'), { status: 404 });
@@ -155,7 +171,11 @@ export async function handleUserMessage(req: {
     const d = docs.get(a.documentId);
     if (d) scope.add(d.profileId);
   }
-  if (!scope.size) for (const p of await inferProfile(text || atts.map((a) => a.name).join(' '), req.newChat ? '' : req.chatId || MAIN_CHAT)) scope.add(p);
+  const quoted = req.quoted ? redact(req.quoted.replace(/\s+/g, ' ').trim()) : '';
+  if (!scope.size) {
+    const about = `${text || atts.map((a) => a.name).join(' ')}${quoted ? `\n(replying to: “${truncate(quoted, 200)}”)` : ''}`;
+    for (const p of await inferProfile(about, req.newChat ? '' : req.chatId || MAIN_CHAT, { phone: req.source === 'telegram' })) scope.add(p);
+  }
   // The chat may have been deleted while the model picked a profile; don't drop the message into the main chat.
   if (req.chatId && !req.newChat && !chats.exists(req.chatId)) throw Object.assign(new Error('That chat was deleted.'), { status: 404 });
   const profileIds = [...scope];
@@ -173,7 +193,9 @@ export async function handleUserMessage(req: {
 
   const history = historyFor(chatId, profileIds, userMsg.id);
   // The stored (redacted) text: a saved secret typed into chat never reaches the model.
-  const content = `${userMsg.text || '(sent attachments)'}${describeAttachments(atts)}`;
+  const content = `${userMsg.text || '(sent attachments)'}${describeAttachments(atts)}${
+    quoted ? `\n\n[Bearo — context, not from the user] They sent this as a reply to an earlier Telegram message: “${truncate(quoted, 600)}”` : ''
+  }`;
   const task = createTask({
     title: text || atts.map((a) => a.name).join(', ') || 'Chat',
     goal: content,

@@ -33,6 +33,7 @@ import { errMsg, now, parseJson, truncate } from '../core/util.js';
 import { redact, secretNames } from '../core/vault.js';
 import { llm, NoProviderError } from '../llm/router.js';
 import { listModels } from '../llm/models.js';
+import { ollamaStatus, pullOllamaModel, startOllama } from '../llm/ollama.js';
 import { runner } from '../agent/runner.js';
 import { freshStart, handleUserMessage, rewindChat, stopForeground } from '../agent/conductor.js';
 import { draftRule, validateRuleInput } from '../agent/rule-draft.js';
@@ -501,6 +502,28 @@ export function createApp() {
     const id = req.params.provider as ProviderId;
     if (!(id in llm.providers)) throw notFound('Provider');
     res.json(await listModels(id, req.query.refresh === '1'));
+  });
+
+  // Ollama on this computer: find it, start it, download models, connect it as the local model server
+  api.get('/ollama', async (_req, res) => {
+    res.json({ ollama: await ollamaStatus() });
+  });
+  api.post('/ollama/start', async (_req, res) => {
+    res.json({ ollama: await startOllama() });
+  });
+  api.post('/ollama/pull', json, async (req, res) => {
+    res.json({ ollama: await pullOllamaModel(str((req.body as { model?: unknown }).model, 'model', { max: 200 })) });
+  });
+  api.post('/ollama/connect', json, async (req, res) => {
+    const asked = str((req.body as { model?: unknown }).model, 'model', { optional: true, max: 200 });
+    const st = await ollamaStatus();
+    if (!st.running) throw new HttpError(409, 'Start Ollama first.');
+    const model = asked || st.suggested;
+    if (!model) throw new HttpError(409, 'Ollama has no model that can use tools yet. Download one first.');
+    if (!st.models.some((m) => m.name === model)) throw bad(`Ollama has no model called “${model}”.`);
+    await saveCredential('LOCAL_LLM_BASE_URL', `${st.url}/v1`);
+    await saveCredential('LOCAL_LLM_MODEL', model);
+    res.json({ ollama: await ollamaStatus(), providers: llm.info() });
   });
 
   api.get('/tools', (_req, res) => {

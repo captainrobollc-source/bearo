@@ -204,7 +204,7 @@ function check(arg) {
       if (t.test) {
         const known = new Set(m?.tools.map((x) => x.name) ?? []);
         const prefix = m ? `plugin_${m.name.replace(/-/g, '_')}__` : null;
-        for (const x of [...t.test.expect.tools.map((y) => y.tool), ...t.test.expect.notTools, ...t.test.expect.approvals.map((y) => y.tool), ...Object.keys(t.test.tools)])
+        for (const x of [...t.test.steps.map((y) => y.tool), ...t.test.expect.tools.map((y) => y.tool), ...t.test.expect.notTools, ...t.test.expect.approvals.map((y) => y.tool), ...Object.keys(t.test.tools)])
           if (prefix && x.startsWith(prefix) && !known.has(x.slice(prefix.length))) warn(`tests/${f}: "${x}" isn't one of this plugin's tools.`);
         for (const x of t.test.realTools) if (m && !known.has(x)) bad(`tests/${f}: "realTools" lists "${x}", which isn't one of this plugin's tools.`);
         if (t.test.realTools.length && m && !m.main) bad(`tests/${f}: "realTools" needs code to run, but plugin.json has no "main".`);

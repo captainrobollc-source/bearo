@@ -7,3 +7,5 @@ dot.config.yaml
 *.log
 .DS_Store
 packages/desktop/node_modules/
+packages/daemon/.test-build/
+packages/daemon/dist-test/

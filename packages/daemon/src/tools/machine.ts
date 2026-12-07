@@ -74,7 +74,7 @@ const fsList: ToolDef = {
 };
 
 /** Files fs_read turns into text (or page images) instead of reading as plain text. */
-const DOCUMENT_TYPES = /^(application\/pdf|image\/|audio\/|video\/(mp4|webm)$|application\/vnd\.openxmlformats|application\/vnd\.ms-excel|message\/rfc822)/;
+const DOCUMENT_TYPES = /^(application\/pdf|image\/|audio\/|video\/(mp4|webm)$|application\/vnd\.openxmlformats|application\/vnd\.ms-excel|application\/vnd\.oasis\.opendocument\.spreadsheet|message\/rfc822)/;
 
 const fsRead: ToolDef = {
   name: 'fs_read',

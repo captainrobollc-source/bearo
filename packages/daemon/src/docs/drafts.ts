@@ -8,7 +8,7 @@ import { logger } from '../core/log.js';
 import { safeFileName, sha256, truncate, uid } from '../core/util.js';
 import { indexOwner } from '../store/memory.js';
 import { docs, type DocFull } from '../store/misc.js';
-import { mdToDocx, mdToHtml, mdToText } from './markdown.js';
+import { mdToDocx, mdToHtml, mdToText, type RenderOpts } from './markdown.js';
 
 const log = logger('drafts');
 
@@ -89,9 +89,14 @@ function draftsFolder(folder?: string | null): string {
   return dir;
 }
 
-/** Extensions Windows runs, installs, mounts or opens as a shortcut when double-clicked. */
+/**
+ * Extensions Windows runs, installs, mounts or opens as a shortcut when double-clicked. With them: management
+ * consoles (msc) and troubleshooter packs (diagcab), which run what's inside; Remote Desktop files (rdp), which connect
+ * and share drives; update packages (msu); Python scripts, which run when Python is installed; Access databases,
+ * which run their macros.
+ */
 const RISKY_EXT =
-  /^(exe|com|bat|cmd|ps1|psm1|psd1|ps1xml|vbs|vbe|js|jse|wsf|wsh|wsc|msi|msp|mst|scr|lnk|hta|reg|dll|cpl|ocx|sys|jar|pif|scf|inf|url|application|gadget|sh|appx|msix|msixbundle|appinstaller|chm|iso|img|vhd|vhdx|library|settingcontent|xll|xlam|ppam|docm|xlsm|pptm|dotm|xltm|potm|website)$/;
+  /^(exe|com|bat|cmd|ps1|psm1|psd1|ps1xml|vbs|vbe|js|jse|wsf|wsh|wsc|msi|msp|mst|msu|scr|lnk|hta|reg|dll|cpl|ocx|sys|jar|pif|scf|inf|url|application|gadget|sh|appx|msix|msixbundle|appinstaller|chm|iso|img|vhd|vhdx|library|settingcontent|xll|xlam|ppam|docm|xlsm|pptm|dotm|xltm|potm|website|msc|diagcab|rdp|py|pyw|pyz|pyzw|mde|accde|ade|adp)$/;
 
 /**
  * Save a file Bearo made (a spreadsheet, a deck, a chart) in Documents\Bearo Drafts\<folder>\ under a new name, and
@@ -107,6 +112,8 @@ export function saveMadeFile(opts: {
   text: string;
   folder?: string | null;
   note?: string | null;
+  /** What the file was built from (file_create's content and look), kept so file_edit can rebuild it with changes. */
+  source?: unknown;
 }): SavedDraft {
   const title = opts.title.trim() || 'File';
   // A plain extension only, and never one Windows would run or mount on a double-click: those are kept as text.
@@ -123,6 +130,7 @@ export function saveMadeFile(opts: {
   // The library keeps its own copy: deleting it there must never delete the user's file.
   const libPath = path.join(libDir, `${id}__${safeFileName(path.basename(file))}`);
   fs.writeFileSync(libPath, opts.data);
+  if (opts.source !== undefined) fs.writeFileSync(sourcePath(libDir, id), JSON.stringify({ ...(opts.source as object), file, folder: path.relative(draftsRoot(), path.dirname(file)) }));
   const doc = docs.insert({
     id,
     profileId: opts.profileId,
@@ -144,6 +152,23 @@ export function saveMadeFile(opts: {
   indexOwner('document', doc.id, opts.profileId, `${title}\n${truncate(opts.text, 50_000)}`);
   log.info(`saved ${file}`);
   return { doc, file };
+}
+
+const sourcePath = (libDir: string, id: string) => path.join(libDir, `${id}.source.json`);
+
+/** What a file Bearo made was built from (with `file`, where it was saved, and `folder`, its Bearo Drafts sub-folder). */
+export function madeSource<T = Record<string, unknown>>(doc: DocFull): (T & { file: string; folder: string }) | null {
+  try {
+    return JSON.parse(fs.readFileSync(sourcePath(path.dirname(doc.path), doc.id), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** The Bearo Drafts sub-folder a saved file is in ('' for the top), or null when it's outside Bearo Drafts. */
+export function draftsSubfolder(file: string): string | null {
+  const rel = path.relative(draftsRoot(), path.dirname(file));
+  return rel.startsWith('..') || path.isAbsolute(rel) ? null : rel;
 }
 
 /**
@@ -186,8 +211,8 @@ export async function saveDraft(opts: { profileId: string; title: string; markdo
   return { doc, file };
 }
 
-/** Render Markdown to a PDF with a headless browser. */
-export async function mdToPdf(markdown: string, title: string): Promise<Buffer> {
+/** Render Markdown to a PDF with a headless browser. The modern style gets page numbers at the foot of each page. */
+export async function mdToPdf(markdown: string, title: string, opts: RenderOpts = {}): Promise<Buffer> {
   const b = await chromium.launch({
     headless: true,
     channel: config.browser.executablePath ? undefined : config.browser.channel,
@@ -195,8 +220,16 @@ export async function mdToPdf(markdown: string, title: string): Promise<Buffer> 
   });
   try {
     const page = await b.newPage();
-    await page.setContent(mdToHtml(markdown, title), { waitUntil: 'load' });
-    return await page.pdf({ format: 'Letter', margin: { top: '1in', bottom: '1in', left: '1in', right: '1in' }, printBackground: true });
+    await page.setContent(mdToHtml(markdown, title, opts), { waitUntil: 'load' });
+    if (opts.style !== 'modern') return await page.pdf({ format: 'Letter', margin: { top: '1in', bottom: '1in', left: '1in', right: '1in' }, printBackground: true });
+    return await page.pdf({
+      format: 'Letter',
+      margin: { top: '0.8in', bottom: '0.9in', left: '0.85in', right: '0.85in' },
+      printBackground: true,
+      displayHeaderFooter: true,
+      headerTemplate: '<div></div>',
+      footerTemplate: '<div style="width:100%;text-align:center;font-size:8pt;color:#9ca3af;font-family:Segoe UI,Arial,sans-serif"><span class="pageNumber"></span> / <span class="totalPages"></span></div>',
+    });
   } finally {
     await b.close().catch(() => undefined);
   }
@@ -213,15 +246,15 @@ export function submissionFormat(allowed: string[] | undefined, want?: string): 
   throw new Error(`This assignment only accepts ${al.map((f) => `.${f}`).join(', ')} files, and Bearo can make .docx, .pdf, .txt, .md or .html. Export the draft yourself in the right format.`);
 }
 
-export async function renderDraft(markdown: string, title: string, format: 'docx' | 'pdf' | 'txt' | 'md' | 'html'): Promise<{ name: string; mime: string; data: Buffer }> {
+export async function renderDraft(markdown: string, title: string, format: 'docx' | 'pdf' | 'txt' | 'md' | 'html', opts: RenderOpts = {}): Promise<{ name: string; mime: string; data: Buffer }> {
   const base = safeFileName(title, 100, 'submission');
   switch (format) {
     case 'docx':
-      return { name: `${base}.docx`, mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', data: await mdToDocx(markdown, title) };
+      return { name: `${base}.docx`, mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', data: await mdToDocx(markdown, title, opts) };
     case 'pdf':
-      return { name: `${base}.pdf`, mime: 'application/pdf', data: await mdToPdf(markdown, title) };
+      return { name: `${base}.pdf`, mime: 'application/pdf', data: await mdToPdf(markdown, title, opts) };
     case 'html':
-      return { name: `${base}.html`, mime: 'text/html', data: Buffer.from(mdToHtml(markdown, title)) };
+      return { name: `${base}.html`, mime: 'text/html', data: Buffer.from(mdToHtml(markdown, title, opts)) };
     case 'md':
       return { name: `${base}.md`, mime: 'text/markdown', data: Buffer.from(markdown) };
     case 'txt':

@@ -44,6 +44,7 @@ export const CHANGES: ReadonlySet<string> = new Set([
   'memory_write',
   'memory_update',
   'file_create',
+  'file_edit',
   'save_draft',
   'email_draft',
   'drive_create_doc',

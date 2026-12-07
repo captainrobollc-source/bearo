@@ -4,7 +4,8 @@ import { LlmHttpError, sseEvents, type ChatParams, type ChatResult, type LlmMess
 
 interface OpenAICompatOptions {
   id: ProviderId;
-  label: string;
+  /** A function when the name depends on the server (a local server that turns out to be Ollama). */
+  label: string | (() => string);
   baseUrl: () => string;
   apiKey: () => string;
   configured: () => boolean;
@@ -14,7 +15,10 @@ interface OpenAICompatOptions {
   transcribeModel?: () => string;
   /** OpenAI's newer models reject `max_tokens` and custom temperature. */
   style: 'openai' | 'compat';
-  vision: boolean;
+  /** A function when it depends on the model in use. */
+  vision: boolean | (() => boolean);
+  /** Tried before chat completions; returns null to use them after all (a local server that isn't Ollama). */
+  nativeChat?: (p: ChatParams & { model: string }, label: string) => Promise<ChatResult | null>;
 }
 
 type OAContent = string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
@@ -127,6 +131,7 @@ const noReasoningParam = new Set<string>();
 const noResponsesApi = new Set<string>();
 
 export function openAICompatProvider(o: OpenAICompatOptions): Provider {
+  const label = () => (typeof o.label === 'function' ? o.label() : o.label);
   const headers = () => ({ 'content-type': 'application/json', authorization: `Bearer ${o.apiKey()}` });
   const url = (p: string) => `${o.baseUrl().replace(/\/+$/, '')}/${p}`;
 
@@ -134,7 +139,7 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
   const failure = (err: { code?: string | null; message?: string } | null | undefined) => {
     const code = String(err?.code ?? '');
     const status = /rate_limit/.test(code) ? 429 : /server_error|overloaded|timeout/.test(code) || !code ? 500 : 400;
-    return new LlmHttpError(status, o.label, `${code || 'error'}: ${err?.message ?? 'the response failed'}`);
+    return new LlmHttpError(status, label(), `${code || 'error'}: ${err?.message ?? 'the response failed'}`);
   };
 
   /**
@@ -188,7 +193,7 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
           continue;
         }
       }
-      throw new LlmHttpError(res.status, o.label, err);
+      throw new LlmHttpError(res.status, label(), err);
     }
 
     let text = '';
@@ -217,7 +222,7 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
       else if (e.type === 'error') throw failure(e);
     }
     // The connection dropped mid-reply: half a text or half a tool call's arguments is not a finished turn.
-    if (!final && !sawDone && !p.signal?.aborted) throw new LlmHttpError(502, o.label, 'the reply stream ended before the model finished');
+    if (!final && !sawDone && !p.signal?.aborted) throw new LlmHttpError(502, label(), 'the reply stream ended before the model finished');
 
     const items: RItem[] = final?.output?.length ? final.output : [...finished.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v);
     if (!text) {
@@ -244,7 +249,7 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
       .map((it) => ({ type: 'reasoning', id: it.id, summary: it.summary ?? [], encrypted_content: it.encrypted_content }));
     const incomplete = final?.status === 'incomplete' ? (final.incomplete_details?.reason ?? 'incomplete') : null;
     if (incomplete && !text && !toolCalls.length) {
-      throw new LlmHttpError(400, o.label, `stopped before answering (${incomplete === 'max_output_tokens' ? 'it ran out of room while thinking' : incomplete})`);
+      throw new LlmHttpError(400, label(), `stopped before answering (${incomplete === 'max_output_tokens' ? 'it ran out of room while thinking' : incomplete})`);
     }
     return {
       text,
@@ -259,8 +264,12 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
 
   return {
     id: o.id,
-    label: o.label,
-    vision: o.vision,
+    get label() {
+      return label();
+    },
+    get vision() {
+      return typeof o.vision === 'function' ? o.vision() : o.vision;
+    },
     configured: o.configured,
     defaultModel: o.defaultModel,
     fastModel: o.fastModel,
@@ -268,6 +277,10 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
     canTranscribe: () => !!o.transcribeModel?.() && o.configured(),
 
     async chat(p: ChatParams & { model: string }): Promise<ChatResult> {
+      if (o.nativeChat) {
+        const r = await o.nativeChat(p, label());
+        if (r) return r;
+      }
       // OpenAI itself goes through the Responses API; OPENAI_API=chat keeps the older chat completions.
       if (o.style === 'openai' && process.env.OPENAI_API !== 'chat' && !noResponsesApi.has(o.baseUrl())) {
         const r = await responses(p);
@@ -299,9 +312,9 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
           noReasoningWithTools.add(p.model);
           body.reasoning_effort = 'none';
           res = await fetch(url('chat/completions'), { method: 'POST', headers: headers(), body: JSON.stringify(body), signal: p.signal });
-          if (!res.ok) throw new LlmHttpError(res.status, o.label, await res.text());
+          if (!res.ok) throw new LlmHttpError(res.status, label(), await res.text());
         } else {
-          throw new LlmHttpError(res.status, o.label, err);
+          throw new LlmHttpError(res.status, label(), err);
         }
       }
 
@@ -352,7 +365,7 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
         }
       }
       // The connection dropped mid-reply: half a text or half a tool call's arguments is not a finished turn.
-      if (!ended && !p.signal?.aborted) throw new LlmHttpError(502, o.label, 'the reply stream ended before the model finished');
+      if (!ended && !p.signal?.aborted) throw new LlmHttpError(502, label(), 'the reply stream ended before the model finished');
       const toolCalls: ToolCall[] = [...calls.values()]
         .filter((c) => c.name)
         .map((c) => {
@@ -369,22 +382,22 @@ export function openAICompatProvider(o: OpenAICompatOptions): Provider {
 
     async embed(texts: string[]): Promise<number[][]> {
       const model = o.embedModel?.();
-      if (!model) throw new Error(`${o.label} has no embedding model configured`);
+      if (!model) throw new Error(`${label()} has no embedding model configured`);
       const res = await fetch(url('embeddings'), { method: 'POST', headers: headers(), body: JSON.stringify({ model, input: texts }) });
-      if (!res.ok) throw new LlmHttpError(res.status, o.label, await res.text());
+      if (!res.ok) throw new LlmHttpError(res.status, label(), await res.text());
       const j = (await res.json()) as { data: Array<{ embedding: number[]; index: number }> };
       return j.data.sort((a, b) => a.index - b.index).map((d) => d.embedding);
     },
 
     async transcribe(audio: Buffer, mime: string): Promise<string> {
       const model = o.transcribeModel?.();
-      if (!model) throw new Error(`${o.label} has no transcription model configured`);
+      if (!model) throw new Error(`${label()} has no transcription model configured`);
       const form = new FormData();
       const ext = mime.includes('ogg') ? 'ogg' : mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : mime.includes('wav') ? 'wav' : mime.includes('mpeg') ? 'mp3' : 'webm';
       form.append('file', new Blob([new Uint8Array(audio)], { type: mime }), `audio.${ext}`);
       form.append('model', model);
       const res = await fetch(url('audio/transcriptions'), { method: 'POST', headers: { authorization: `Bearer ${o.apiKey()}` }, body: form });
-      if (!res.ok) throw new LlmHttpError(res.status, o.label, await res.text());
+      if (!res.ok) throw new LlmHttpError(res.status, label(), await res.text());
       const j = (await res.json()) as { text: string };
       return j.text;
     },

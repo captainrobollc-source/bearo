@@ -3,6 +3,7 @@ import { Check, ExternalLink, KeyRound, Loader2, Search, TriangleAlert } from 'l
 import type { CredentialSaveResult, CredentialStatus, CredentialTest } from '@dot/shared';
 import { api, post } from '../lib/api';
 import { localNotice, store, useDot } from '../store';
+import { OllamaCard } from './Ollama';
 import { Button, Chip, Input } from './ui';
 
 const GROUPS: Array<{ id: CredentialStatus['group']; title: string; blurb: ReactNode }> = [
@@ -87,7 +88,7 @@ function FindChatId({ onPick }: { onPick: (id: string) => void }) {
   );
 }
 
-function CredentialRow({ c }: { c: CredentialStatus }) {
+export function CredentialRow({ c }: { c: CredentialStatus }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState<null | 'save' | 'test' | 'remove'>(null);
@@ -233,7 +234,8 @@ export function CredentialsSettings() {
   return (
     <>
       {GROUPS.map((g) => {
-        const rows = credentials.filter((c) => c.group === g.id);
+        // The local server's fields live in the Ollama card ("Another local server").
+        const rows = credentials.filter((c) => c.group === g.id && !c.key.startsWith('LOCAL_'));
         if (!rows.length) return null;
         return (
           <section key={g.id} className="mb-8">
@@ -244,6 +246,7 @@ export function CredentialsSettings() {
                 <CredentialRow key={c.key} c={c} />
               ))}
             </div>
+            {g.id === 'llm' && <OllamaCard localRows={(local) => local.map((c) => <CredentialRow key={c.key} c={c} />)} />}
           </section>
         );
       })}

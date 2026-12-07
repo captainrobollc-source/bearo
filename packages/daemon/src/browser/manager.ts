@@ -1,13 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium, type BrowserContext, type CDPSession, type Frame, type Page } from 'playwright-core';
+import { chromium, type BrowserContext, type CDPSession, type Download, type Frame, type Locator, type Page } from 'playwright-core';
 import type { BrowserInputEvent, BrowserSession } from '@dot/shared';
 import { config, env, expandHome, getProfile, paths } from '../core/config.js';
 import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
-import { AbortError, hostOf, now, sleep, uid } from '../core/util.js';
+import { AbortError, errMsg, hostOf, mimeFor, now, safeFileName, sleep, truncate, uid } from '../core/util.js';
 
 const log = logger('browser');
 
@@ -41,7 +41,25 @@ export interface Session {
   sandbox?: boolean;
   /** Tabs that opened the pop-up this session now shows, newest last: it goes back to them when the pop-up closes. */
   openers?: Page[];
+  /** Files the tab downloaded that the agent hasn't been told about yet (see takeDownloads). */
+  downloads?: PendingDownload[];
+  /** How many downloads the tab has started, to tell when a click started one. */
+  downloadCount?: number;
 }
+
+interface PendingDownload {
+  name: string;
+  done: Promise<void>;
+  /** What to tell the agent, once it has finished (or failed). */
+  line?: string;
+  /** Already said to be under way. */
+  told?: boolean;
+}
+
+/** Downloads bigger than this aren't kept (they'd be read into memory and copied twice). */
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+
+const sizeLabel = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
 const OFFSCREEN = { left: -12000, top: -12000 };
 
@@ -321,6 +339,7 @@ class BrowserManager {
     };
     this.sessions.set(s.id, s);
     this.watchPage(s, page);
+    this.watchDownloads(s, page);
     if (opts.url) await this.goto(s, opts.url);
     await this.emit(s);
     return s;
@@ -386,6 +405,7 @@ class BrowserManager {
     this.sessions.set(s.id, s);
     page.on('close', () => this.dropSession(s));
     page.on('dialog', (d) => void d.dismiss().catch(() => undefined));
+    this.watchDownloads(s, page);
     return s;
   }
 
@@ -420,6 +440,7 @@ class BrowserManager {
       await popup.close().catch(() => undefined);
       return;
     }
+    this.watchDownloads(s, popup);
     const openers = (s.openers ??= []);
     openers.push(opener);
     // A chain of pop-ups: keep the last few to come back to.
@@ -492,6 +513,7 @@ class BrowserManager {
     if (isControlCenter(parsed)) throw new Error('Bearo’s browser can’t open its own Control Center.');
     const before = s.page.url();
     let download: string | null = null;
+    let downloaded = false;
     const onDownload = (d: { suggestedFilename(): string }) => {
       download = d.suggestedFilename();
     };
@@ -500,23 +522,114 @@ class BrowserManager {
       await s.page.goto(u, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     } catch (e) {
       const msg = e instanceof Error ? e.message : '';
-      if (/Download is starting/i.test(msg) || (download && /ERR_ABORTED/i.test(msg))) {
-        throw new Error(`That address downloads a file${download ? ` (${download})` : ''} instead of opening a page, so the tab is still on ${before}.`);
+      // The address is a file: it downloads (and is kept: the page summary says where), and the tab stays put.
+      if (/Download is starting/i.test(msg) || (download && /ERR_ABORTED/i.test(msg))) downloaded = true;
+      else {
+        // A page with unsaved work answers "leave this page?"; dialogs are dismissed, so Chrome stays put
+        // and the navigation fails with net::ERR_ABORTED. Say so plainly instead of failing obscurely.
+        if (!/ERR_ABORTED|frame was detached/i.test(msg)) throw e;
+        if (s.page.url() === before && before !== 'about:blank') {
+          throw new Error(
+            `The page asked to stay open (it may have unsaved changes), so the tab is still on ${before}. Finish or save what's on this page first, or ask the user before leaving it.`,
+          );
+        }
+        // Some redirects also report ERR_ABORTED even though the page moved on.
       }
-      // A page with unsaved work answers "leave this page?"; dialogs are dismissed, so Chrome stays put
-      // and the navigation fails with net::ERR_ABORTED. Say so plainly instead of failing obscurely.
-      if (!/ERR_ABORTED|frame was detached/i.test(msg)) throw e;
-      if (s.page.url() === before && before !== 'about:blank') {
-        throw new Error(
-          `The page asked to stay open (it may have unsaved changes), so the tab is still on ${before}. Finish or save what's on this page first, or ask the user before leaving it.`,
-        );
-      }
-      // Some redirects also report ERR_ABORTED even though the page moved on.
     } finally {
       s.page.off('download', onDownload);
     }
-    await s.page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => undefined);
+    if (!downloaded) await s.page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => undefined);
     await this.emit(s);
+  }
+
+  /** Downloads of a page the session shows: kept, and reported in the next page summary. */
+  private watchDownloads(s: Session, page: Page) {
+    page.on('download', (d) => this.keepDownload(s, page, d));
+  }
+
+  /**
+   * A file the page downloaded (a Download button, an export, a link to a file). The browser parks it in a temporary
+   * folder it deletes later, so keep it where the user and the agent can find it: Documents\Bearo Drafts\Downloads and
+   * the library of the tab's profile. A test tab's downloads are reported but not kept.
+   */
+  private keepDownload(s: Session, page: Page, d: Download) {
+    const name = safeFileName(d.suggestedFilename() || 'download', 120, 'download');
+    const from = hostOf(/^https?:/i.test(d.url()) ? d.url() : page.url()) || 'the page';
+    const entry: PendingDownload = { name, done: Promise.resolve() };
+    s.downloadCount = (s.downloadCount ?? 0) + 1;
+    (s.downloads ??= []).push(entry);
+    entry.done = (async () => {
+      try {
+        const tmp = await d.path();
+        const size = (await fs.promises.stat(tmp)).size;
+        if (s.sandbox) {
+          entry.line = `Downloaded “${name}” (${sizeLabel(size)}) from ${from} (a test tab, so it wasn't kept).`;
+          return;
+        }
+        if (size > MAX_DOWNLOAD_BYTES) {
+          entry.line = `“${name}” downloaded from ${from}, but at ${sizeLabel(size)} it is more than Bearo keeps (${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB), so it wasn't saved. Ask the user to download it themselves if it's needed.`;
+          return;
+        }
+        const data = await fs.promises.readFile(tmp);
+        const mime = mimeFor(name);
+        const [{ extractFromBuffer }, { saveMadeFile }] = await Promise.all([import('../docs/ingest.js'), import('../docs/drafts.js')]);
+        // Sound, video and pictures aren't read here: transcribing or describing them costs a model call.
+        const text = /^(audio|video|image)\//.test(mime) ? '' : (await extractFromBuffer(data, mime).catch(() => ({ text: '' }))).text;
+        const { doc, file } = saveMadeFile({
+          profileId: s.profileId,
+          title: path.basename(name, path.extname(name)),
+          ext: path.extname(name).slice(1) || 'bin',
+          mime,
+          data,
+          text: truncate(text, 1_000_000),
+          folder: 'Downloads',
+          note: `downloaded in the browser from ${from}`,
+        });
+        log.info(`session ${s.id} downloaded ${name} (${sizeLabel(size)}) from ${from}`);
+        entry.line = `Downloaded “${name}” (${sizeLabel(size)}) from ${from}. Saved as ${file} (document ${doc.id}): read it with fs_read, or hand it to code_run with files: ["${doc.id}"].`;
+      } catch (e) {
+        const why = (await d.failure().catch(() => null)) || errMsg(e);
+        entry.line = `The download of “${name}” from ${from} failed: ${truncate(why, 160)}.`;
+      } finally {
+        // The browser keeps its copy until the tab's Chrome closes, which for Bearo may be never.
+        await d.delete().catch(() => undefined);
+      }
+    })();
+  }
+
+  /**
+   * What the tab downloaded since the agent last looked, a line each. Waits up to `waitMs` for downloads still under
+   * way (an export can take a while); one still going after that is said to be under way, and reported when it ends.
+   */
+  async takeDownloads(s: Session, waitMs = 20_000): Promise<string[]> {
+    const list = s.downloads;
+    if (!list?.length) return [];
+    // One already said to be under way isn't waited for again: a big file would hold up every step.
+    const open = list.filter((x) => x.line === undefined && !x.told);
+    if (open.length) await Promise.race([Promise.all(open.map((x) => x.done)), sleep(waitMs)]);
+    const out: string[] = [];
+    s.downloads = list.filter((x) => {
+      if (x.line !== undefined) {
+        out.push(x.line);
+        return false;
+      }
+      if (!x.told) out.push(`“${x.name}” is still downloading; where it is saved will be said when it finishes.`);
+      x.told = true;
+      return true;
+    });
+    return out;
+  }
+
+  /**
+   * After a click on something that names a file to download ("Microsoft Excel (.xlsx)", "Download PDF"): a site can
+   * take a few seconds to build the file, so wait (up to `maxMs`) for the download to start. Stops early if the page
+   * moves on instead.
+   */
+  async awaitDownload(s: Session, countBefore: number, maxMs = 8000): Promise<void> {
+    const page = s.page;
+    const url = page.url();
+    const end = Date.now() + maxMs;
+    while (Date.now() < end && (s.downloadCount ?? 0) <= countBefore && s.page === page && !page.isClosed() && page.url() === url) await sleep(200);
   }
 
   // ─── screencast ───────────────────────────────────────────────────────────
@@ -725,6 +838,11 @@ class BrowserManager {
       try {
         const r = await f.evaluate(SNAPSHOT_FN, [n === 0 ? '' : `${n}:`, s.nextRef ?? 1] as [string, number]);
         if (!r) continue;
+        // innerText leaves out what web components draw inside themselves: read those pages through them.
+        if (r.shadow) {
+          const deep = await f.evaluate(DEEP_TEXT_FN, null).catch(() => '');
+          if (deep.trim()) r.text = deep.replace(/\n{3,}/g, '\n\n').slice(0, 6000) + r.graphics;
+        }
         s.nextRef = Math.max(s.nextRef ?? 1, r.next);
         for (const [id, l] of r.labels) labels.set(id, l);
         // A frame big enough to hold the page's content (an embedded tool, a form, a player), not an ad or a widget.
@@ -781,12 +899,11 @@ class BrowserManager {
    * typed (a phone box) or only listens to key presses ends up with the text appended or garbled that way, so it is
    * then cleared the way a person would (select all, delete) and typed key by key.
    */
-  async enterText(s: Session, ref: string, text: string): Promise<{ value: string; same: boolean }> {
+  async enterText(s: Session, ref: string, text: string, opts: { commit?: boolean } = {}): Promise<Typed> {
     const loc = await this.need(s, ref);
-    const info = await loc.evaluate((el) => ({
-      editable: (el as HTMLElement).isContentEditable && !/^(INPUT|TEXTAREA)$/.test(el.tagName),
-      type: ((el as HTMLInputElement).type || '').toLowerCase(),
-    }));
+    const info = await loc.evaluate(FIELD_INFO_FN);
+    // Say at once why a field can't take text, rather than wait for a timeout that says nothing.
+    if (info.stuck) throw new Error(`Can't type into ${ref}: ${info.stuck}.`);
     const read = () =>
       loc
         .evaluate((el) => String(/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) ? (el as HTMLInputElement).value : (el as HTMLElement).innerText) || '')
@@ -799,8 +916,7 @@ class BrowserManager {
       await s.page.keyboard.press(selectAll);
       if (want) await s.page.keyboard.insertText(want);
       else await s.page.keyboard.press('Backspace');
-      const value = await read();
-      return { value, same: sameText(value, want) };
+      return this.afterTyping(loc, want, info.listy, false);
     }
     let filled = true;
     await loc.fill(want, { timeout: 8000 }).catch((e: unknown) => {
@@ -808,8 +924,8 @@ class BrowserManager {
       if (!/cannot type|malformed value|not an <input>/i.test(String(e))) throw e;
       filled = false;
     });
-    let value = await read();
-    if (filled && sameText(value, want)) return { value, same: true };
+    const commit = opts.commit !== false;
+    if (filled && sameText(await read(), want)) return this.afterTyping(loc, want, info.listy, commit);
     await loc.focus({ timeout: 5000 }).catch(() => undefined);
     await s.page.keyboard.press(selectAll);
     await s.page.keyboard.press('Backspace');
@@ -821,9 +937,131 @@ class BrowserManager {
           i.dispatchEvent(new Event('input', { bubbles: true }));
         })
         .catch(() => undefined);
-    if (want) await loc.pressSequentially(want, { delay: 25, timeout: 15_000 });
-    value = await read();
-    return { value, same: sameText(value, want) };
+    // Typed key by key, a line break would be the Enter key, which can send the form or the message: line breaks go
+    // in as text instead.
+    // A one-line box can't hold a line break at all, and inserting one into it submits its form: there they're dropped.
+    const oneLine = await loc.evaluate((el) => el.tagName === 'INPUT').catch(() => true);
+    if (want)
+      for (const [i, line] of want.split(/\r\n|\r|\n/).entries()) {
+        if (i && !oneLine) await s.page.keyboard.insertText('\n');
+        if (line) await loc.pressSequentially(line, { delay: 25, timeout: 15_000 });
+      }
+    return this.afterTyping(loc, want, info.listy, commit);
+  }
+
+  /**
+   * After typing: let the field take it (leave the field, as a person moving on would: many sites format, check or
+   * only save a value then), or, for a box that suggests as you type, give its suggestions a moment to show. Then read
+   * what it holds, whether the page flags it, and the suggestions it shows.
+   */
+  private async afterTyping(loc: Locator, want: string, listy: boolean, commit: boolean): Promise<Typed> {
+    if (listy) await sleep(450);
+    else if (commit) {
+      await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => undefined);
+      await sleep(150);
+    }
+    const r = await loc.evaluate(AFTER_TYPING_FN, listy).catch(() => null);
+    // The page replaced the field as it took the value: nothing to compare.
+    if (!r) return { value: want, same: true };
+    return { value: r.value, same: sameText(r.value, want), ...(r.invalid ? { invalid: r.invalid } : {}), ...(r.suggestions.length ? { suggestions: r.suggestions } : {}) };
+  }
+
+  /**
+   * Why an element can't be clicked or filled (a click or fill that timed out says nothing useful): disabled,
+   * read-only, hidden, or something on top of it (a cookie banner, a dialog, a tooltip). '' when nothing is found.
+   */
+  async whyStuck(s: Session, ref: string): Promise<string> {
+    let loc: Locator;
+    try {
+      loc = this.locator(s, ref);
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+    if (!(await loc.count().catch(() => 0))) return 'it is no longer on the page (take a new snapshot)';
+    return loc
+      .evaluate((el) => {
+        const h = el as HTMLInputElement;
+        const clean = (x: string | null | undefined) => (x ?? '').replace(/\s+/g, ' ').trim();
+        if (h.disabled || h.closest('fieldset[disabled]') || h.getAttribute('aria-disabled') === 'true') return 'it is disabled (the page may want something else filled in or chosen first)';
+        if (/^(INPUT|TEXTAREA)$/.test(h.tagName) && (h.readOnly || h.getAttribute('aria-readonly') === 'true')) return 'it is read-only (the page fills it in itself, or it opens a picker when clicked)';
+        const cs = getComputedStyle(h);
+        let r = h.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1 || cs.visibility === 'hidden' || cs.display === 'none') return 'it is hidden right now (it may show after another step)';
+        if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) {
+          h.scrollIntoView({ block: 'center', inline: 'center' });
+          r = h.getBoundingClientRect();
+        }
+        // Inside a web component the page only sees the component itself: ask the component what's at that point.
+        const root = h.getRootNode() as Document | ShadowRoot;
+        const top = (typeof root.elementFromPoint === 'function' ? root : document).elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        if (top && top !== h && !h.contains(top) && !top.contains(h)) {
+          const box = top.closest('dialog, [role=dialog], [role=alertdialog], [aria-modal=true], [class*=modal], [class*=overlay], [class*=banner], [class*=cookie], [id*=cookie], [class*=popup], [class*=tooltip]') ?? top;
+          const t = clean((box as HTMLElement).innerText).slice(0, 90);
+          return `something is covering it${t ? `: “${t}”` : ''} (close or answer that first)`;
+        }
+        return '';
+      })
+      .catch(() => '');
+  }
+
+  /**
+   * Click a ref, and say when the click didn't reach it. A page that moves as it is clicked (a video or an ad
+   * finishing loading above a button) can put something else under the pointer between aiming and pressing: the
+   * press then lands on that instead, and the page read afterwards looks as if the button had been pressed.
+   * Returns what went wrong for the agent, or null when the press reached the element (or the click loaded a page).
+   */
+  async clickChecked(s: Session, loc: Locator, ref: string, timeout: number): Promise<string | null> {
+    const handle = await loc.elementHandle({ timeout: 2000 }).catch(() => null);
+    const frame = handle ? await handle.ownerFrame().catch(() => null) : null;
+    // Watch, in the element's own document, what the first press of this click actually lands on.
+    const armed = handle
+      ? await handle
+          .evaluate((el) => {
+            if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') return false;
+            const w = window as unknown as { __dotHit?: string | null; __dotHitOff?: () => void };
+            // One watch at a time: an earlier click's watch would judge this click against its own element.
+            w.__dotHitOff?.();
+            w.__dotHit = null;
+            const types = ['pointerdown', 'mousedown', 'click'];
+            const on = (ev: Event) => {
+              if (w.__dotHit === '') return;
+              const path = ev.composedPath();
+              const t = path[0] as HTMLElement | undefined;
+              const label = (t?.closest?.('label') ?? null) as HTMLLabelElement | null;
+              const reached = path.includes(el) || (!!label && (label.control === el || label.contains(el)));
+              const said = (t?.getAttribute?.('aria-label') || t?.innerText || t?.getAttribute?.('title') || '').replace(/\s+/g, ' ').trim();
+              // A press that reached it counts even after one that didn't (Playwright holds back a press that lands on
+              // the wrong thing and tries again).
+              if (reached) w.__dotHit = '';
+              else if (w.__dotHit === null) w.__dotHit = said.slice(0, 60) || `a ${t?.tagName?.toLowerCase() || 'part of the page'}`;
+            };
+            const off = () => {
+              types.forEach((type) => window.removeEventListener(type, on, { capture: true }));
+              if (w.__dotHitOff === off) w.__dotHitOff = undefined;
+            };
+            w.__dotHitOff = off;
+            for (const type of types) window.addEventListener(type, on, { capture: true });
+            setTimeout(off, 15_000);
+            return true;
+          })
+          .catch(() => false)
+      : false;
+    await handle?.dispose().catch(() => undefined);
+    const url = s.page.url();
+    await loc.click({ timeout });
+    if (!armed || !frame || frame.isDetached() || s.page.url() !== url) return null;
+    // undefined: the frame holds a new document now, so the click loaded something.
+    const hit = await frame
+      .evaluate(() => {
+        const w = window as unknown as { __dotHit?: string | null; __dotHitOff?: () => void };
+        w.__dotHitOff?.();
+        return w.__dotHit;
+      })
+      .catch(() => undefined);
+    if (hit === undefined || hit === '') return null;
+    if (hit === null)
+      return `the click may not have reached ${ref}: nothing on its page felt it, so it most likely landed on an embedded frame over it (a video, an ad) or the page moved as it was clicked. Look at the page and click ${ref} again if nothing happened`;
+    return `the click landed on “${hit}”, not on ${ref} (the page moved as it was clicked), so ${ref} was most likely not pressed. Look at the page, then click ${ref} again`;
   }
 
   /**
@@ -853,6 +1091,8 @@ class BrowserManager {
    * first element `selector` matches in any of them (a frame's element gives that frame's text).
    */
   async extractText(s: Session, selector?: string): Promise<string> {
+    // "body" or "html" means the whole page, and the whole page includes its frames.
+    if (selector && /^\s*(html|body|html\s*>?\s*body)\s*$/i.test(selector)) selector = undefined;
     const parts: string[] = [];
     for (const { f, n } of this.liveFrames(s)) {
       try {
@@ -861,14 +1101,14 @@ class BrowserManager {
           if (!h) continue;
           const inner = await h.contentFrame().catch(() => null);
           const t = inner
-            ? await inner.evaluate(() => document.body?.innerText ?? '')
-            : await h.evaluate((el) => (el as HTMLElement).innerText ?? el.textContent ?? '');
+            ? await inner.evaluate(DEEP_TEXT_FN, null)
+            : await h.evaluate(DEEP_TEXT_FN);
           await h.dispose().catch(() => undefined);
           return t;
         }
-        const t = await f.evaluate(() => document.body?.innerText ?? '');
+        const t = await f.evaluate(DEEP_TEXT_FN, null);
         if (n === 0) parts.push(t);
-        else if (t.trim().length >= 40) parts.push(`\n\n— frame ${n} (${hostOf(f.url()) || 'embedded'}) —\n${t}`);
+        else if (t.trim().length >= 40 && !AD_HOST.test(hostOf(f.url()))) parts.push(`\n\n— frame ${n} (${hostOf(f.url()) || 'embedded'}) —\n${t}`);
       } catch {
         /* detached mid-read */
       }
@@ -892,7 +1132,18 @@ class BrowserManager {
     const loc = await this.need(s, ref);
     return loc.evaluate((el: Element) => {
       const h = el as HTMLElement;
-      const form = h.closest('form');
+      // closest() stops at a web component's edge, but a form-associated component (a Submit or Next inside it) sends
+      // the form it sits in: look past each edge, and note when one of those components was crossed.
+      const formAssociated = (e: Element) => !!(customElements.get(e.localName) as unknown as { formAssociated?: boolean } | undefined)?.formAssociated;
+      let form: HTMLFormElement | null = h.closest('form');
+      let viaComponent = false;
+      for (let e: Element = h; !form; ) {
+        const host = (e.getRootNode() as ShadowRoot).host as Element | undefined;
+        if (!host) break;
+        if (formAssociated(host)) viaComponent = true;
+        form = host.closest('form');
+        e = host;
+      }
       const type = (h.getAttribute('type') || '').toLowerCase();
       const tag = h.tagName.toLowerCase();
       const clean = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
@@ -904,7 +1155,8 @@ class BrowserManager {
       if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
         for (const l of Array.from((h as HTMLInputElement).labels ?? [])) parts.push(clean((l as HTMLElement).innerText));
       }
-      for (const id of (h.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)) parts.push(clean((document.getElementById(id) as HTMLElement | null)?.innerText));
+      const home = h.getRootNode() as Document | ShadowRoot;
+      for (const id of (h.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)) parts.push(clean(((home.getElementById?.(id) ?? document.getElementById(id)) as HTMLElement | null)?.innerText));
       if (!parts.some(Boolean)) parts.push(clean(h.getAttribute('title')), clean(h.getAttribute('alt')));
       const text = [...new Set(parts.filter(Boolean))].join(' · ').slice(0, 300);
       // A form that says method="get" only loads a page (search, filters, sort): it can't send a message or save
@@ -943,6 +1195,10 @@ class BrowserManager {
         const lbl = Array.from(i.labels ?? []).map((l) => (l as HTMLElement).innerText).join(' ');
         return PERSONAL.test([i.name, i.id, i.getAttribute('autocomplete'), i.getAttribute('aria-label'), i.getAttribute('placeholder'), lbl].filter(Boolean).join(' '));
       });
+      const nativeToggle =
+        (tag === 'input' && (type === 'checkbox' || type === 'radio')) ||
+        (tag === 'label' && /^(checkbox|radio)$/.test(((h as HTMLLabelElement).control as HTMLInputElement | null)?.type || ''));
+      const toggle = nativeToggle || /^(checkbox|radio|switch|menuitemcheckbox|menuitemradio)$/.test(h.getAttribute('role') || '');
       return {
         tag,
         type,
@@ -955,12 +1211,98 @@ class BrowserManager {
         /** In a form that takes a password, file, message, email or phone number. */
         personalForm: !!form && personal,
         inFilters,
-        isSubmit: type === 'submit' || (tag === 'button' && !!form && (type === '' || type === 'submit')),
+        isSubmit:
+          type === 'submit' ||
+          (tag === 'button' && !!h.closest('form') && (type === '' || type === 'submit')) ||
+          (viaComponent && ((tag === 'button' && type !== 'button' && type !== 'reset') || h.getAttribute('role') === 'button')),
+        /** A checkbox, radio button or switch (or the label of one). */
+        toggle,
+        /**
+         * A toggle that only ticks or picks and sends nothing by itself: a real checkbox or radio button (or its label).
+         * A switch acts at once as often as not ("Publish site"), in a form or not, and a <button role=switch> in a form
+         * is its submit button, so neither gets this pass.
+         */
+        quietToggle: nativeToggle,
         isFile: tag === 'input' && type === 'file',
         isPassword: tag === 'input' && type === 'password',
         href: tag === 'a' ? (h as HTMLAnchorElement).href : null,
       };
     }).then(async (d) => ({ ...d, isSearch: await loc.evaluate(SEARCH_FIELD_FN).catch(() => false) }));
+  }
+
+  /**
+   * A "value" given for a radio button or checkbox, which can't be typed into: which ref to click for it, if any.
+   * Radio: the option in the same group whose label or value says `value` (or this one for "yes"/"true", or the Nth
+   * for a number that names no option). Checkbox: this one, when clicking it gets to the state `value` asks for.
+   * Null when this ref isn't a radio button or checkbox.
+   */
+  async toggleTarget(
+    s: Session,
+    ref: string,
+    value: string,
+  ): Promise<{ kind: 'radio' | 'checkbox'; target: string | null; already: boolean; label: string; options: string[]; ticks?: boolean } | null> {
+    const loc = await this.need(s, ref);
+    const prefix = String(ref).includes(':') ? `${String(ref).split(':')[0]}:` : '';
+    const r = await loc.evaluate((el: Element, want: string) => {
+      const role = el.getAttribute('role') || '';
+      const input = el.tagName === 'INPUT' ? (el as HTMLInputElement) : null;
+      const kind = input && /^(radio|checkbox)$/i.test(input.type) ? (input.type.toLowerCase() as 'radio' | 'checkbox') : /^(menuitem)?radio$/.test(role) ? 'radio' : /^(checkbox|switch|menuitemcheckbox)$/.test(role) ? 'checkbox' : null;
+      if (!kind) return null;
+      const clean = (t: string | null | undefined) => (t ?? '').replace(/\s+/g, ' ').trim();
+      const labelOf = (e: Element) => {
+        const i = e as HTMLInputElement;
+        const parts = [clean(e.getAttribute('aria-label')), ...Array.from(i.labels ?? []).map((l) => clean((l as HTMLElement).innerText))];
+        const home = e.getRootNode() as Document | ShadowRoot;
+        for (const id of (e.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)) parts.push(clean((home.getElementById?.(id) ?? document.getElementById(id))?.textContent));
+        if (e.tagName !== 'INPUT') parts.push(clean((e as HTMLElement).innerText));
+        if (!parts.some(Boolean)) parts.push(clean((e.closest('label') as HTMLElement | null)?.innerText));
+        return parts.find(Boolean) ?? '';
+      };
+      const isOn = (e: Element) => (e.tagName === 'INPUT' ? (e as HTMLInputElement).checked : e.getAttribute('aria-checked') === 'true');
+      // The option's own [ref] from the snapshot, so its click gets the usual checks (one it didn't list gets a spare).
+      const refOf = (e: Element | null) => {
+        if (!e) return null;
+        const have = e.getAttribute('data-dot-ref');
+        if (have) return have;
+        const unmark = (r: Document | ShadowRoot): void =>
+          r.querySelectorAll('*').forEach((x) => {
+            if (x.getAttribute('data-dot-ref') === '9997') x.removeAttribute('data-dot-ref');
+            if (x.shadowRoot) unmark(x.shadowRoot);
+          });
+        unmark(document);
+        e.setAttribute('data-dot-ref', '9997');
+        return '9997';
+      };
+      const w = clean(want).toLowerCase();
+      const YES = /^(true|yes|on|checked|check|tick|ticked|selected|select|x|✓|✔)$/i;
+      const NO = /^(false|no|off|unchecked|uncheck|untick|unticked|clear|none|deselect)$/i;
+      const self = { label: labelOf(el), value: (input?.value ?? '').toLowerCase() };
+      const mine = (lbl: string, val: string) => !!w && (lbl.toLowerCase() === w || (!!val && val === w));
+      if (kind === 'checkbox') {
+        const on = isOn(el);
+        const wantOn = YES.test(w) || w === '1' || mine(self.label, self.value) ? true : NO.test(w) || w === '0' ? false : null;
+        if (wantOn === null) return { kind, target: null as string | null, already: false, label: self.label, options: [] as string[] };
+        return { kind, target: wantOn === on ? null : refOf(el), already: wantOn === on, label: self.label, options: [] as string[], ticks: wantOn };
+      }
+      // The radio group: same name in the same form, or the same role="radiogroup".
+      let group: Element[] = [el];
+      if (input?.name) group = Array.from((input.form ?? (input.getRootNode() as Document | ShadowRoot)).querySelectorAll(`input[type=radio]`)).filter((x) => (x as HTMLInputElement).name === input.name);
+      else {
+        const g = el.closest('[role=radiogroup]');
+        if (g) group = Array.from(g.querySelectorAll('[role=radio], input[type=radio]'));
+      }
+      const opts = group.map((e) => ({ e, label: labelOf(e), value: (e.tagName === 'INPUT' ? (e as HTMLInputElement).value : '').toLowerCase() }));
+      const n = /^\d{1,2}$/.test(w) ? Number(w) : 0;
+      const pick =
+        opts.find((o) => mine(o.label, o.value)) ??
+        (YES.test(w) ? opts.find((o) => o.e === el) : undefined) ??
+        opts.find((o) => !!w && w.length > 2 && o.label.toLowerCase().includes(w)) ??
+        (n >= 1 && n <= opts.length ? opts[n - 1] : undefined);
+      const on = !!pick && isOn(pick.e);
+      return { kind, target: pick && !on ? refOf(pick.e) : null, already: on, label: pick?.label ?? self.label, options: opts.map((o) => o.label || o.value).slice(0, 12) };
+    }, value);
+    if (!r) return null;
+    return { ...r, target: r.target ? `${prefix}${r.target}` : null };
   }
 
   /** Is this ref a native <select>? */
@@ -977,13 +1319,17 @@ class BrowserManager {
     s: Session,
     ref: string,
     option: string,
-    /** Says why an entry must not be clicked from here ("Delete account" in an actions menu), or null. */
-    refuse?: (label: string, kind: string) => string | null,
+    /**
+     * Says why an entry must not be clicked from here ("Delete account" in an actions menu, an "OK" that confirms a
+     * deletion), or null. Given the entry's ref, to check it as a click would be.
+     */
+    refuse?: (label: string, kind: string, ref: string) => string | null | Promise<string | null>,
   ): Promise<{ chosen: string | null; seen: string[]; shows?: string; refused?: string; textbox?: boolean }> {
     const loc = await this.need(s, ref);
-    const { tag, textbox } = await loc
+    const { tag, textbox, secret } = await loc
       .evaluate((el) => {
         const tag = el.tagName.toLowerCase();
+        const secret = (tag === 'input' && (el as HTMLInputElement).type.toLowerCase() === 'password') || el.hasAttribute('data-bearo-cred');
         // A plain text box: no list role, no suggestions it says it shows.
         const listy =
           /combobox|listbox|searchbox/.test(el.getAttribute('role') || '') ||
@@ -992,9 +1338,11 @@ class BrowserManager {
           el.hasAttribute('aria-expanded') ||
           el.hasAttribute('list') ||
           /autocomplete|typeahead|combo|select|search|suggest/i.test(`${typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''} ${el.id}`);
-        return { tag, textbox: (tag === 'input' || tag === 'textarea') && !listy };
+        return { tag, textbox: (tag === 'input' || tag === 'textarea') && !listy, secret };
       })
-      .catch(() => ({ tag: '', textbox: false }));
+      .catch(() => ({ tag: '', textbox: false, secret: false }));
+    // Picking types the option into a box first: never into a password box.
+    if (secret) throw new Error('Refusing to type into a password field. Use browser_fill_credential.');
     const want = option.replace(/\s+/g, ' ').trim();
     if (tag === 'select') {
       const opts = await loc.evaluate((el) => Array.from((el as HTMLSelectElement).options).map((o) => ({ label: o.text.replace(/\s+/g, ' ').trim(), value: o.value })));
@@ -1032,6 +1380,13 @@ class BrowserManager {
         const clean = (x: string | null | undefined) => (x ?? '').replace(/\s+/g, ' ').trim();
         const w = clean(wanted).toLowerCase();
         const tr = trigger.getBoundingClientRect();
+        // The list the box says it opens (aria-controls / aria-owns, or a <datalist>).
+        const root = trigger.getRootNode() as Document | ShadowRoot;
+        const controlled = ['aria-controls', 'aria-owns', 'list']
+          .flatMap((a) => (trigger.getAttribute(a) || '').split(/\s+/))
+          .filter(Boolean)
+          .map((id) => root.getElementById?.(id) ?? document.getElementById(id))
+          .filter((x): x is HTMLElement => !!x);
         const before = (window as unknown as { __dotShown?: WeakSet<Element> }).__dotShown;
         const visible = (el: Element) => {
           const r = el.getBoundingClientRect();
@@ -1058,6 +1413,10 @@ class BrowserManager {
           if (optionish && listed.length < 40) listed.push(text);
           const exact = t === w;
           if (!exact && !(t.startsWith(w) && t.length - w.length <= 12)) continue;
+          // A button or link outside any list (a dialog's OK, a Send, a form's Continue) is never a list entry.
+          const inList =
+            controlled.some((c) => c.contains(el)) || !!el.closest('[role=listbox], [role=menu], [role=menubar], [role=tree], [role=option], [role=menuitem], ul, ol, datalist');
+          if (!inList && el.closest('button, a[href], input, textarea, select, [role=button], [role=link], [role=switch], [role=checkbox], [role=tab]')) continue;
           const r = el.getBoundingClientRect();
           const score =
             (exact ? 4 : 0) +
@@ -1073,7 +1432,12 @@ class BrowserManager {
         }
         const seen = appeared.length ? appeared : listed;
         if (!best) return { label: null, seen, opened: appeared.length > 0, kind: '' };
-        document.querySelectorAll('[data-dot-ref="9998"]').forEach((e) => e.removeAttribute('data-dot-ref'));
+        const unmark = (r: Document | ShadowRoot): void =>
+          r.querySelectorAll('*').forEach((x) => {
+            if (x.getAttribute('data-dot-ref') === '9998') x.removeAttribute('data-dot-ref');
+            if (x.shadowRoot) unmark(x.shadowRoot);
+          });
+        unmark(document);
         best.setAttribute('data-dot-ref', '9998');
         const b = best as HTMLElement;
         // An entry that is really a button or link (an actions menu's "Delete") does something when clicked.
@@ -1082,7 +1446,7 @@ class BrowserManager {
         return { label: clean(b.innerText), seen, opened: appeared.length > 0, kind };
       }, want)
       .catch(() => ({ label: null as string | null, seen: [] as string[], opened: false, kind: '' }));
-    const no = found.label ? refuse?.(found.label, found.kind) : null;
+    const no = found.label ? await refuse?.(found.label, found.kind, `${prefix}9998`) : null;
     if (!found.label || no) {
       // Leave the page as it was: an open list would sit over the next thing the agent clicks.
       await s.page.keyboard.press('Escape').catch(() => undefined);
@@ -1108,6 +1472,74 @@ class BrowserManager {
     return { chosen: found.label, seen: [] };
   }
 
+  /**
+   * A cell of a table or grid on the page (in any frame) by its row and column: a row number (1 = the first row under
+   * the headers) or words in the row, and a column header or number. The cell is marked for the steps that follow, and
+   * the box in it gets a [ref] if it has none.
+   */
+  async findCell(s: Session, row: string, column: string, table?: string): Promise<FoundCell> {
+    const problems: string[] = [];
+    for (const { f, n } of this.liveFrames(s)) {
+      const q: GridQuery = { mode: 'find', row, column, table, start: s.nextRef ?? 1 };
+      const r = await f.evaluate(GRID_FN, q).catch(() => null);
+      if (!r) continue;
+      if (r.next) s.nextRef = Math.max(s.nextRef ?? 1, r.next);
+      if (r.cell) {
+        const boxRef = r.cell.ref ? `${n === 0 ? '' : `${n}:`}${r.cell.ref}` : null;
+        if (boxRef) (s.labels ??= new Map()).set(boxRef, cellName(r.cell));
+        return { ...r.cell, frame: n, boxRef };
+      }
+      if (r.problem && r.problem !== NO_GRIDS) problems.push(n === 0 ? r.problem : `In frame ${n}: ${r.problem}`);
+    }
+    throw new Error(problems.join('\n') || `${NO_GRIDS} If the boxes are laid out without one, fill them by [ref] with browser_type or browser_fill_form.`);
+  }
+
+  /**
+   * A cell that shows only text until it's clicked (many grids put a box in it only while it is being edited): click
+   * it, then double-click it, until a box has focus. Returns that box's ref, or null if none opened.
+   */
+  async openCellEditor(s: Session, c: FoundCell): Promise<string | null> {
+    const frame = s.frames[c.frame];
+    if (!frame || frame.isDetached()) return null;
+    const target = frame.locator('[data-dot-cell="1"]').first();
+    for (const how of ['click', 'dblclick'] as const) {
+      const done = await (how === 'click' ? target.click({ timeout: 8000 }) : target.dblclick({ timeout: 8000 })).then(
+        () => true,
+        () => false,
+      );
+      if (!done) return null;
+      await sleep(250);
+      const r = await frame.evaluate(MARK_EDITOR_FN, s.nextRef ?? 1).catch(() => null);
+      if (!r) continue;
+      s.nextRef = Math.max(s.nextRef ?? 1, r.next);
+      const ref = `${c.frame === 0 ? '' : `${c.frame}:`}${r.ref}`;
+      (s.labels ??= new Map()).set(ref, cellName(c));
+      return ref;
+    }
+    return null;
+  }
+
+  /** What a cell found earlier shows now (by its position: the words that found it may be what changed). */
+  async readCell(s: Session, c: FoundCell): Promise<GridCell | null> {
+    const frame = s.frames[c.frame];
+    if (!frame || frame.isDetached()) return null;
+    // By its box when it has one (a grid that re-sorts as it takes a value moves it), else by position.
+    const q: GridQuery = { mode: 'cell', table: c.table, row: c.row, column: c.column, ref: c.boxRef ? c.boxRef.replace(/^\d+:/, '') : null };
+    const r = await frame.evaluate(GRID_FN, q).catch(() => null);
+    return r?.cell ?? null;
+  }
+
+  /** The page's tables and grids as rows under their headers, with what each cell shows (the values in boxes too). */
+  async readTables(s: Session, table?: string, maxRows = 60): Promise<string> {
+    const parts: string[] = [];
+    for (const { f, n } of this.liveFrames(s)) {
+      const q: GridQuery = { mode: 'read', table, maxRows };
+      const r = await f.evaluate(GRID_FN, q).catch(() => null);
+      if (r?.text) parts.push(n === 0 ? r.text : `— frame ${n} (${hostOf(f.url()) || 'embedded'}) —\n${r.text}`);
+    }
+    return parts.join('\n\n');
+  }
+
   /** The text of the dialog an element sits in ("Permanently delete 120 messages?"), or ''. */
   async dialogText(s: Session, ref: string): Promise<string> {
     return this.locator(s, ref)
@@ -1120,7 +1552,11 @@ class BrowserManager {
 
   /** Is the focused element a search box (so Enter only runs a search)? */
   async focusedIsSearch(s: Session): Promise<boolean> {
-    const handle = await s.page.evaluateHandle(() => document.activeElement);
+    const handle = await s.page.evaluateHandle(() => {
+      let a = document.activeElement;
+      while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+      return a;
+    });
     try {
       return await handle.evaluate(SEARCH_FIELD_FN);
     } catch {
@@ -1138,7 +1574,9 @@ class BrowserManager {
   async focusInfo(s: Session): Promise<FocusInfo> {
     return s.page
       .evaluate(() => {
-        const el = document.activeElement as HTMLElement | null;
+        // Focus inside a web component shows on the component; the field or button that has it is inside.
+        let el = document.activeElement as HTMLElement | null;
+        while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement as HTMLElement;
         const password = el?.tagName === 'INPUT' && (el as HTMLInputElement).type.toLowerCase() === 'password';
         // A field is named by its label, never by what's typed in it (that could be a password).
         const isField = !!el && (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable || (el.tagName === 'INPUT' && !/^(submit|button|image|reset)$/i.test((el as HTMLInputElement).type)));
@@ -1172,11 +1610,17 @@ class BrowserManager {
   async focusRef(s: Session): Promise<string | null> {
     return s.page
       .evaluate(() => {
-        const el = document.activeElement;
+        let el = document.activeElement;
+        while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
         if (!el || el === document.body || el === document.documentElement) return null;
         const have = el.getAttribute('data-dot-ref');
         if (have && /^\d+$/.test(have)) return have;
-        document.querySelectorAll('[data-dot-ref="9999"]').forEach((e) => e.removeAttribute('data-dot-ref'));
+        const unmark = (r: Document | ShadowRoot): void =>
+          r.querySelectorAll('*').forEach((x) => {
+            if (x.getAttribute('data-dot-ref') === '9999') x.removeAttribute('data-dot-ref');
+            if (x.shadowRoot) unmark(x.shadowRoot);
+          });
+        unmark(document);
         el.setAttribute('data-dot-ref', '9999');
         return '9999';
       })
@@ -1226,7 +1670,7 @@ class BrowserManager {
 
   /** The start of the page's visible text (to tell what kind of page a button is on). */
   async visibleText(s: Session, max = 3000): Promise<string> {
-    return s.page.evaluate((n) => (document.body?.innerText ?? '').replace(/\s+/g, ' ').slice(0, n), max).catch(() => '');
+    return (await s.page.evaluate(DEEP_TEXT_FN, null).catch(() => '')).replace(/\s+/g, ' ').slice(0, max);
   }
 
   async screenshot(s: Session, quality = 60): Promise<string> {
@@ -1269,6 +1713,136 @@ class BrowserManager {
   }
 }
 
+/** What a field holds after typing, and what the page said about it. */
+/** A cell of a table or grid, found by row and column (numbers are 1-based; `table` counts within its frame). */
+export interface GridCell {
+  table: number;
+  row: number;
+  column: number;
+  /** The row's own name (its first cell), and the column's header. */
+  rowName: string;
+  colName: string;
+  /** What the cell shows: its box's value, or its text. */
+  shows: string;
+  /** The ref number of its box (without a frame prefix), when it has one. */
+  ref: string | null;
+  /** The page flags it: its error message, or a plain note. */
+  invalid: string;
+  /**
+   * A cell with no box but a button, link or switch ("Delete", "Edit", a checkbox): its words. Clicking it would do
+   * something, so it is never clicked to open an editor.
+   */
+  action: string;
+}
+
+export interface FoundCell extends GridCell {
+  /** The frame it is in (0: the page itself). */
+  frame: number;
+  /** The full ref of its box ("2:14" in a frame), or null when it shows only text until clicked. */
+  boxRef: string | null;
+}
+
+type GridQuery =
+  | { mode: 'find'; row: string; column: string; table?: string; start: number }
+  | { mode: 'cell'; table: number; row: number; column: number; ref?: string | null }
+  | { mode: 'read'; table?: string; maxRows: number };
+
+interface GridAnswer {
+  cell?: GridCell;
+  next?: number;
+  problem?: string;
+  /** Read mode: the tables as text, one line per row. */
+  text?: string;
+}
+
+/** "row 2 (Cash) · Debit": a cell in words. */
+export function cellName(c: GridCell): string {
+  return `row ${c.row}${c.rowName ? ` (${c.rowName.slice(0, 40)})` : ''} · ${c.colName.slice(0, 40) || `column ${c.column}`}`;
+}
+
+export interface Typed {
+  value: string;
+  /** The value is what was typed, allowing for formatting (see sameText). */
+  same: boolean;
+  /** The page flags the field: its error message, or a plain note. */
+  invalid?: string;
+  /** Suggestions a typeahead box shows for what was typed. */
+  suggestions?: string[];
+}
+
+/** Runs inside the page. Whether a field can take text, what kind it is, and whether it suggests as you type. */
+const FIELD_INFO_FN = (el: Element) => {
+  const h = el as HTMLInputElement;
+  const tag = h.tagName;
+  const type = (h.type || '').toLowerCase();
+  const cls = typeof h.className === 'string' ? h.className : '';
+  let stuck = '';
+  if (h.disabled || h.closest('fieldset[disabled]') || h.getAttribute('aria-disabled') === 'true') stuck = 'it is disabled (the page may want something else filled in or chosen first)';
+  else if (/^(INPUT|TEXTAREA)$/.test(tag) && (h.readOnly || h.getAttribute('aria-readonly') === 'true'))
+    stuck = 'it is read-only (the page fills it in itself, or it opens a picker when clicked)';
+  const listy =
+    /combobox|searchbox/.test(h.getAttribute('role') || '') ||
+    h.hasAttribute('aria-autocomplete') ||
+    h.hasAttribute('aria-haspopup') ||
+    h.hasAttribute('list') ||
+    h.hasAttribute('aria-expanded') ||
+    type === 'search' ||
+    /autocomplete|typeahead|combo|suggest/i.test(`${cls} ${h.id}`);
+  return { editable: h.isContentEditable && !/^(INPUT|TEXTAREA)$/.test(tag), type, stuck, listy };
+};
+
+/** Runs inside the page, after typing: the field's value, the page's complaint about it, and any suggestions shown. */
+const AFTER_TYPING_FN = (el: Element, listy: boolean) => {
+  const f = el as HTMLInputElement;
+  const clean = (x: string | null | undefined) => (x ?? '').replace(/\s+/g, ' ').trim();
+  const visible = (e: Element) => {
+    const r = e.getBoundingClientRect();
+    const cs = getComputedStyle(e);
+    return r.width > 1 && r.height > 1 && cs.visibility !== 'hidden' && cs.display !== 'none';
+  };
+  const value = String((/^(INPUT|TEXTAREA|SELECT)$/.test(f.tagName) ? f.value : f.innerText) ?? '');
+  const cls = (e: Element) => (typeof (e as HTMLElement).className === 'string' ? (e as HTMLElement).className : '');
+  let invalid = '';
+  const flagged =
+    f.getAttribute('aria-invalid') === 'true' ||
+    /(^|[\s_-])(is-)?(invalid|error|has-error)($|[\s_-])/i.test(cls(f)) ||
+    (!!f.willValidate && !!f.validity && !f.validity.valid && value !== '');
+  if (flagged) {
+    for (const id of `${f.getAttribute('aria-errormessage') || ''} ${f.getAttribute('aria-describedby') || ''}`.split(/\s+/).filter(Boolean)) {
+      const e = (f.getRootNode() as Document | ShadowRoot).getElementById?.(id) ?? document.getElementById(id);
+      if (e && visible(e) && clean(e.innerText)) {
+        invalid = clean(e.innerText);
+        break;
+      }
+    }
+    // A message shown beside the field, in the box around it.
+    for (let p = f.parentElement, up = 0; p && up < 3 && !invalid; p = p.parentElement, up++) {
+      for (const e of Array.from(p.querySelectorAll('[role=alert], [aria-live], [class*=error], [class*=Error], [class*=invalid], [class*=feedback]'))) {
+        if (e === f || e.contains(f) || e.querySelector('input, select, textarea') || !visible(e)) continue;
+        const t = clean((e as HTMLElement).innerText);
+        if (t && t.length <= 140) {
+          invalid = t;
+          break;
+        }
+      }
+    }
+    if (!invalid) invalid = clean(f.validationMessage) || 'the page marks it as not valid';
+  }
+  const suggestions: string[] = [];
+  if (listy) {
+    const ids = `${f.getAttribute('aria-controls') || ''} ${f.getAttribute('aria-owns') || ''}`.split(/\s+/).filter(Boolean);
+    const boxes = ids.map((id) => (f.getRootNode() as Document | ShadowRoot).getElementById?.(id) ?? document.getElementById(id)).filter((b): b is HTMLElement => !!b);
+    for (const b of boxes.length ? boxes : [document.body]) {
+      for (const o of Array.from(b.querySelectorAll('[role=option], .pac-item'))) {
+        if (suggestions.length >= 6) break;
+        const t = clean((o as HTMLElement).innerText);
+        if (t && t.length <= 100 && visible(o) && !suggestions.includes(t)) suggestions.push(t);
+      }
+    }
+  }
+  return { value, invalid: invalid.slice(0, 160), suggestions };
+};
+
 /**
  * Does a field's value say what was typed, allowing for how sites format it: "2,200,000.00" for 2200000,
  * "(818) 555-0100" or "+1 818…" for 8185550100, "1G1RF…" for 1g1rf….
@@ -1305,13 +1879,23 @@ export const SEARCH_FIELD_FN = (el: Element | null): boolean => {
   const landmark = !!el.closest('[role="search"], search');
   const form = el.closest('form');
   if (!form) return fieldSays || landmark;
-  // Only fields a person can see and fill count: Google's search form carries a hidden <textarea name="csi">, and a
-  // hidden field holds the page's own data, not anything typed.
+  // Only fields a person can see and fill count: Google's search form carries a hidden <textarea name="csi"> (and
+  // zero-size or invisible helper boxes), and a hidden field holds the page's own data, not anything typed.
   const others = Array.from(form.querySelectorAll('input, textarea')).filter(
     (f) => f !== el && (f.getAttribute('type') || '').toLowerCase() !== 'hidden' && (f as HTMLElement).getClientRects().length > 0,
   );
-  if (others.some((f) => f.tagName === 'TEXTAREA' || ['password', 'email', 'tel', 'file'].includes((f.getAttribute('type') || '').toLowerCase()))) return false;
-  const visibleText = others.filter((f) => ['', 'text', 'search', 'number', 'url'].includes((f.getAttribute('type') || '').toLowerCase()));
+  // Anything personal counts however it's drawn.
+  if (others.some((f) => ['password', 'email', 'tel', 'file'].includes((f.getAttribute('type') || '').toLowerCase()))) return false;
+  const shown = (f: Element) => {
+    const r = f.getBoundingClientRect();
+    const cs = getComputedStyle(f);
+    return r.width > 2 && r.height > 2 && cs.visibility !== 'hidden' && Number(cs.opacity) > 0.05 && f.getAttribute('aria-hidden') !== 'true';
+  };
+  // Another box that is itself a search box (a second search field, an "ask a follow-up" box) doesn't make it a message form.
+  const searchish = (f: Element) => /^(combobox|searchbox)$/.test(f.getAttribute('role') || '') || (f.getAttribute('type') || '').toLowerCase() === 'search' || NAME.test(f.getAttribute('name') || '') || SEARCHY.test(words(f));
+  const fillable = others.filter((f) => shown(f) && !searchish(f));
+  if (fillable.some((f) => f.tagName === 'TEXTAREA')) return false;
+  const visibleText = fillable.filter((f) => ['', 'text', 'number', 'url'].includes((f.getAttribute('type') || '').toLowerCase()));
   if (visibleText.length > 1) return false;
   const action = form.getAttribute('action') || '';
   const formSays = landmark || SEARCHY.test(words(form)) || SEARCHY.test(form.getAttribute('aria-label') || '') || /search|\/sch\b|[?&](q|query|k|_nkw)=/i.test(action);
@@ -1323,6 +1907,392 @@ export const SEARCH_FIELD_FN = (el: Element | null): boolean => {
  * ref keeps it; a new one gets the tab's next unused number (`start`), so a ref the agent holds either still means
  * the same element or is gone.
  */
+/**
+ * Runs inside the page. The text a person sees in `root` (the page by default), including what web components draw
+ * inside themselves (their shadow DOM), which innerText leaves out. Without any, it is just innerText.
+ */
+const DEEP_TEXT_FN = (root: Element | null): string => {
+  const top = root ?? document.body;
+  if (!top) return '';
+  // Something that isn't drawn (a hidden frame's page, a hidden box) gives its raw source as innerText, scripts and all:
+  // a hidden page shows nothing, and a hidden box asked for by name gives its words without them.
+  if (!top.getClientRects().length && getComputedStyle(top).display !== 'contents') {
+    if (!root) return '';
+    const copy = top.cloneNode(true) as Element;
+    for (const x of Array.from(copy.querySelectorAll('script,style,noscript,template,link,meta'))) x.remove();
+    return (copy.textContent ?? '').replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
+  }
+  // The components in it (open shadow roots, at any depth), and every element on the way down to one.
+  const hosts: Element[] = [];
+  const find = (r: Element | ShadowRoot) => {
+    for (const el of Array.from(r.querySelectorAll('*'))) {
+      if (!el.shadowRoot) continue;
+      hosts.push(el);
+      find(el.shadowRoot);
+    }
+  };
+  if (top.shadowRoot) {
+    hosts.push(top);
+    find(top.shadowRoot);
+  }
+  find(top);
+  if (!hosts.length) return (top as HTMLElement).innerText ?? top.textContent ?? '';
+  const onPath = new Set<Element>();
+  const up = (from: Element) => {
+    for (let e: Element | null = from; e && !onPath.has(e); e = e === top ? null : (e.parentElement ?? ((e.getRootNode() as ShadowRoot).host || null))) onPath.add(e);
+  };
+  for (const h of hosts) up(h);
+  // A component's slots show the page's own content inside it, which innerText of the box around a slot leaves out.
+  for (const h of hosts) for (const sl of Array.from(h.shadowRoot!.querySelectorAll('slot'))) up(sl);
+  // Off the path, innerText as usual; on it, a walk through each component's own content and the slots it shows.
+  const textOf = (n: Node): string => {
+    if (n.nodeType === Node.TEXT_NODE) return (n.textContent ?? '').replace(/\s+/g, ' ');
+    if (n.nodeType !== Node.ELEMENT_NODE) return '';
+    const el = n as HTMLElement;
+    if (/^(STYLE|SCRIPT|TEMPLATE|NOSCRIPT|LINK|META|TITLE)$/.test(el.tagName)) return '';
+    if (el.tagName === 'BR') return '\n';
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none') return '';
+    const block = cs.display !== 'contents' && !cs.display.startsWith('inline');
+    let inner: string;
+    if (!onPath.has(el) && el.tagName !== 'SLOT') inner = cs.visibility === 'hidden' ? '' : (el.innerText ?? '');
+    else {
+      const slotted = el.tagName === 'SLOT' ? (el as HTMLSlotElement).assignedNodes({ flatten: true }) : [];
+      const kids: Node[] = el.shadowRoot ? Array.from(el.shadowRoot.childNodes) : slotted.length ? slotted : Array.from(el.childNodes);
+      inner = kids.map(textOf).join('');
+    }
+    return block ? `\n${inner}\n` : inner;
+  };
+  return textOf(top)
+    .replace(/[ \t]*\n[ \t]*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+};
+
+const NO_GRIDS = 'There are no tables or grids on this page.';
+
+/**
+ * Runs inside the page. Its tables and grids (HTML tables, and role=grid / treegrid / table), read as rows of cells
+ * under their column headers. "find" marks one cell (by a row number or words in the row, and a column header or
+ * number) and gives its box a ref if it has none; "cell" reads one cell by position; "read" gives whole tables, the
+ * values typed into their boxes included (innerText leaves those out).
+ */
+const GRID_FN = (q: GridQuery): GridAnswer => {
+  const NONE = 'There are no tables or grids on this page.';
+  const clean = (x: string | null | undefined) => (x ?? '').replace(/\s+/g, ' ').trim();
+  const norm = (x: string | null | undefined) => clean(x).toLowerCase();
+  const visible = (el: Element) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none';
+  };
+  const BOX =
+    'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=file]),textarea,select,[contenteditable=""],[contenteditable="true"],[role=textbox],[role=combobox],[role=spinbutton]';
+  const boxOf = (cell: Element): Element | null => (cell.matches(BOX) ? cell : (Array.from(cell.querySelectorAll(BOX)).find(visible) ?? null));
+  // A password (or a box a saved login went into) never shows its value: it would reach the AI.
+  const secret = (b: Element) => (b.tagName === 'INPUT' && (b as HTMLInputElement).type.toLowerCase() === 'password') || b.hasAttribute('data-bearo-cred');
+  const valueOf = (b: Element) =>
+    secret(b)
+      ? (b as HTMLInputElement).value
+        ? '••••'
+        : ''
+      : b.tagName === 'SELECT'
+      ? clean((b as HTMLSelectElement).selectedOptions[0]?.text)
+      : /^(INPUT|TEXTAREA)$/.test(b.tagName)
+        ? clean((b as HTMLInputElement).value)
+        : clean((b as HTMLElement).innerText);
+  const shows = (cell: Element | null): string => {
+    if (!cell) return '';
+    const b = boxOf(cell);
+    if (b) return valueOf(b);
+    const tick = cell.querySelector('input[type=checkbox], input[type=radio]') as HTMLInputElement | null;
+    const t = clean((cell as HTMLElement).innerText);
+    return tick ? `${tick.checked ? '[x]' : '[ ]'}${t ? ` ${t}` : ''}` : t;
+  };
+  const flagged = (cell: Element): string => {
+    const b = boxOf(cell) ?? cell;
+    for (const el of [b, cell]) {
+      const bad = el.getAttribute('aria-invalid') === 'true' || /\b(error|invalid|is-invalid|has-error)\b/i.test(typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : '');
+      if (!bad) continue;
+      const ids = (el.getAttribute('aria-errormessage') || el.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+      const said = ids.map((id) => clean(document.getElementById(id)?.innerText)).filter(Boolean).join(' ');
+      return (said || clean(el.getAttribute('title')) || 'marked as wrong').slice(0, 160);
+    }
+    return '';
+  };
+  const headerCell = (c: Element | null) => !!c && (c.tagName === 'TH' || c.getAttribute('role') === 'columnheader');
+
+  interface Grid {
+    name: string;
+    /** The last header row's text at each column, and every header row's text joined. */
+    heads: string[];
+    full: string[];
+    body: Array<Array<Element | null>>;
+  }
+  const grids: Grid[] = [];
+  const SEL = 'table, [role=grid], [role=treegrid], [role=table]';
+  const rowsOf = (t: Element) =>
+    t.tagName === 'TABLE' ? Array.from((t as HTMLTableElement).rows) : Array.from(t.querySelectorAll('[role=row]')).filter((r) => r.closest(SEL) === t);
+  const candidates = Array.from(document.querySelectorAll(SEL)).filter(
+    (t) => !/^(presentation|none)$/.test(t.getAttribute('role') || '') && visible(t) && rowsOf(t).filter(visible).length >= 2,
+  );
+  // A table with another table of rows inside it is the page's layout, not a grid.
+  const layout = new Set(candidates.filter((t) => candidates.some((o) => o !== t && t.contains(o))));
+  for (const t of candidates) {
+    if (layout.has(t)) continue;
+    const html = t.tagName === 'TABLE';
+    const rowEls = rowsOf(t);
+    // Each row as one entry per column: a cell spanning two columns fills both, and one spanning rows (a date beside
+    // the two lines of its entry) fills its column in the rows below as well. Rows are read top to bottom.
+    const carry: Array<{ c: Element; left: number } | undefined> = [];
+    const cellsOf = (r: Element): Array<Element | null> => {
+      const cs = html
+        ? Array.from((r as HTMLTableRowElement).cells)
+        : Array.from(r.querySelectorAll('[role=gridcell], [role=cell], [role=columnheader], [role=rowheader]')).filter((c) => c.closest('[role=row]') === r);
+      const out: Array<Element | null> = [];
+      const carried = () => {
+        for (let k = carry[out.length]; k && k.left > 0; k = carry[out.length]) {
+          k.left--;
+          out.push(k.c);
+        }
+      };
+      for (const c of cs) {
+        const at = Number(c.getAttribute('aria-colindex'));
+        // A grid that draws only the columns in view numbers them: keep each in its place.
+        if (!html && at > 0) while (out.length < at - 1) out.push(null);
+        if (html) carried();
+        const span = Math.max(1, html ? (c as HTMLTableCellElement).colSpan || 1 : Number(c.getAttribute('aria-colspan')) || 1);
+        const down = html ? Math.max(1, (c as HTMLTableCellElement).rowSpan || 1) : 1;
+        for (let i = 0; i < span; i++) {
+          if (down > 1) carry[out.length] = { c, left: down - 1 };
+          out.push(c);
+        }
+      }
+      if (html) carried();
+      return out;
+    };
+    const shown = rowEls.filter(visible);
+    const rows = shown.map(cellsOf).filter((r) => r.length);
+    if (rows.length < 2) continue;
+    // Header rows: those made of header cells, else the table's head, else a first row of words over rows of boxes.
+    let h = 0;
+    while (h < rows.length - 1 && rows[h]!.every((c) => !c || headerCell(c))) h++;
+    if (!h && html && (t as HTMLTableElement).tHead) h = Math.min(shown.filter((r) => r.parentElement === (t as HTMLTableElement).tHead).length, rows.length - 1);
+    if (!h && !rows[0]!.some((c) => c && boxOf(c)) && rows.slice(1).some((r) => r.some((c) => c && boxOf(c)))) h = 1;
+    const width = Math.max(...rows.map((r) => r.length));
+    const heads: string[] = [];
+    const full: string[] = [];
+    for (let i = 0; i < width; i++) {
+      const parts: string[] = [];
+      for (let k = 0; k < h; k++) {
+        const c = rows[k]![i];
+        const x = c ? clean((c as HTMLElement).innerText) || clean(c.getAttribute('aria-label')) : '';
+        if (x && !parts.includes(x)) parts.push(x);
+      }
+      const last = h ? rows[h - 1]![i] : null;
+      heads.push(last ? clean((last as HTMLElement).innerText) || clean(last.getAttribute('aria-label')) : '');
+      full.push(parts.join(' '));
+    }
+    const name = (() => {
+      const cap = html ? clean((t as HTMLTableElement).caption?.innerText) : '';
+      if (cap) return cap;
+      const al = clean(t.getAttribute('aria-label'));
+      if (al) return al;
+      const by = (t.getAttribute('aria-labelledby') || '')
+        .split(/\s+/)
+        .map((id) => clean(document.getElementById(id)?.innerText))
+        .filter(Boolean)
+        .join(' ');
+      if (by) return by;
+      // The heading just before it.
+      const HEAD = 'h1,h2,h3,h4,h5,h6,legend,[role=heading]';
+      for (let e: Element | null = t, up = 0; e && up < 4; e = e.parentElement, up++) {
+        for (let p = e.previousElementSibling, k = 0; p && k < 6; p = p.previousElementSibling, k++) {
+          const hs = p.matches(HEAD) ? [p] : Array.from(p.querySelectorAll(HEAD));
+          const hd = hs[hs.length - 1];
+          if (hd && clean((hd as HTMLElement).innerText)) return clean((hd as HTMLElement).innerText);
+        }
+      }
+      return '';
+    })().slice(0, 80);
+    grids.push({ name, heads, full, body: rows.slice(h) });
+  }
+  if (!grids.length) return { problem: NONE };
+
+  const wanted = (g: Grid, i: number, spec?: string) => {
+    if (!spec) return true;
+    if (/^\d+$/.test(spec.trim())) return Number(spec) === i + 1;
+    const w = norm(spec);
+    return norm(g.name).includes(w) || g.full.some((x) => norm(x) === w);
+  };
+  /** The first of `items` whose text is `want`, else starts with it, else (3+ letters) contains it. */
+  const match = (texts: string[], want: string): number => {
+    const w = norm(want);
+    if (!w) return -1;
+    let i = texts.findIndex((x) => norm(x) === w);
+    if (i < 0) i = texts.findIndex((x) => norm(x).startsWith(w));
+    if (i < 0 && w.length >= 3) i = texts.findIndex((x) => norm(x).includes(w));
+    return i;
+  };
+  const columnOf = (g: Grid, spec: string): number => {
+    // A number is the column's position, unless a header is exactly that number ("12/1" is not column 1).
+    if (/^\d+$/.test(spec.trim())) {
+      const w = norm(spec);
+      let i = g.heads.findIndex((x) => norm(x) === w);
+      if (i < 0) i = g.full.findIndex((x) => norm(x) === w);
+      if (i < 0 && Number(spec) >= 1 && Number(spec) <= g.full.length) i = Number(spec) - 1;
+      return i;
+    }
+    let i = match(g.heads, spec);
+    if (i < 0) i = match(g.full, spec);
+    return i;
+  };
+  const firstCell = (r: Array<Element | null>) => r.find((c) => c && shows(c)) ?? null;
+  const rowOf = (g: Grid, spec: string): number => {
+    if (/^\d+$/.test(spec.trim())) {
+      const n = Number(spec);
+      if (n >= 1 && n <= g.body.length) return n - 1;
+      // Past the end: only a cell that is exactly that number (an account number), never a row that starts with it.
+      return g.body.findIndex((r) => r.some((c) => c && norm(shows(c)) === spec.trim()));
+    }
+    // Words in the row: its first cell (an account, a date, a name) first, then any cell.
+    let i = match(g.body.map((r) => shows(firstCell(r))), spec);
+    if (i < 0) {
+      const w = norm(spec);
+      i = g.body.findIndex((r) => r.some((c) => c && norm(shows(c)) === w));
+    }
+    return i;
+  };
+  const summary = (g: Grid, i: number) => {
+    const cols = g.full.map((x, k) => x || `(column ${k + 1})`).slice(0, 12).join(' | ');
+    const firsts = g.body.slice(0, 4).map((r) => shows(firstCell(r)).slice(0, 30)).filter(Boolean);
+    return `table ${i + 1}${g.name ? ` “${g.name}”` : ''}: columns ${cols}; ${g.body.length} row${g.body.length === 1 ? '' : 's'}${firsts.length ? ` (starting ${firsts.map((x) => `“${x}”`).join(', ')})` : ''}`;
+  };
+  const ACT =
+    'button, a[href], input[type=submit], input[type=button], input[type=image], input[type=reset], input[type=checkbox], input[type=radio], [role=button], [role=link], [role=checkbox], [role=switch], [role=menuitem], [role=tab]';
+  const words = (a: Element) => clean((a as HTMLElement).innerText) || clean(a.getAttribute('aria-label')) || clean(a.getAttribute('title')) || clean((a as HTMLInputElement).value);
+  // What a click on something a script made clickable would do, by its words (or its click handler's).
+  const DOES = /\b(delete|remove|cancel|discard|clear|archive|trash|send|submit|post|pay|buy|order|approve|reject|confirm|accept|agree|publish|share|void|undo|reset|duplicate)\b|[✕✖✗×]|🗑/i;
+  /**
+   * A button, link or switch in a cell with no box: what it says. Besides real controls, something a script made
+   * clickable (a click handler, a pointer cursor, a tab stop) counts when its words or its handler say it acts, or when
+   * it is an icon with no words. (A cell that opens an editor when clicked says nothing of the kind.)
+   */
+  const actionIn = (cell: Element): string => {
+    if (boxOf(cell)) return '';
+    const a = cell.matches(ACT) ? cell : Array.from(cell.querySelectorAll(ACT)).find(visible);
+    if (a) return words(a) || a.tagName.toLowerCase();
+    for (const el of [cell, ...Array.from(cell.querySelectorAll('*'))]) {
+      if (el !== cell && !visible(el)) continue;
+      const tab = el.getAttribute('tabindex');
+      const scripted = el.hasAttribute('onclick') || (el !== cell && tab !== null && tab !== '-1') || (el !== cell && getComputedStyle(el).cursor === 'pointer');
+      if (!scripted) continue;
+      const w = words(el);
+      const icon = !w && el !== cell && (/^(svg|img|i)$/i.test(el.tagName) || !!el.querySelector('svg, img, i'));
+      if (icon || DOES.test(`${w} ${el.getAttribute('onclick') ?? ''}`)) return w || 'an icon button';
+    }
+    return '';
+  };
+  const info = (g: Grid, ti: number, ri: number, ci: number): GridCell | null => {
+    const r = g.body[ri];
+    const cell = r?.[ci];
+    if (!r || !cell) return null;
+    const label = r.find((c, k) => k !== ci && c && c !== cell && shows(c));
+    return {
+      table: ti + 1,
+      row: ri + 1,
+      column: ci + 1,
+      rowName: label ? shows(label) : '',
+      colName: g.full[ci] || '',
+      shows: shows(cell),
+      ref: boxOf(cell)?.getAttribute('data-dot-ref') ?? null,
+      invalid: flagged(cell),
+      action: actionIn(cell),
+    };
+  };
+
+  if (q.mode === 'cell') {
+    // The cell whose box has this ref, wherever the edit moved it; else the cell at the same position.
+    if (q.ref)
+      for (const [ti, g] of grids.entries())
+        for (const [ri, r] of g.body.entries())
+          for (const [ci, c] of r.entries())
+            if (c && boxOf(c)?.getAttribute('data-dot-ref') === q.ref) {
+              const hit = info(g, ti, ri, ci);
+              if (hit) return { cell: hit };
+            }
+    const g = grids[q.table - 1];
+    const c = g ? info(g, q.table - 1, q.row - 1, q.column - 1) : null;
+    return c ? { cell: c } : { problem: 'That cell is no longer on the page.' };
+  }
+
+  if (q.mode === 'read') {
+    const lines: string[] = [];
+    grids.forEach((g, i) => {
+      if (!wanted(g, i, q.table)) return;
+      const cols = g.full.map((x, k) => x || `(column ${k + 1})`);
+      lines.push(`Table ${i + 1}${g.name ? ` “${g.name}”` : ''}, ${g.body.length} row${g.body.length === 1 ? '' : 's'}:`);
+      lines.push(`| # | ${cols.join(' | ')} |`);
+      g.body.slice(0, q.maxRows).forEach((r, k) => {
+        // A cell spanning columns shows once.
+        const cells = cols.map((_, c) => (r[c] && r[c] !== r[c - 1] ? shows(r[c]!).replace(/\|/g, '/').slice(0, 60) : ''));
+        lines.push(`| ${k + 1} | ${cells.join(' | ')} |`);
+      });
+      if (g.body.length > q.maxRows) lines.push(`(${g.body.length - q.maxRows} more rows not shown)`);
+      lines.push('');
+    });
+    return lines.length ? { text: lines.join('\n').trim() } : { problem: `No table matches “${q.table}”. ${grids.map(summary).join('. ')}.` };
+  }
+
+  // Find: the first table (that matches `table`) with both the column and the row.
+  const asked = grids.map((g, i) => ({ g, i })).filter(({ g, i }) => wanted(g, i, q.table));
+  if (!asked.length) return { problem: `No table matches “${q.table}”. The page has ${grids.map(summary).join('; ')}.` };
+  let colMiss = true;
+  for (const { g, i } of asked) {
+    const ci = columnOf(g, q.column);
+    if (ci < 0) continue;
+    colMiss = false;
+    const ri = rowOf(g, q.row);
+    if (ri < 0) continue;
+    const c = info(g, i, ri, ci);
+    if (!c) continue;
+    const cell = g.body[ri]![ci]!;
+    // One cell marked at a time: the one the next steps act on.
+    for (const m of Array.from(document.querySelectorAll('[data-dot-cell]'))) m.removeAttribute('data-dot-cell');
+    cell.setAttribute('data-dot-cell', '1');
+    const box = boxOf(cell);
+    let next = q.start;
+    if (box && !box.getAttribute('data-dot-ref')) {
+      box.setAttribute('data-dot-ref', String(q.start));
+      next = q.start + 1;
+      c.ref = String(q.start);
+    }
+    return { cell: c, next };
+  }
+  const where = asked.map(({ g, i }) => summary(g, i)).join('; ');
+  if (colMiss) return { problem: `No column “${q.column}” here. The page has ${where}.` };
+  return { problem: `No row “${q.row}” here (rows are numbered from 1 under the headers, or found by words in them). The page has ${where}.` };
+};
+
+/** Runs inside the page. The box that has focus (a grid's editor, once a cell is clicked), given a ref if it has none. */
+const MARK_EDITOR_FN = (start: number): { ref: string; next: number } | null => {
+  let a: Element | null = document.activeElement;
+  while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+  if (!a || a === document.body || a === document.documentElement) return null;
+  const type = ((a as HTMLInputElement).type || '').toLowerCase();
+  const box =
+    (a.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|reset|image|hidden|file)$/.test(type)) ||
+    /^(TEXTAREA|SELECT)$/.test(a.tagName) ||
+    (a as HTMLElement).isContentEditable ||
+    /^(textbox|combobox|spinbutton)$/.test(a.getAttribute('role') || '');
+  if (!box) return null;
+  const had = a.getAttribute('data-dot-ref');
+  if (had) return { ref: had, next: start };
+  a.setAttribute('data-dot-ref', String(start));
+  return { ref: String(start), next: start + 1 };
+};
+
 const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
   const SEL =
     'a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[role=switch],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"])';
@@ -1335,13 +2305,31 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
     return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05;
   };
   const pointer = (el: Element | null) => !!el && getComputedStyle(el).cursor === 'pointer';
+  /** An element by id in the same document or web component as `near` (a component's ids are its own). */
+  const byId = (near: Element, id: string) => ((near.getRootNode() as Document | ShadowRoot).getElementById?.(id) ?? document.getElementById(id)) as HTMLElement | null;
+  // Every element, in page order. A page built from web components keeps their insides in shadow roots, which a
+  // plain query doesn't reach: walk into those too.
+  const flat = Array.from(document.body?.querySelectorAll('*') ?? []);
+  const shadow = flat.some((e) => !!e.shadowRoot);
+  let all = flat;
+  if (shadow) {
+    all = [];
+    const visit = (p: Element | ShadowRoot) => {
+      for (let c = p.firstElementChild; c; c = c.nextElementSibling) {
+        all.push(c);
+        if (c.shadowRoot) visit(c.shadowRoot);
+        visit(c);
+      }
+    };
+    if (document.body) visit(document.body);
+  }
 
   // 1. What can be clicked or filled. Besides real controls, the "cards" and "buttons" sites build from plain <div>s
   // with a click handler (React and friends attach those out of sight): the outermost element showing a pointer
   // cursor, with a few words in it and no real control inside.
   const picked: Array<{ h: HTMLElement; clickable: boolean }> = [];
   const area = innerWidth * innerHeight;
-  for (const el of Array.from(document.body?.querySelectorAll('*') ?? [])) {
+  for (const el of all) {
     if (picked.length >= 300) break;
     const h = el as HTMLElement;
     if (h.matches(SEL)) {
@@ -1360,9 +2348,9 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
   // from `start` (9998 and 9999 are for picking from a list and for the focused element). Anything no longer listed
   // loses its ref, so using it fails instead of acting on something hidden.
   const keep = new Set<Element>(picked.map((p) => p.h));
-  document.querySelectorAll('[data-dot-ref]').forEach((e) => {
-    if (!keep.has(e)) e.removeAttribute('data-dot-ref');
-  });
+  for (const e of shadow ? all : Array.from(document.querySelectorAll('[data-dot-ref]'))) {
+    if (!keep.has(e) && e.hasAttribute('data-dot-ref')) e.removeAttribute('data-dot-ref');
+  }
   const used = new Set<string>();
   let next = start;
   for (const { h } of picked) {
@@ -1385,7 +2373,7 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
     const by = (h.getAttribute('aria-labelledby') || '')
       .split(/\s+/)
       .filter(Boolean)
-      .map((id) => (document.getElementById(id) as HTMLElement | null)?.innerText ?? '')
+      .map((id) => byId(h, id)?.innerText ?? '')
       .join(' ');
     const labels = [...new Set(Array.from((h as HTMLInputElement).labels ?? []).map((l) => clean((l as HTMLElement).innerText)))].join(' ');
     return clean(h.getAttribute('aria-label')) || clean(by) || clean(labels);
@@ -1396,6 +2384,29 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
    * order's quantities, a timesheet) usually have no labels of their own, so this is the only way to tell them apart.
    * A table without headings is just layout, and says nothing.
    */
+  /** Each cell's column in a table, allowing for cells above that span rows and columns. Worked out once per table. */
+  const columnMaps = new Map<Element, Map<Element, number>>();
+  const columnsOf = (table: Element, rows: Element[], cellsOf: (r: Element) => Element[]): Map<Element, number> => {
+    const known = columnMaps.get(table);
+    if (known) return known;
+    const m = new Map<Element, number>();
+    const carry: number[] = [];
+    for (const r of rows) {
+      const busy = Array.from({ length: carry.length }, (_, i) => (carry[i] ?? 0) > 0);
+      for (let i = 0; i < carry.length; i++) if ((carry[i] ?? 0) > 0) carry[i] = carry[i]! - 1;
+      let k = 0;
+      for (const c of cellsOf(r)) {
+        while (busy[k]) k++;
+        m.set(c, k);
+        const across = Math.max(1, Number(c.getAttribute('colspan')) || 1);
+        const down = Math.max(1, Number(c.getAttribute('rowspan')) || 1);
+        if (down > 1) for (let i = 0; i < across; i++) carry[k + i] = Math.max(carry[k + i] ?? 0, down - 1);
+        k += across;
+      }
+    }
+    columnMaps.set(table, m);
+    return m;
+  };
   const cellName = (h: HTMLElement): string => {
     const cell = h.closest('td, th, [role=gridcell], [role=cell]');
     const row = cell?.parentElement;
@@ -1404,12 +2415,9 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
     const cellsOf = (r: Element) =>
       Array.from(r.children).filter((c) => /^(TD|TH)$/.test(c.tagName) || /^(gridcell|cell|columnheader|rowheader)$/.test(c.getAttribute('role') || ''));
     const span = (c: Element) => Math.max(1, Number(c.getAttribute('colspan')) || 1);
-    let col = 0;
-    for (const c of cellsOf(row)) {
-      if (c === cell) break;
-      col += span(c);
-    }
     const rows = Array.from(table.querySelectorAll('tr, [role=row]')).filter((r) => r.closest('table, [role=grid], [role=table], [role=treegrid]') === table);
+    const colOf = columnsOf(table, rows, cellsOf);
+    const col = colOf.get(cell) ?? 0;
     const heading = (r: Element) => {
       const cs = cellsOf(r);
       return cs.length > 1 && cs.every((c) => c.tagName === 'TH' || c.getAttribute('role') === 'columnheader') && !r.querySelector('input, select, textarea');
@@ -1417,30 +2425,29 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
     const head = [...rows].reverse().find((r) => r.parentElement?.tagName === 'THEAD' && r !== row) ?? rows.find((r) => r !== row && heading(r));
     let colName = '';
     if (head) {
-      let k = 0;
       for (const c of cellsOf(head)) {
+        const k = colOf.get(c) ?? 0;
         if (col >= k && col < k + span(c)) {
           colName = clean((c as HTMLElement).innerText);
           break;
         }
-        k += span(c);
       }
     }
     if (!colName) return '';
-    // The row: its heading cell, or what its first cell says or holds (the account chosen in that row).
+    // The row: its heading cell, or the first cell before the field that says or holds something (the item, the
+    // account chosen in that row). A placeholder ("Select…") or the row's own number ("1", "1.") says nothing.
+    const says = (x: string) => !!x && !/^(select|choose|--|—|-)/i.test(x) && !/^#?\d{1,3}[.)]?$/.test(x);
     const rcs = cellsOf(row);
-    const rh = rcs.find((c) => c !== cell && (c.tagName === 'TH' || c.getAttribute('role') === 'rowheader'));
-    let rowName = '';
-    if (rh) rowName = clean((rh as HTMLElement).innerText);
-    else if (rcs[0] && rcs[0] !== cell) {
-      const ctl = rcs[0].querySelector('select, input, textarea') as HTMLInputElement | HTMLSelectElement | null;
-      rowName = ctl
-        ? ctl.tagName === 'SELECT'
-          ? clean((ctl as HTMLSelectElement).selectedOptions[0]?.text)
-          : clean(ctl.value)
-        : clean((rcs[0] as HTMLElement).innerText);
+    const rh = rcs.find((c) => c !== cell && (c.tagName === 'TH' || c.getAttribute('role') === 'rowheader') && says(clean((c as HTMLElement).innerText)));
+    let rowName = rh ? clean((rh as HTMLElement).innerText) : '';
+    for (const c of rcs) {
+      if (rowName || c === cell) break;
+      const ctl = c.querySelector('select, input, textarea') as HTMLInputElement | HTMLSelectElement | null;
+      // (Never a password, or a box a saved login went into: the label would carry it to the AI.)
+      const hidden = !!ctl && ((ctl.tagName === 'INPUT' && (ctl as HTMLInputElement).type.toLowerCase() === 'password') || ctl.hasAttribute('data-bearo-cred'));
+      const t = !ctl ? clean((c as HTMLElement).innerText) : hidden ? '' : ctl.tagName === 'SELECT' ? clean((ctl as HTMLSelectElement).selectedOptions[0]?.text) : clean(ctl.value);
+      if (says(t)) rowName = t;
     }
-    if (/^(select|choose|--|—|-)/i.test(rowName)) rowName = '';
     const body = rows.filter((r) => r !== head && r.parentElement?.tagName !== 'THEAD' && !heading(r));
     const n = body.indexOf(row) + 1;
     return `${colName.slice(0, 40)}${n > 0 ? ` · row ${n}` : ''}${rowName ? `: ${rowName.slice(0, 40)}` : ''}`;
@@ -1477,7 +2484,7 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
     const legend = clean(h.closest('fieldset')?.querySelector('legend')?.textContent);
     if (legend) return legend;
     const grp = h.closest('[role=radiogroup], [role=group], [role=listbox]');
-    const g = grp && (clean(grp.getAttribute('aria-label')) || clean(document.getElementById(grp.getAttribute('aria-labelledby') || '')?.textContent));
+    const g = grp && (clean(grp.getAttribute('aria-label')) || clean(byId(grp, grp.getAttribute('aria-labelledby') || '')?.textContent));
     if (g) return g;
     // The short text just before it or the box it sits in (<div>Make</div><div class="dropdown">…), skipping its
     // sibling answers; a block with other controls in it belongs to something else.
@@ -1574,16 +2581,19 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
       }${disabled ? ' (disabled)' : ''}${required && !val ? ' (required)' : ''}${invalid ? ' (invalid)' : ''}${q ? ` — for "${q}"` : ''}${options}${href}${inView ? '' : ' (offscreen)'}`,
     );
   }
-  let text = (document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
+  // A page that isn't drawn (a hidden frame's) gives its raw source as innerText, scripts and all: it shows nothing.
+  const drawn = !!document.body && (document.body.getClientRects().length > 0 || getComputedStyle(document.body).display === 'contents');
+  const text = ((drawn && document.body.innerText) || '').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
   // Tiles and icons that say what they mean only in a label (a game board's colors, a star rating, a status dot).
   const labeled: string[] = [];
-  for (const el of Array.from(document.querySelectorAll('[role="img"][aria-label]:not(img)'))) {
+  const IMG = '[role="img"][aria-label]:not(img)';
+  for (const el of shadow ? all.filter((e) => e.matches(IMG)) : Array.from(document.querySelectorAll(IMG))) {
     if (labeled.length >= 60) break;
     if (el.closest('[data-dot-ref]') || !visible(el)) continue;
     const l = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
     if (l) labeled.push(l);
   }
-  if (labeled.length) text += `\n\nLabeled graphics: ${labeled.join(' · ')}`;
+  const graphics = labeled.length ? `\n\nLabeled graphics: ${labeled.join(' · ')}` : '';
   // A page that doesn't scroll itself usually scrolls a box in the middle (a web app's main pane).
   let inner: { y: number; h: number } | null = null;
   if (document.documentElement.scrollHeight <= innerHeight + 4) {
@@ -1597,7 +2607,9 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
   }
   return {
     elements: out,
-    text,
+    text: text + graphics,
+    graphics,
+    shadow,
     labels: fieldLabels,
     next,
     scrollY,

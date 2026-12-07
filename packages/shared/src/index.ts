@@ -46,6 +46,10 @@
  *   POST   /api/rules/draft                  body { text: string; profileId: string|null } -> { rule: CustomRuleInput }
  *   GET    /api/tools                        -> { tools: ToolInfo[] }
  *   GET    /api/models/:provider[?refresh=1] -> ModelList (the provider's live model list)
+ *   GET    /api/ollama                       -> { ollama: OllamaStatus }
+ *   POST   /api/ollama/start                 -> { ollama: OllamaStatus }   (opens Ollama on this computer, waits until it answers)
+ *   POST   /api/ollama/pull                  body { model: string } -> { ollama: OllamaStatus }   (download runs on; poll GET for progress)
+ *   POST   /api/ollama/connect               body { model?: string } -> { ollama: OllamaStatus, providers: LlmProviderInfo[] }
  *   GET    /api/plugins                      -> PluginsSnapshot
  *   POST   /api/plugins/reload               -> PluginsSnapshot   (read the plugins folder again)
  *   POST   /api/plugins/open-folder          -> { ok: true }   (opens the plugins folder in Explorer)
@@ -787,6 +791,64 @@ export interface ModelOption {
   id: string;
   /** Display name, e.g. "Claude Opus 5.5". Same as id when the provider has none. */
   label: string;
+  /** A short note shown after the name, e.g. "9.7B · vision" or "can't use tools". */
+  note?: string;
+}
+
+/** A model Ollama has (on this computer, or one it runs on ollama.com). */
+export interface OllamaModel {
+  name: string;
+  /** Download size in bytes. */
+  size: number;
+  /** "9.7B" */
+  params: string | null;
+  tools: boolean;
+  vision: boolean;
+  thinking: boolean;
+  /** Makes embeddings only; it can't chat. */
+  embeddingOnly: boolean;
+  /** Runs on ollama.com, not this computer. */
+  cloud: boolean;
+  /** Runs entirely on this computer's graphics card with the context Bearo needs; null when that can't be told. */
+  fits: boolean | null;
+}
+
+/** A model download in progress (or the last one). */
+export interface OllamaPull {
+  model: string;
+  /** Ollama's own words: "pulling manifest", "downloading", "verifying sha256 digest", "success". */
+  status: string;
+  completed: number;
+  total: number;
+  done: boolean;
+  error: string | null;
+}
+
+/** GET /api/ollama: Ollama on this computer, and whether Bearo uses it. */
+export interface OllamaStatus {
+  /** http://127.0.0.1:11434 */
+  url: string;
+  /** The server is on this computer, so Bearo can offer to install or start it. */
+  local: boolean;
+  installed: boolean;
+  running: boolean;
+  version: string | null;
+  /** Bearo's local model server is this Ollama. */
+  connected: boolean;
+  /** Bearo's local model server is something else (LM Studio, vLLM…). */
+  otherServer: boolean;
+  /** The model Bearo uses from it by default, when connected. */
+  model: string | null;
+  /** The model to start with: can use tools, runs here, fits on the graphics card. */
+  suggested: string | null;
+  /** The graphics card's memory in bytes, when it can be told. */
+  vram: number | null;
+  /** Models loaded now, and the share of each on the graphics card (the rest runs on the processor, much slower). */
+  loaded: Array<{ name: string; contextLength: number; gpuShare: number }>;
+  models: OllamaModel[];
+  pull: OllamaPull | null;
+  /** Ollama answered, but listing its models failed. */
+  error: string | null;
 }
 
 /** GET /api/models/:provider[?refresh=1] */

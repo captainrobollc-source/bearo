@@ -111,7 +111,8 @@ const cancelTask: ToolDef = {
   async run(a, ctx) {
     const t = getTask(a.task_id);
     if (!t || !t.profileIds.every((p) => ctx.profiles.includes(p))) return fail('No such task in scope.');
-    runner.cancel(t.id, a.reason || 'Cancelled');
+    // Cancelled from the chat that started it: this reply says so. From anywhere else, that chat is told.
+    runner.cancel(t.id, a.reason || 'Cancelled', { quiet: ctx.task.foreground && ctx.task.chatId === t.chatId });
     return ok(`Cancelled "${t.title}".`, truncate(t.title, 60));
   },
 };

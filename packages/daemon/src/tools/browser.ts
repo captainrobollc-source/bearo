@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type { Locator } from 'playwright-core';
 import type { BrowserActionPayload, SupportChatPayload } from '@dot/shared';
 import { profileName } from '../core/config.js';
 import { hub } from '../core/hub.js';
@@ -6,7 +7,7 @@ import { resolveProfileSecret, resolveProfileUsername, secretConfig, secretNames
 import { hostMatches, hostOf, sleep, truncate, uid } from '../core/util.js';
 import { authorize, HARD_FLAGS, sensitiveFlags } from '../agent/permissions.js';
 import { register, S, ok, fail, type Args, type Gate, type ToolContext, type ToolDef, type ToolResult } from '../agent/tools.js';
-import { browser, type FocusInfo, type Session } from '../browser/manager.js';
+import { browser, cellName, sameText, type FocusInfo, type Session, type Typed } from '../browser/manager.js';
 import { assertChatPage, attachToChat, chatState, endChat, openChat, PROVIDERS, sendChat, transcript, waitForReply } from '../browser/support-chat.js';
 import { connectors } from '../connectors/registry.js';
 import { isLocalHost } from '../core/net.js';
@@ -109,11 +110,12 @@ async function settle(s: Session, maxMs = 2500) {
 }
 
 async function pageSummary(s: Session, withText = true): Promise<string> {
+  const files = await browser.takeDownloads(s);
   const snap = await browser.snapshot(s);
   const blocked = SIGN_IN_BLOCKED.test(snap.text)
     ? '\n\nNOTE: this site refuses to sign in inside Bearo’s browser. Don’t retry or try another way: call browser_sign_in_by_hand so the user signs in once in a normal Chrome window.'
     : '';
-  return `URL: ${snap.url}\nTitle: ${snap.title}\n${snap.scroll}\n\nInteractive elements (use the [ref] number):\n${snap.elements.join('\n') || '(none)'}${
+  return `${files.length ? `${files.join('\n')}\n\n` : ''}URL: ${snap.url}\nTitle: ${snap.title}\n${snap.scroll}\n\nInteractive elements (use the [ref] number):\n${snap.elements.join('\n') || '(none)'}${
     withText ? `\n\nVisible text:\n${snap.text}` : ''
   }${blocked}`;
 }
@@ -227,6 +229,7 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
     reason = `Confirms: “${truncate(dialog, 120)}”`;
   } else if (
     d.personalFilled &&
+    !d.quietToggle &&
     !onSignInPage(s.page.url()) &&
     !opensPage(d.href, s.page.url()) &&
     !DECLINE.test(label) &&
@@ -257,7 +260,8 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
   } else if ((d.getForm && !SENDS.test(text)) || (d.inFilters && FILTER_APPLY.test(label))) {
     // A search/filter form or a filter panel only changes what the page shows.
     return null;
-  } else if (d.isSubmit || SUBMITTY.test(text) || intent === 'submit' || intent === 'send') {
+  } else if ((!d.quietToggle && (d.isSubmit || SUBMITTY.test(text))) || intent === 'submit' || intent === 'send') {
+    // (Ticking "Send me the newsletter" sends nothing: the form's own button does, and that asks.)
     reason = 'Submits a form or sends something on your behalf.';
   } else if (!label && !d.href && /^(button|input)$/.test(d.tag) && !/^(navigate|expand|select)$/.test(intent)) {
     // A button with no words at all (an icon): Bearo can't tell what it does.
@@ -387,11 +391,41 @@ const browserClick: ToolDef = {
     const s = await existing(ctx);
     const changed = await stillApproved(s, a);
     if (changed) return fail(changed);
-    await (await browser.need(s, a.ref)).click({ timeout: 10_000 });
+    const loc = await browser.need(s, a.ref);
+    const getsFile = await namesAFile(loc);
+    const downloadsBefore = s.downloadCount ?? 0;
+    let missed: string | null;
+    try {
+      missed = await browser.clickChecked(s, loc, String(a.ref), 10_000);
+    } catch (e) {
+      return fail(`Couldn't click ${a.ref}: ${await explainFailure(s, a.ref, e)}.`);
+    }
+    if (getsFile) await browser.awaitDownload(s, downloadsBefore);
     await settle(s);
-    return ok(await pageSummary(s), truncate(await s.page.title().catch(() => ''), 60));
+    const summary = await pageSummary(s);
+    if (missed) return ok(`Careful: ${missed}.\n\n${summary}`, 'The click may have missed');
+    return ok(summary, truncate(await s.page.title().catch(() => ''), 60));
   },
 };
+
+/** A file type or format in a button's words: "Microsoft Excel (.xlsx)", "Download PDF", "Export as CSV". */
+const FILE_WORDS =
+  /\.(xlsx|xlsm|xls|csv|tsv|ods|pdf|docx?|pptx?|odt|rtf|txt|zip|json|xml|ics|vcf|epub)\b|\bmicrosoft (excel|word|powerpoint)\b|\b(comma|tab)[- ]separated\b|\b(download|export)\b.{0,30}\b(pdf|csv|xlsx?|excel|word|docx?|zip|spreadsheet|workbook|file|report|statement|invoice|receipt|transcript)\b/i;
+
+/** A click that should download a file: a link marked as one, or one that names a file type. */
+async function namesAFile(loc: Locator): Promise<boolean> {
+  const said = await loc
+    .evaluate(
+      (el) =>
+        el.hasAttribute('download')
+          ? '.zip'
+          : [el.getAttribute('aria-label'), (el as HTMLElement).innerText, el.getAttribute('title'), el.getAttribute('href')].filter(Boolean).join(' ').slice(0, 400),
+      undefined,
+      { timeout: 1500 },
+    )
+    .catch(() => '');
+  return FILE_WORDS.test(said);
+}
 
 /** "2:21 (Debit · row 1)": a ref with the name the page gives its field, so a result says which box got what. */
 const named = (s: Session, ref: string) => {
@@ -399,11 +433,31 @@ const named = (s: Session, ref: string) => {
   return l ? `${ref} (${truncate(l, 60)})` : ref;
 };
 
-/** What a field shows after typing, said plainly when the site changed it. */
-function typedNote(text: string, r: { value: string; same: boolean }): string {
+/** What a field shows after typing, said plainly when the site changed it, flags it or offers suggestions. */
+function typedNote(text: string, r: Typed): string {
   const shows = truncate(r.value.replace(/\s+/g, ' '), 80);
-  if (r.same) return shows && shows !== text ? `it shows “${shows}”` : '';
-  return `but it shows “${shows}”, not “${truncate(text, 60)}” (the site reformatted, cut or refused it: check that's right before moving on)`;
+  const parts: string[] = [];
+  if (r.same) {
+    if (shows && shows !== text) parts.push(`it shows “${shows}”`);
+  } else parts.push(`but it shows “${shows}”, not “${truncate(text, 60)}” (the site reformatted, cut or refused it: check that's right before moving on)`);
+  if (r.invalid) parts.push(`the page flags it: “${truncate(r.invalid, 120)}”`);
+  if (r.suggestions?.length) parts.push(`it suggests: ${r.suggestions.map((x) => `“${truncate(x, 50)}”`).join(' | ')} (if the page needs one of these picked, choose it with browser_select)`);
+  return parts.join('; ');
+}
+
+/** A failed click or fill in words the agent can act on: a bare timeout becomes what's in the way. */
+async function explainFailure(s: Session, ref: string, e: unknown): Promise<string> {
+  const raw = (e instanceof Error ? e.message : String(e)).replace(/\u001b\[[0-9;]*m/g, '');
+  const msg = raw.split('\n')[0]!;
+  if (!/timeout \d+ms exceeded/i.test(msg)) return truncate(msg, 200);
+  const why = await browser.whyStuck(s, ref);
+  if (why) return why;
+  // What Playwright saw while it waited.
+  if (/element is inert|intercepts pointer events/.test(raw)) return 'something is covering it (a popup, dialog or overlay): close that first';
+  if (/element is not visible/.test(raw)) return "it isn't visible: scroll to it, or open the menu or tab it's in";
+  if (/element is not enabled/.test(raw)) return "it's disabled right now";
+  if (/element is not editable/.test(raw)) return "it can't be typed into right now";
+  return 'it never became ready to use (it may be waiting on another step, or be covered)';
 }
 
 /**
@@ -417,6 +471,22 @@ function riskyOption(label: string, kind: string): string | null {
   if (TERMS.test(label) && !PRIVACY_CHOICE.test(label.trim())) return 'agrees to terms';
   if (/^(menuitem|menuitemradio|button|a|link)$/.test(kind) && SUBMITTY.test(label)) return 'sends or submits something';
   return null;
+}
+/**
+ * The check on an entry about to be picked from a list: riskyOption's words, then the same check as a click on it (it
+ * is one). The chat's mode is left out: picking was already asked about where the chat asks first.
+ */
+function pickCheck(ctx: ToolContext) {
+  return async (label: string, kind: string, ref: string): Promise<string | null> => {
+    const risky = riskyOption(label, kind);
+    if (risky) return risky;
+    try {
+      const g = await clickGate({ ref, intent: 'select' }, { ...ctx, chatMode: 'normal' });
+      return g ? `would need your approval as a click (${g.reason.replace(/\.$/, '').replace(/^./, (c) => c.toLowerCase())})` : null;
+    } catch {
+      return "couldn't be checked before clicking";
+    }
+  };
 }
 const REFUSED_PICK = ': it was not picked from the list. If that is really what you mean, open the list, take a snapshot and click it with browser_click (it will be checked like any click).';
 
@@ -470,7 +540,14 @@ const browserType: ToolDef = {
     const changed = await stillApproved(s, a);
     if (changed) return fail(changed);
     const text = String(a.text ?? '');
-    const r = await browser.enterText(s, a.ref, text);
+    let r: Typed;
+    try {
+      // Leave the field afterwards (so the site takes the value), unless Enter comes next.
+      r = await browser.enterText(s, a.ref, text, { commit: !a.submit });
+    } catch (e) {
+      const why = await explainFailure(s, a.ref, e);
+      return fail(why.startsWith("Can't type") ? why : `Couldn't type into ${a.ref}: ${why}.`);
+    }
     const note = typedNote(text, r);
     if (a.submit) {
       await browser.locator(s, a.ref).press('Enter');
@@ -502,7 +579,9 @@ const browserSelect: ToolDef = {
     const option = truncate(String(a.option ?? ''), 40);
     const ask = ctx.chatMode === 'ask' || ctx.chatMode === 'readonly';
     if (d.tag === 'input' || d.tag === 'textarea') {
-      // A box that suggests as you type is typed into, not clicked.
+      // A box that suggests as you type is typed into, not clicked: what is typed is checked as browser_type checks it.
+      const typed = await browserType.gate!({ ref: a.ref, text: a.option }, ctx);
+      if (typed) return { ...typed, editable: [], args: { ...a, expect: (typed.args as Args | undefined)?.expect } };
       if (!ask) return null;
       const reason = 'This chat is set to Ask first, and choosing from this list means clicking on the page.';
       return {
@@ -528,7 +607,7 @@ const browserSelect: ToolDef = {
     const s = await existing(ctx);
     const changed = await stillApproved(s, a);
     if (changed) return fail(changed);
-    const r = await browser.chooseOption(s, a.ref, String(a.option ?? ''), riskyOption);
+    const r = await browser.chooseOption(s, a.ref, String(a.option ?? ''), pickCheck(ctx));
     if (!r.chosen) return fail(pickFailed(a.ref, String(a.option ?? ''), r));
     await settle(s, 1500);
     const put = r.shows && r.shows !== r.chosen ? ` The list put it back to “${r.shows}”: the page may not allow that choice yet.` : '';
@@ -545,7 +624,7 @@ const browserFillForm: ToolDef = {
   tier: 1,
   inChat: 'foreground',
   description:
-    'Fill in a page in one call: steps run in order, by [ref] from the latest snapshot. {ref, value} types into a field or chooses that option in a dropdown (native or custom); {ref, click: true} clicks (a radio button, an answer card like "Yes" or "Good", a checkbox, "Continue"). Each step gets the same checks as on its own: if one needs approval, the batch stops just before it and says which, and you do that step alone. Returns the page after the last step. Use it whenever a page has two or more things to fill or pick.',
+    'Fill in a page in one call: steps run in order, by [ref] from the latest snapshot. {ref, value} types into a field, chooses that option in a dropdown (native or custom), or on a radio button or checkbox picks the option whose words are the value ("true"/"false" ticks a checkbox); {ref, click: true} clicks (a radio button, an answer card like "Yes" or "Good", a checkbox, "Continue"). Each step gets the same checks as on its own: if one needs approval, the batch stops just before it and says which, and you do that step alone. Returns the page after the last step. Use it whenever a page has two or more things to fill or pick.',
   parameters: S.obj(
     {
       steps: S.arr(
@@ -568,6 +647,8 @@ const browserFillForm: ToolDef = {
       let tool: ToolDef;
       let args: Args;
       let kind: 'type' | 'select' | 'click' = 'click';
+      /** A radio option or checkbox chosen by a value: what was done ("chose “Email”", "unticked “Send me tips”"). */
+      let picked: string | null = null;
       // A click that loaded a new page took the old [ref]s with it: say so at once rather than wait for a timeout.
       if (!(await Promise.resolve().then(() => browser.locator(s, ref).count()).catch(() => 0)))
         return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1}: ref ${ref} is gone (the page changed). Here is the page now; carry on from there.`));
@@ -576,11 +657,32 @@ const browserFillForm: ToolDef = {
         args = { ref };
       } else {
         const el = await browser.describe(s, ref).catch(() => null);
-        if (!el) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1}: ref ${ref} is gone (the page changed). Here is the page now; carry on from there.`));
-        const listy = el.tag === 'select' || (await browser.locator(s, ref).evaluate((x) => /combobox|listbox/.test(x.getAttribute('role') || '') || (!/^(input|textarea)$/i.test(x.tagName) && !(x as HTMLElement).isContentEditable)).catch(() => false));
-        kind = listy ? 'select' : 'type';
-        tool = listy ? browserSelect : browserType;
-        args = listy ? { ref, option: String(st.value) } : { ref, text: String(st.value) };
+        if (!el) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.
+` : ''}Step ${i + 1}: ref ${ref} is gone (the page changed). Here is the page now; carry on from there.`));
+        // A radio button or checkbox can't be typed into: a value picks the option that says it (or ticks the box).
+        const choice = await browser.toggleTarget(s, ref, String(st.value)).catch(() => null);
+        if (choice?.already) {
+          done.push(`“${truncate(choice.label, 40)}” was already ${choice.kind === 'radio' ? 'chosen' : 'as asked'}`);
+          continue;
+        }
+        if (choice && !choice.target) {
+          const why =
+            choice.kind === 'radio'
+              ? `it's a radio button, and none of its options says “${truncate(String(st.value), 60)}”${choice.options.length ? ` (they say: ${choice.options.map((o) => `“${truncate(o, 40)}”`).join(', ')})` : ''}`
+              : `it's a checkbox, and “${truncate(String(st.value), 60)}” doesn't say whether to tick it (use "true" or "false")`;
+          return ok(await page(`${done.length ? `Done: ${done.join('; ')}.
+` : ''}Step ${i + 1} (ref ${ref}): ${why}. Give an option's words as the value, or click the one you want with {ref, click: true}.`));
+        }
+        if (choice?.target) {
+          tool = browserClick;
+          args = { ref: choice.target };
+          picked = `${choice.kind === 'radio' ? 'chose' : choice.ticks === false ? 'unticked' : 'ticked'} “${truncate(choice.label, 40)}”`;
+        } else {
+          const listy = el.tag === 'select' || (await browser.locator(s, ref).evaluate((x) => /combobox|listbox/.test(x.getAttribute('role') || '') || (!/^(input|textarea)$/i.test(x.tagName) && !(x as HTMLElement).isContentEditable)).catch(() => false));
+          kind = listy ? 'select' : 'type';
+          tool = listy ? browserSelect : browserType;
+          args = listy ? { ref, option: String(st.value) } : { ref, text: String(st.value) };
+        }
       }
       let decision;
       try {
@@ -596,8 +698,11 @@ const browserFillForm: ToolDef = {
           ),
         );
       }
+      /** How a step that needed the user's say-so was cleared, for the result (so the agent reports it truly). */
+      let cleared = '';
       if (decision.kind !== 'auto') {
         const by = decision.kind === 'rule' ? `your rule “${decision.rule.name}”` : decision.kind === 'plan' ? 'the plan you approved' : 'Auto-approve';
+        cleared = decision.kind === 'rule' ? ` (pre-approved by the user's rule “${decision.rule.name}”)` : decision.kind === 'plan' ? ' (covered by the plan the user approved)' : ' (auto-approved: this chat is set to Auto-approve)';
         ctx.step(`Covered by ${by}: ${decision.gate.title}`, 'info');
         if (decision.kind === 'rule') rules.touch(decision.rule.id);
         audit({ taskId: ctx.task.id, profileId: ctx.profile, tool: tool.name, tier: 2, decision: decision.kind, ruleId: decision.kind === 'rule' ? decision.rule.id : null, args, result: 'in browser_fill_form' });
@@ -606,25 +711,27 @@ const browserFillForm: ToolDef = {
       const changed = await stillApproved(s, run);
       if (changed) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Stopped at step ${i + 1}: ${changed}`));
       try {
-        const loc = browser.locator(s, ref);
+        const target = kind === 'click' ? String((run as { ref?: unknown }).ref ?? ref) : ref;
+        const loc = browser.locator(s, target);
         if (kind === 'click') {
-          await loc.click({ timeout: 8000 });
+          const missed = await browser.clickChecked(s, loc, target, 8000);
           await settle(s, 1200);
-          done.push(`clicked ${named(s, ref)}`);
+          if (missed) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Stopped at step ${i + 1} (ref ${ref}): ${missed}. The steps after it weren't done.`));
+          done.push(`${picked ?? `clicked ${named(s, ref)}`}${cleared}`);
         } else if (kind === 'select') {
-          const r = await browser.chooseOption(s, ref, String(st.value), riskyOption);
+          const r = await browser.chooseOption(s, ref, String(st.value), pickCheck(ctx));
           if (!r.chosen) return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1} (ref ${ref}): ${pickFailed(ref, String(st.value), r)}`));
           await settle(s, 800);
-          done.push(`${named(s, ref)} = “${truncate(r.chosen, 40)}”${r.shows && r.shows !== r.chosen ? ` (the list put it back to “${truncate(r.shows, 40)}”)` : ''}`);
+          done.push(`${named(s, ref)} = “${truncate(r.chosen, 40)}”${r.shows && r.shows !== r.chosen ? ` (the list put it back to “${truncate(r.shows, 40)}”)` : ''}${cleared}`);
         } else {
           const value = String(st.value);
           const r = await browser.enterText(s, ref, value);
           const note = typedNote(value, r);
-          done.push(`${named(s, ref)} = “${truncate(value, 40)}”${note ? ` (${note})` : ''}`);
+          done.push(`${named(s, ref)} = “${truncate(value, 40)}”${note ? ` (${note})` : ''}${cleared}`);
         }
       } catch (e) {
-        const msg = (e instanceof Error ? e.message : String(e)).split('\n')[0]!;
-        return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1} (ref ${ref}) failed: ${truncate(msg, 200)}. Here is the page now.`));
+        const why = (await explainFailure(s, ref, e)).replace(/^Can't type into [\d:]+: /, '').replace(/\.$/, '');
+        return ok(await page(`${done.length ? `Done: ${done.join('; ')}.\n` : ''}Step ${i + 1} (ref ${ref}) failed: ${why}. Here is the page now.`));
       }
     }
     await settle(s);
@@ -1234,6 +1341,179 @@ const canvasBrowser: ToolDef = {
   },
 };
 
+/**
+ * Whether a cell kept a value, allowing for how grids show it: "1,200.00", "$1,200" or "1,200.00 USD" for 1200,
+ * "101 Cash" for an account picked as "Cash". A number must match as a number ("12000" is not 1200). Less than what
+ * was typed ("Accounts R" for "Accounts Receivable": a box that cuts text short) counts as kept only when the value
+ * was picked from a list, whose entries often say more than the cell shows ("Cash (101)" shown as "Cash").
+ */
+const keptValue = (shown: string, want: string, picked = false) => {
+  const a = shown.replace(/\s+/g, ' ').trim().toLowerCase();
+  const b = want.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (a === b || sameText(shown, want)) return true;
+  const NUM = /^\(?[-+]?[$€£]?\s*[\d,]*\.?\d+\s*\)?%?$/;
+  const num = (x: string) => (NUM.test(x) ? Number(x.replace(/[^\d.]/g, '')) * (/^\(|-/.test(x) ? -1 : 1) : NaN);
+  if (!Number.isNaN(num(b))) {
+    if (!Number.isNaN(num(a))) return num(a) === num(b);
+    // A number with a word or two around it ("1,200.00 USD", "Qty 3"): one of its numbers must be it.
+    return a.split(/\s+/).length <= 3 && a.split(/\s+/).some((w) => num(w) === num(b));
+  }
+  return b.length >= 2 && a.length >= 2 && (a.includes(b) || (picked && b.includes(a)));
+};
+
+const browserFillCell: ToolDef = {
+  name: 'browser_fill_cell',
+  group: 'browser',
+  tier: 1,
+  inChat: 'foreground',
+  description:
+    'Fill one cell of a table or grid (a journal or ledger, an order, grade or timesheet grid, a spreadsheet-like form) by row and column instead of a [ref]. It finds the cell (opening its editor if it shows only text until clicked), types the text, picks the matching entry when the box suggests as you type ("choose" names another), confirms the edit (Tab, unless commit says otherwise) and says what the cell kept afterwards, or that the site refused it. row: a number (1 = the first row under the headers) or words in the row, such as its first cell. column: the header or a number. Check the grid with browser_read_table.',
+  parameters: S.obj(
+    {
+      row: S.str('Row: a number (1 = first row under the headers) or words in the row'),
+      column: S.str('Column header (e.g. "Debit"), or its number'),
+      text: S.str('What to enter'),
+      choose: S.str('The suggestion to pick, when it differs from text'),
+      commit: S.enum(['tab', 'enter', 'none'], 'How to confirm the edit: tab (default), enter where the grid needs it (asks first when Enter could send a form), or none'),
+      table: S.str('Which table, when the page has several: its number, or words from its title or headers'),
+    },
+    ['row', 'column', 'text'],
+  ),
+  title: (a) => `Filled ${truncate(String(a.column ?? ''), 20)} in row ${truncate(String(a.row ?? ''), 20)}`,
+  // As typing into the cell's box would be: sensitive text, or Enter that would send a form, waits for approval.
+  async gate(a, ctx) {
+    const s = await existing(ctx);
+    const cell = await browser.findCell(s, String(a.row), String(a.column), a.table ? String(a.table) : undefined).catch(() => null);
+    // What was approved is this cell: run() goes ahead only if the same cell is found again.
+    const approvedCell = cell ? { box: cell.boxRef, row: cell.rowName, column: cell.colName, at: `${cell.frame}:${cell.table}:${cell.row}:${cell.column}` } : null;
+    if (!cell?.boxRef) {
+      // Its box opens only when clicked: sensitive text still asks first (Enter is checked once the box is open).
+      const flags = sensitiveFlags(`${String(a.text ?? '')} ${String(a.choose ?? '')}`).filter((f) => HARD_FLAGS.test(f));
+      if (!flags.length) return null;
+      return {
+        kind: 'browser_action',
+        title: `Enter sensitive data on ${hostOf(s.page.url())}`,
+        summary: truncate(String(a.text), 140),
+        reason: `Contains ${flags.join(', ')}.`,
+        payload: { url: s.page.url(), action: 'type', target: `cell ${a.row} · ${a.column}`, reason: flags.join(', '), text: a.text },
+        editable: ['text'],
+        whitelistable: false,
+        profileId: s.profileId || ctx.profile,
+        args: { ...a, expect: { text: '', host: hostOf(s.page.url()), session: s.id }, approvedCell },
+      };
+    }
+    const box = cell.boxRef;
+    let g = await browserType.gate!({ ref: box, text: a.text, submit: a.commit === 'enter' }, ctx);
+    if (!g && a.choose) {
+      // An entry picked from the box's list is typed into it first.
+      const x = await browserType.gate!({ ref: box, text: a.choose }, ctx);
+      if (x) g = { ...x, editable: [] };
+    }
+    if (!g) return null;
+    return { ...g, args: { ...a, expect: (g.args as Args | undefined)?.expect, approvedCell } };
+  },
+  async run(a, ctx) {
+    const s = await existing(ctx);
+    const text = String(a.text ?? '');
+    let cell;
+    try {
+      cell = await browser.findCell(s, String(a.row), String(a.column), a.table ? String(a.table) : undefined);
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+    const where = cellName(cell);
+    const ac = a.approvedCell as { box: string | null; row: string; column: string; at: string } | undefined;
+    if (ac && (ac.box !== cell.boxRef || ac.row !== cell.rowName || ac.column !== cell.colName || (!ac.box && ac.at !== `${cell.frame}:${cell.table}:${cell.row}:${cell.column}`)))
+      return fail(`The grid changed after you approved this (the cell found now is ${where}), so nothing was typed. Look at the grid again.`);
+    const changed = await stillApproved(s, cell.boxRef ? { ...a, ref: cell.boxRef } : a);
+    if (changed) return fail(changed);
+    // A cell with a button, link or switch in it ("Delete", "Edit", a checkbox) and no box: clicking it to open an
+    // editor would press that.
+    if (!cell.boxRef && cell.action)
+      return fail(
+        `${where} has no box to type in, only “${truncate(cell.action, 60)}” (a button, link or switch), so it wasn't clicked. If that is what you mean, use browser_click on it (it is checked like any click).`,
+      );
+    const ref = cell.boxRef ?? (await browser.openCellEditor(s, cell));
+    if (!ref)
+      return fail(
+        `${where} shows “${truncate(cell.shows, 60)}” and has no box to type in; clicking it didn't open one. If it is filled another way (a list or button in the row), take a snapshot and use that.`,
+      );
+    const d = await browser.describe(s, ref).catch(() => null);
+    if (d?.isPassword) return fail('Refusing to type into a password field. Use browser_fill_credential.');
+    // Enter in a box inside a form can send the form: that is checked like browser_type's submit, so it isn't done here
+    // unless approved.
+    // Only a box the approval was given for was checked when this was asked for: any other (one that opens when the
+    // cell is clicked, or one that wasn't there then) is checked now.
+    if (a.commit === 'enter' && !(ac?.box && ac.box === cell.boxRef) && d && !d.isSearch && !d.getForm)
+      return fail(`Enter in ${where} could send the form it is in, so it wasn't pressed. Use commit "tab", or browser_press Enter (which asks first).`);
+
+    let typed: Typed | null = null;
+    let picked: string | null = null;
+    try {
+      if (a.choose) {
+        const r = await browser.chooseOption(s, ref, String(a.choose), pickCheck(ctx));
+        if (r.refused) return fail(r.refused);
+        if (r.chosen) picked = r.chosen;
+        else if (r.textbox) typed = await browser.enterText(s, ref, text, { commit: false });
+        else return fail(`${where}: ${pickFailed(ref, String(a.choose), r)}`);
+      } else {
+        typed = await browser.enterText(s, ref, text, { commit: false });
+        // A box that suggests as you type often keeps only an entry picked from its list.
+        const exact = typed.suggestions?.find((x) => x.replace(/\s+/g, ' ').trim().toLowerCase() === text.replace(/\s+/g, ' ').trim().toLowerCase());
+        if (exact) {
+          const r = await browser.chooseOption(s, ref, exact, pickCheck(ctx));
+          if (r.chosen) picked = r.chosen;
+        }
+      }
+    } catch (e) {
+      const why = await explainFailure(s, ref, e);
+      return fail(why.startsWith("Can't type") ? why : `Couldn't fill ${where}: ${why}.`);
+    }
+    // Confirm the edit where the box still has focus (picking from a list often confirms it already).
+    const key = a.commit === 'enter' ? 'Enter' : a.commit === 'none' ? null : 'Tab';
+    const focused = await browser
+      .locator(s, ref)
+      .evaluate((el) => {
+        let f: Element | null = document.activeElement;
+        while (f?.shadowRoot?.activeElement) f = f.shadowRoot.activeElement;
+        return !!f && (el === f || el.contains(f));
+      })
+      .catch(() => false);
+    if (key && focused) await s.page.keyboard.press(key);
+    await settle(s, 1500);
+
+    const now = await browser.readCell(s, cell);
+    const did = picked ? `picked “${truncate(picked, 60)}”` : `typed “${truncate(text, 60)}”`;
+    const how = key && focused ? `, then ${key}` : '';
+    if (!now) return ok(`${where}: ${did}${how}. The table changed as it took the value, so it couldn't be read back: check it with browser_read_table.`, truncate(text, 40));
+    const want = picked ?? text;
+    const kept = keptValue(now.shows, want, !!picked);
+    const flag = now.invalid ? ` The page flags it: “${now.invalid.replace(/[.!]+$/, '')}”.` : '';
+    if (kept) return ok(`${where}: ${did}${how}. The cell shows “${truncate(now.shows, 80)}”.${flag}`, truncate(want, 40));
+    return ok(
+      `${where}: ${did}${how}, but the cell shows “${truncate(now.shows, 80) || 'nothing'}”, not “${truncate(want, 60)}”: the site changed or refused it${typed?.suggestions?.length ? ` (it suggested: ${typed.suggestions.slice(0, 6).map((x) => `“${truncate(x, 40)}”`).join(' | ')}; pick one with choose)` : ''}.${flag} Look at the page before going on.`,
+      'The cell didn’t keep it',
+    );
+  },
+};
+
+const browserReadTable: ToolDef = {
+  name: 'browser_read_table',
+  group: 'browser',
+  tier: 1,
+  inChat: false,
+  description:
+    'Read the tables and grids on the page as numbered rows under their column headers, with what each cell shows, the values in its boxes included (the page text leaves those out). Use it to see a grid before filling it and to check it after. table: its number, or words from its title or headers, to read only that one.',
+  parameters: S.obj({ table: S.str('Which table (its number, or words from its title or headers); all of them when left out') }),
+  title: () => 'Read a table',
+  async run(a, ctx) {
+    const s = await existing(ctx);
+    const text = await browser.readTables(s, a.table ? String(a.table) : undefined);
+    if (!text) return fail(a.table ? `No table matches “${a.table}”. Leave out table to read them all.` : 'There are no tables or grids on this page.');
+    return ok(truncate(text, 12_000), 'Read a table');
+  },
+};
+
 register(
   browserOpen,
   browserSnapshot,
@@ -1241,6 +1521,8 @@ register(
   browserType,
   browserSelect,
   browserFillForm,
+  browserFillCell,
+  browserReadTable,
   browserPress,
   browserScroll,
   browserBack,

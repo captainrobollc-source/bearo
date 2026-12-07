@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ModelList, ModelOption, ProviderId } from '@dot/shared';
 import { env } from '../core/config.js';
 import { logger } from '../core/log.js';
+import { isOllama, ollamaListVersion, ollamaModels, serverRoot } from './ollama.js';
 import { llm } from './router.js';
 
 const log = logger('llm');
@@ -91,6 +92,15 @@ async function geminiModels(): Promise<ModelOption[]> {
 }
 
 async function localModels(): Promise<ModelOption[]> {
+  if (await isOllama(env.localBaseUrl)) {
+    // Ollama says what each model can do: ones that can use tools first (Bearo's agent needs them), no embedding-only ones.
+    const chat = (await ollamaModels(serverRoot(env.localBaseUrl))).filter((m) => !m.embeddingOnly);
+    return [...chat.filter((m) => m.tools), ...chat.filter((m) => !m.tools)].map((m) => ({
+      id: m.name,
+      label: m.name,
+      note: [m.params, m.vision && 'vision', m.cloud && 'runs on ollama.com', !m.tools && 'can’t use tools', m.fits === false && 'too big for your graphics card'].filter(Boolean).join(' · ') || undefined,
+    }));
+  }
   const j = await getJson(`${env.localBaseUrl.replace(/\/+$/, '')}/models`, { authorization: `Bearer ${env.localKey}` });
   const arr = ((j.data ?? j.models) as Array<{ id?: string; name?: string }> | undefined) ?? [];
   return arr
@@ -109,7 +119,7 @@ const fetchers: Record<ProviderId, () => Promise<ModelOption[]>> = {
 
 /** Changes whenever the key or server address changes, so a new key never sees the old key's list. */
 function fingerprint(id: ProviderId): string {
-  const v = { anthropic: env.anthropicKey, openai: `${env.openaiBaseUrl}|${env.openaiKey}`, gemini: env.geminiKey, local: `${env.localBaseUrl}|${env.localKey}` }[id];
+  const v = { anthropic: env.anthropicKey, openai: `${env.openaiBaseUrl}|${env.openaiKey}`, gemini: env.geminiKey, local: `${env.localBaseUrl}|${env.localKey}|${ollamaListVersion}` }[id];
   // A hash of the whole thing: two servers or keys that share a prefix and suffix still get different lists.
   return createHash('sha256').update(v).digest('hex');
 }

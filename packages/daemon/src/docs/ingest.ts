@@ -7,7 +7,8 @@ import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
 import { errMsg, mimeFor, safeFileName, sha256, stripHtml, truncate, uid } from '../core/util.js';
-import { canTranscribe, checkedZip, heicToJpeg, PPTX_MIME, readPdf, readPptx, readXlsx, transcribe, XLSM_MIME, XLSX_MIME } from './formats.js';
+import { canTranscribe, checkedZip, heicToJpeg, ODS_MIME, PPTX_MIME, readPdf, readPptx, readXlsx, transcribe, XLS_MIME, XLSM_MIME, XLSX_MIME } from './formats.js';
+import { officeConvert } from './office.js';
 import { redact } from '../core/vault.js';
 import { llm } from '../llm/router.js';
 import { createNote, deleteNotesFromDocument, indexOwner, removeOwner } from '../store/memory.js';
@@ -15,6 +16,22 @@ import { startActivity, updateActivity } from '../store/messages.js';
 import { addObservation, docs, type DocFull } from '../store/misc.js';
 
 const log = logger('documents');
+
+/**
+ * An old Excel (.xls) or OpenDocument (.ods) spreadsheet's text. Many ".xls" downloads (bank and school exports) are
+ * really a web page or tab-separated text, read as such; real ones are turned into .xlsx by LibreOffice, when it's
+ * installed, and read like any workbook.
+ */
+async function readOldSheet(buf: Buffer, mime: string): Promise<string> {
+  const head = buf.subarray(0, 2048).toString('utf8').trimStart().toLowerCase();
+  if (/^(<!doctype|<html|<\?xml[^>]*>\s*<html|<table|<meta)/.test(head)) return stripHtml(buf.toString('utf8'));
+  const zip = buf[0] === 0x50 && buf[1] === 0x4b;
+  const ole = buf.subarray(0, 4).toString('hex') === 'd0cf11e0';
+  if (!zip && !ole && !buf.subarray(0, 4096).includes(0)) return buf.toString('utf8');
+  const xlsx = await officeConvert({ data: buf, ext: mime === ODS_MIME ? 'ods' : 'xls' }, 'xlsx');
+  if (xlsx) return readXlsx(xlsx);
+  return `(This is an older ${mime === ODS_MIME ? 'OpenDocument' : 'Excel 97–2003'} spreadsheet, which needs LibreOffice installed to be read here. code_run can read it instead: pandas.read_excel.)`;
+}
 
 async function extractText(file: string, mime: string): Promise<{ text: string; images: Array<{ mime: string; data: string }> }> {
   return extractFromBuffer(fs.readFileSync(file), mime);
@@ -33,6 +50,7 @@ export async function extractFromBuffer(buf: Buffer, mime: string): Promise<{ te
     return { text: '', images: [{ mime, data: buf.toString('base64') }] };
   }
   if (mime === XLSX_MIME || mime === XLSM_MIME) return { text: await readXlsx(buf), images: [] };
+  if (mime === XLS_MIME || mime === ODS_MIME) return { text: await readOldSheet(buf, mime), images: [] };
   if (mime === PPTX_MIME) return { text: await readPptx(buf), images: [] };
   if (canTranscribe(mime)) return { text: await transcribe(buf, mime), images: [] };
   if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {

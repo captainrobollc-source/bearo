@@ -14,6 +14,7 @@
     "build": "npm run build -w @dot/web && npm run build -w @dot/daemon",
     "start": "npm run start -w @dot/daemon",
     "typecheck": "npm run typecheck -w @dot/daemon && npm run typecheck -w @dot/web",
+    "test": "npm run test -w @dot/daemon --",
     "dot": "npm run cli -w @dot/daemon --",
     "doctor": "npm run cli -w @dot/daemon -- doctor",
     "secret:set": "npm run cli -w @dot/daemon -- secret set",

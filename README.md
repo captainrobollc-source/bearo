@@ -42,7 +42,7 @@ Bearo runs on your own computer around the clock. You talk to it in a main chat,
 - **Node.js 20.12 or newer** (tested on Node 24)
 - **Google Chrome** (or Microsoft Edge: set `browser.channel: msedge`). Bearo drives your installed browser; it never downloads one.
 - Windows 10/11, macOS 13+, or Linux with a desktop session
-- At least one LLM: an Anthropic, OpenAI or Gemini API key, or a local OpenAI-compatible server (Ollama, LM Studio, vLLM)
+- At least one LLM: an Anthropic, OpenAI or Gemini API key, or models on your own computer through Ollama (or another OpenAI-compatible server such as LM Studio or vLLM)
 
 ## Quick start
 
@@ -92,6 +92,17 @@ Almost everything is set in the app:
 
 - The model's reasoning comes back encrypted and goes back in with the next step, so it keeps its train of thought across tool calls. OpenAI doesn't store the conversation (`store: false`).
 - If `OPENAI_BASE_URL` points at a proxy or server without `/responses`, Bearo notices and uses chat completions there. Set `OPENAI_API=chat` to always use chat completions. On chat completions, some models only take tools with thinking off.
+
+**Local models (Ollama).** **Settings → Language models → Ollama** sets it up without typing anything:
+
+- **Not installed:** a link to download it. **Installed but not running:** **Start Ollama** opens it. **No usable model:** one-click downloads (`qwen3.5:9b`, or `qwen3.5:4b` for smaller graphics cards) or any name from ollama.com/library, with progress.
+- **Connect** saves the address and a model that can use tools (Bearo's agent needs them) and fits on your graphics card, preferring one Ollama recommends. The list says which models can see images, which can't use tools and which are too big for the card. Connected, Ollama is a backup when the cloud models fail; **Use for chat** makes it the main model.
+- **Speed depends on the model fitting on the graphics card.** One that doesn't runs partly on the processor, several times slower. On an 8 GB card, `qwen3.5:4b` fits entirely and writes about 115 tokens a second; `qwen3.5:9b` doesn't (about 44 a second with a 16K context, 12 with 64K). The card warns when the model in use doesn't fit and offers one that does. Bearo reads the card's memory with `nvidia-smi` (NVIDIA) or from the Mac's memory (Apple silicon).
+- Bearo talks to Ollama through its own API, not the OpenAI-compatible one, because only that takes a context size. Ollama's default is small (4,096 tokens on an 8 GB graphics card) and Bearo's instructions and tools alone are about 7,000, which Ollama would silently cut. Bearo asks for just enough room for each request, measured from Ollama's own token counts, in steps of 4K: every bit of context costs graphics memory. A loaded size a little bigger than needed is kept, so the model isn't reloaded for every step. `LOCAL_LLM_NUM_CTX` fixes the size; `LOCAL_LLM_API=openai` goes back to the OpenAI-compatible API.
+- Thinking models (Qwen 3.5 and others) think first only at **High** in Settings → Models → Thinking. At **Medium** (the default) and below they answer straight away, which is much faster on a home graphics card.
+- Images: Bearo asks Ollama which models can see them, so `LOCAL_LLM_VISION` isn't needed.
+- A small local model is weaker than Claude or GPT at long, many-step jobs like filling in websites. It's good for chat, writing and short tasks.
+- LM Studio, vLLM, llama.cpp or an Ollama on another computer: enter the address under **Another local server**. An Ollama address without `/v1` (`localhost:11434`) is fixed for you.
 | `dot.config.yaml` (optional) | Advanced options only: allowed folders for file tools, browser channel/path, dropzone location, your name and timezone. See `config/dot.config.example.yaml`. On the very first start, any profiles, accounts and MCP servers in it are imported into the app once. After that the app is the source of truth. |
 
 ### Environment variables
@@ -99,7 +110,7 @@ Almost everything is set in the app:
 | Variable | Purpose |
 |---|---|
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | Cloud LLM providers. The first configured one is primary; the rest are fallbacks. |
-| `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `LOCAL_EMBED_MODEL`, `LOCAL_LLM_VISION` | Local OpenAI-compatible server (e.g. `http://127.0.0.1:11434/v1` for Ollama). |
+| `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `LOCAL_EMBED_MODEL`, `LOCAL_LLM_VISION`, `LOCAL_LLM_NUM_CTX` | Local server (e.g. `http://127.0.0.1:11434/v1` for Ollama; Settings → Ollama sets these for you). Without a model, Ollama's suggested one is used, never one that runs on ollama.com instead of your computer. |
 | `*_MODEL`, `*_FAST_MODEL`, `DOT_LLM_PROVIDER`, `DOT_LLM_MODEL`, `DOT_FAST_MODEL`, `DOT_EMBED_PROVIDER` | Model overrides. Defaults: `claude-sonnet-5-5` / `claude-haiku-5-5`, `gpt-5` / `gpt-5-mini`, `gemini-2.5-pro` / `gemini-2.5-flash`. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth client for Gmail, Google Calendar and Google Drive. |
 | `DOT_DRAFTS_DIR` | Where assignment and document drafts are saved (default `Documents\Bearo Drafts`). |
@@ -275,6 +286,8 @@ How credentials reach websites:
 | **2 — Your rules** | Gated actions you pre-approved under exact conditions | Immediately, logged with the rule that allowed it |
 | **3 — Approval** | Sending email, inviting people, changing or deleting events (and events Bearo adds on its own during background reviews), submitting forms or assignments, agreeing to terms, uploading in support chats, spending money, writing/deleting files, editing Google Sheets or Docs, MCP tools that change things, shell commands | The task pauses until you decide, in the app or on Telegram |
 
+When a gated action goes ahead, Bearo is told how it was cleared: you approved the card (in the app or on Telegram, with any edits and note you added), one of your rules covered it, the chat is set to Auto-approve, or a plan you approved covers it. Its report then says so, rather than guessing whether you were asked.
+
 **Custom rules (Tier 2).** Go to **Memory & Rules → New rule** and describe the permission in plain words, e.g. *"Auto-accept calendar invites from @university.edu"*. Bearo drafts a precise rule: tools plus conditions such as `attendees domain_in [university.edu]`. You review it, then enable it. Rules are checked deterministically, without the LLM. Some actions can never be pre-approved:
 
 - spending money or entering payment details
@@ -303,6 +316,11 @@ How credentials reach websites:
   - dismissing prompts: **Not now**, **No thanks**, **Maybe later**, **Got it**, cookie choices that decline.
 
   Submitting any other form waits for approval: sign-ups, checkouts, contact forms, starting or submitting quizzes, and anything with an email, phone, password, file or message field. So does any button that pays, deletes, agrees to terms, submits, sends, posts or saves, even inside a search form. The same goes for keys that do those things: Enter or Ctrl+Enter in a message box (with or without a form), Space or Enter on a focused button that a click would need approval for (Enter on **Close** doesn't ask; Enter on **Place order** does), and **OK** / **Yes** on a dialog that confirms a payment or a deletion. Keys typed in a row (a word-game guess) follow the same rules, card numbers and similar data always ask, and nothing is ever typed into a password box. An approved click or key press only happens if the button, focus and site still match what you approved; if the page changed in between, Bearo stops and looks again.
+- **Pages built from web components.** Many modern sites draw their buttons, fields and text inside web components (shadow DOM), which an ordinary read of the page misses. Bearo reads into them, nested ones and slotted content included, so their buttons get [ref] numbers, their fields are named by their labels, and their text shows up in page reads. Typing, ticking, clicking and the approval rules work on them as anywhere else, and a key press is judged by the field inside the component that has focus.
+- **Downloads.** A file a page downloads (a Download button, a spreadsheet app's "Download as Excel", a link to a PDF or CSV) is kept in `Documents\Bearo Drafts\Downloads` and in the library of the profile the tab belongs to, and Bearo is told where, with the document id to read it or hand it to `code_run`. After a click on something that names a file type, Bearo waits a few seconds for a slow export to start, and an address that is itself a file is downloaded rather than reported as an error. Files over 100 MB aren't kept, and a file type Windows would run is saved as `.txt`.
+- **Hidden frames.** Pages often carry hidden helper frames. Their raw source, scripts included, is no longer read as page text.
+- **Tables and grids.** Journals, ledgers, order forms, timesheets and other grids are filled by row and column (`browser_fill_cell`), not by guessing which of forty identical boxes is which. A row is a number or words in it (`Cash`, an account number, a date) and a column is its header. Bearo opens a cell that shows only text until it's clicked, types, picks the matching entry when the box suggests as you type, confirms with Tab, then reads the cell back: "kept" allows for the site's formatting (`1,200.00` for `1200`), and a value the site emptied, cut short or flagged is reported with the page's own message. `browser_read_table` reads a whole grid as rows under its headers, with the values inside its boxes. Tables inside frames are included, and a page laid out in a table isn't mistaken for a grid. Enter that could send a form, and anything that looks like a card number, asks first, as in any other box.
+- **Clicks that miss.** If something moves under the pointer as Bearo clicks (a video player or an ad finishing loading over a button), the click lands on that instead. Bearo notices that the button never felt it and says so, rather than carrying on as if it had been pressed. In a batch of form steps it stops at that step.
 - **Tabs close on their own.** A background task's tab closes half an hour after the task ends; a chat's tab stays for six hours so a follow-up message can pick it up. Tabs you've taken over or are watching stay open.
 - Bearo never solves CAPTCHAs or bot checks. It asks you to take over instead.
 - Some sites refuse automated browsers outright (eBay answers searches with an error page). Bearo then says so and gives you a direct link to open yourself, rather than trying to get around the block. For eBay, connect the official API instead (see [eBay](#ebay)).
@@ -333,13 +351,17 @@ Processed files move to `.processed/`.
 
 **Making files.** `file_create` makes a real file in `Documents\Bearo Drafts`. It always makes a new file and never overwrites one, so it needs no approval.
 
-- **Word, PDF, Markdown, text, HTML.** Written from Markdown: headings, lists, bold and italic, links and tables.
-- **Excel and CSV.** One or more sheets. Cells typed as `42`, `$1,234.50`, `12%`, `2026-12-05` or `TRUE` become real numbers, money, percentages, dates and booleans. `=SUM(B2:B9)` is a formula, and a leading `'` keeps text exactly as typed (`'00123`).
-- **PowerPoint.** Title slides, bullet slides (with sub-points), paragraphs, an image per slide (such as a chart from `code_run`) and speaker notes.
+- **Word, PDF, Markdown, text, HTML.** Written from Markdown: headings, lists, bold and italic, links, tables, callouts (`>`), page breaks (`pagebreak` on its own line) and pictures on their own line as `![caption](path)`, such as a chart from `code_run` (a bare file name is looked for in `Code output`). Two looks: **modern** (the default: clean sans-serif, coloured headings and table headers, page numbers) and **classic** (an essay or school paper: Times, double-spaced, centred title). An `accent` colour sets the headings and tables. Assignment drafts keep the classic look.
+- **Excel and CSV.** One or more sheets. Cells typed as `42`, `$1,234.50`, `12%`, `2026-12-05`, `14:30` or `TRUE` become real numbers, money, percentages, dates, times and booleans. `=SUM(B2:B9)` is a formula, and a leading `'` keeps text exactly as typed (`'00123`). The headings row is styled in the accent colour, stays in view and gets filter buttons; a title line above it and rows starting "Total" are styled too, and the sheet prints fitted to the page. Per column you can set a format (money, percent, date, text…), a width, a dropdown of choices, and highlights ("< 0" in red, overdue dates, a "Done" row in green, data bars). Sheets can have native Excel charts of their rows. Bearo works out every formula as it makes the file (about 130 Excel functions: lookups, SUMIFS, dates, loan math and more), saves the results in it so phone previews show numbers, and reports the key totals and any errors such as `#DIV/0!`. A CSV gets the results in place of its formulas.
+- **PowerPoint.** 16:9 decks in a theme (light, dark, bold, warm, fresh or minimal, with an optional accent colour). Each slide has a layout, named or worked out from what it holds: title, section divider, bullets (with a picture beside them), numbered cards, big-number stats, side-by-side columns, a native chart (column, bar, line, area, pie, doughnut or radar, which PowerPoint can edit), a table, a quote or a large picture. Text is sized to fill its box without spilling out. Speaker notes on any slide.
 
-Ask for "a budget spreadsheet", "my resume as a Word doc" or "a 6-slide deck on this article" and you get a file you can open. Use [Sheets and Docs](#google-gmail-calendar-drive-sheets-docs) to change files already in your Google Drive.
+**Seeing it.** For PDF, Word, PowerPoint and Excel files the result includes a picture of the pages, slides or printed sheets, so Bearo checks its own work before telling you it's done. PDFs are drawn in the browser; Word, PowerPoint and Excel files need [LibreOffice](https://www.libreoffice.org/download/) installed to be drawn (without it they're still made, just not previewed). LibreOffice also lets Bearo read old `.xls` and `.ods` spreadsheets. Bearo uses its own LibreOffice profile in `data/libreoffice-profile`, so a LibreOffice you have open isn't touched.
 
-**Running code.** `code_run` runs Python 3 (Pyodide) inside Deno with every permission turned off. It has no network, no access to your files or programs, and no environment variables. It only sees the files Bearo hands in, under `in/`. Whatever it saves in `out/` is copied to `Documents\Bearo Drafts\Code output`, and charts come back as images Bearo can look at. Bearo uses it for anything that needs real computation instead of a guess: loan and budget math, statistics, cleaning a CSV, merging spreadsheets, charts, converting files.
+**Changing them.** `file_edit` changes a file `file_create` made, by its document id or path, and saves the result next to it as "Name (v2)", leaving the original alone: replace text anywhere, add to the end of a document, change, add or remove slides, switch the theme, accent or look, or turn a Word document into a PDF. In a spreadsheet it sets cells, fills a formula down, adds rows above the Total (whose sums take them in, with the table's formulas filled into them), inserts or deletes rows (formulas on every sheet follow), changes column formats, dropdowns, highlights and charts, and adds, renames or removes sheets. If one change can't be made, nothing is saved. Any CSV or TSV file can be changed this way, or turned into an Excel workbook. Your own Word, PowerPoint and Excel files are changed through `code_run` with python-docx, python-pptx or openpyxl, which keep their formatting.
+
+Ask for "a budget spreadsheet", "my resume as a Word doc" or "a 6-slide deck on this article" and you get a file you can open; then "make it darker", "add a slide on costs" or "fix the typo on slide 3" changes it. Use [Sheets and Docs](#google-gmail-calendar-drive-sheets-docs) to change files already in your Google Drive.
+
+**Running code.** `code_run` runs Python 3 (Pyodide) inside Deno with every permission turned off. It has no network, no access to your files or programs, and no environment variables. It only sees the files Bearo hands in, under `in/`. A file handed in once stays in `in/` for the task's later runs, and when a run can't find a file the error lists what `in/` has. Whatever it saves in `out/` is copied to `Documents\Bearo Drafts\Code output`, and charts come back as images Bearo can look at. Bearo uses it for anything that needs real computation instead of a guess: loan and budget math, statistics, cleaning a CSV, merging spreadsheets, charts, converting files.
 
 Libraries include numpy, pandas, matplotlib, scipy, scikit-learn, statsmodels, sympy, openpyxl, python-docx, python-pptx, fpdf2, beautifulsoup4 and lxml. Runs are capped at 60 seconds by default (up to 5 minutes), with at most two at a time. The first run downloads the libraries once into `data/sandbox`, which takes a minute. Bearo does the download itself, never the sandbox, and checks each file against its published SHA-256.
 
@@ -435,9 +457,10 @@ A test runs Bearo's real model, system prompt and skills, with nothing real at s
 - **Fake logins.** Saved logins come from the test file. Your keychain isn't read.
 - **Everything else is answered from the test file**: email, calendar, Canvas, memory, files, and the plugin's own tools. Approvals are answered by the test, and the results record which steps asked.
 - **The plugin's own code, if the test asks for it.** Tools listed in `realTools` really run, in a separate sandboxed process. Their `fetch()` calls are answered from the test's pages, and any other network access is blocked. They get the test's fake keys and storage, never your real ones. Bearo only does this for a plugin you've turned on, unchanged since, the same rule as outside tests. Editing a plugin's `tests` folder doesn't turn it off.
-- **Exact checks.** A test can require that a specific step asked for approval (for example, the click on the **Place order** button), that a request was sent with a given body (a form field or a JSON property), or that one was never sent. A fake page can also answer differently depending on what was posted.
+- **Exact checks.** A test can require that a specific step asked for approval (for example, the click on the **Place order** button), that a request was sent with a given body (a form field or a JSON property), or that one was never sent, or that a grid cell shows a value at the end (`expect.cells`: row, column, value). A fake page can also answer differently depending on what was posted.
+- **Tests without the AI.** A test can list its own tool calls as `steps` instead of a `request`: they run in order with no model, in seconds, at no cost, with the same result every time. Use them to check that a site works with Bearo's tools (the right value lands in the right cell, a form posts what it should), and keep a few tests with a request for whether Bearo picks the right skill and finishes the job. A step marked `"fails": true` must fail (a refusal, a missing column); any other step that fails stops the test.
 
-Run tests from **Plugins & skills → Tests** on the plugin's card. A coding agent can run them with `node bearo-dev.mjs test <plugin> [test]` after you turn on **Let coding agents run tests** under **Make one with AI**. That writes a random key to `.bearo-dev.json` in the plugins folder; the key only lets `bearo-dev.mjs` start test runs and read their results, and turning the switch off deletes it. Results are saved in `_test-results/<plugin>/`. Each test uses your AI provider (a few cents with most models), and tests run one at a time, for up to 6 minutes each.
+Run tests from **Plugins & skills → Tests** on the plugin's card. A coding agent can run them with `node bearo-dev.mjs test <plugin> [test]` after you turn on **Let coding agents run tests** under **Make one with AI**. That writes a random key to `.bearo-dev.json` in the plugins folder; the key only lets `bearo-dev.mjs` start test runs and read their results, and turning the switch off deletes it. Results are saved in `_test-results/<plugin>/`. Each test with a request uses your AI provider (a few cents with most models); tests with `steps` run without one. Tests run one at a time, for up to 6 minutes each.
 
 ---
 
@@ -528,8 +551,18 @@ packages/
 config/dot.config.example.yaml
 ```
 
+## Tests
+
+```
+npm test                      # build, then every suite (3 at a time)
+npm test -- grid downloads    # only these suites
+npm test -- --no-build grid   # reuse the last test build
+```
+
+The suites in `packages/daemon/test/suites` drive the real daemon code against made-up pages served offline (car listings, a general journal, sign-in and quote forms, web components, downloads), the Python sandbox, the plugin checker `bearo-dev.mjs` (generated as Bearo writes it, then run on every bundled example) and plugin tests with `steps`. Each suite gets its own empty data, drafts and plugins folders, and keys, tokens and passwords are removed from its environment, so nothing touches your accounts, your settings or your AI provider. The `mcp` suite needs the internet (it starts a server through `npx`). A failed run keeps its folder, named in the output, with each suite's full output.
+
 ## Limitations
 
 - The Control Center is a web app served by the daemon. There is no Electron or Tauri shell yet; open it in any browser or install it as an app from Chrome or Edge.
 - Mail and calendars are polled on the heartbeat rather than pushed, so new mail can take up to one interval to appear.
-- Image OCR and screenshot understanding need a vision-capable model. The default cloud models qualify; set `LOCAL_LLM_VISION=true` only if your local model supports images.
+- Image OCR and screenshot understanding need a vision-capable model. The default cloud models qualify, and so do Ollama models that list vision; for other local servers, set `LOCAL_LLM_VISION=true` only if the model supports images.

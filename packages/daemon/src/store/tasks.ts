@@ -37,11 +37,15 @@ export interface RunnerState {
   checks?: { nextAt: number; strikes: number; last?: string; lastAt?: number };
   /** Set when a progress check decided the task should stop: it gets `grace` more steps, then must report. */
   wrapUp?: { verdict: 'finish' | 'stop'; reason: string; at: number; grace: number };
+  /** Files code_run has been handed in this task (doc ids or paths): they're in in/ again on later runs. */
+  codeFiles?: string[];
+  /** The in/ name each of those files had (by its doc id or path), so it has the same one on later runs. */
+  codeNames?: Record<string, string>;
   /** Web searches so far and the sites they found, to say when another search turns up nothing new. */
   searches?: { n: number; hosts: string[] };
   /** Set when the thing we were waiting on is resolved; consumed by the runner. */
   resolution?:
-    | { type: 'approval'; approved: boolean; args: Record<string, unknown>; note: string | null }
+    | { type: 'approval'; approved: boolean; args: Record<string, unknown>; note: string | null; edited?: string[] }
     | { type: 'human'; text: string }
     | { type: 'takeover'; text: string };
 }
@@ -269,6 +273,13 @@ export const LIVE_STATUSES: TaskStatus[] = ['queued', 'running', 'sleeping', 'wa
 
 export function liveTasks(): TaskRecord[] {
   return listTasks({ statuses: LIVE_STATUSES, limit: 500 });
+}
+
+/** Background tasks started from a chat since `since` (any status), newest first. */
+export function chatBackgroundTasks(chatId: string, since: number, limit = 10): TaskRecord[] {
+  return (
+    db.prepare('SELECT * FROM tasks WHERE chat_id = ? AND foreground = 0 AND created_at > ? ORDER BY updated_at DESC LIMIT ?').all(chatId, since, limit) as TaskRow[]
+  ).map(toRecord);
 }
 
 export function dueSleepers(at = now()): TaskRecord[] {

@@ -275,7 +275,8 @@ Put each test in the plugin's `tests/` folder as `<test-name>.json` (lowercase, 
 
 | Field | Required | Meaning |
 |---|---|---|
-| `request` | yes | What the user says to Bearo. |
+| `request` | yes, unless the test has `steps` | What the user says to Bearo. |
+| `steps` | no | Tool calls the test makes itself, in order, **without the AI**. See [Tests without the AI](#tests-without-the-ai). |
 | `description` | no | What the test checks, in one sentence. |
 | `pages` | no | The websites the browser (and your code's `fetch()`) can see. Keys are full URLs, optionally starting with `POST ` (or `PUT`, `PATCH`, `DELETE`, `GET`); without one, the page answers any method. A URL with a `?query` matches that exact query first, then the URL without it. Values are a file path in the plugin folder, or `{ "html": "…" }`, `{ "json": … }`, `{ "text": "…" }`, `{ "file": "…" }`, `{ "redirect": "https://…" }`, each with optional `status` and `contentType`. A value can also be a list of versions picked by what was posted (see [Posted forms and API calls](#posted-forms-and-api-calls)). |
 | `start` | no | A URL that is already open in the tab when the test starts (must be one of `pages`). |
@@ -298,10 +299,41 @@ Put each test in the plugin's `tests/` folder as `<test-name>.json` (lowercase, 
 - `notRequests`: requests that must never be sent, in the same form. For example, after the test turns down an approval: `"notRequests": ["POST https://shop.example.com/api/cancel"]`.
 - `reply` / `notReply`: Bearo's final answer contains / doesn't contain each text (case doesn't matter).
 - `url`: the address the tab ended on. End it with `*` to match the start only.
+- `cells`: what grid cells show at the end, read from the page: `[{ "row": "1", "column": "Debit", "value": "1,200.00" }]`. `row` is a row number (counting from the first row under the headers) or words in the row (`"Cash"`); `column` is a header or a number; add `"table": "…"` (its caption, heading or label) when the page has several. `value` is compared as shown, whole (case and extra spaces don't matter), so write the site's own formatting; `""` means empty.
 
 A test also fails if Bearo doesn't finish within `maxSteps`, or takes longer than 6 minutes.
 
-The browser tools that run in tests are `browser_open`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_scroll`, `browser_back`, `browser_wait`, `browser_screenshot`, `browser_extract` and `browser_close`. Clicks and form submits ask for approval exactly as they would for real. Page scripts run, but WebSockets and requests to addresses not in `pages` don't connect.
+The browser tools that run in tests are `browser_open`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_select`, `browser_fill_form`, `browser_fill_cell`, `browser_read_table`, `browser_press`, `browser_scroll`, `browser_back`, `browser_wait`, `browser_screenshot`, `browser_extract` and `browser_close`. Clicks and form submits ask for approval exactly as they would for real. Page scripts run, but WebSockets and requests to addresses not in `pages` don't connect.
+
+### Tests without the AI
+
+Give `steps` instead of `request` and the test makes those tool calls itself, in order, with no AI model: it checks that a page works with Bearo's tools (the right value lands in the right cell, a form posts what it should), not what Bearo decides. It runs in seconds, costs nothing and gives the same result every time, so keep most checks of a site here and a few tests with `request` for whether Bearo picks the right skill and finishes the job.
+
+```json
+{
+  "description": "Enters a two-line journal entry and checks every cell kept its value.",
+  "start": "https://books.example.com/journal",
+  "pages": { "https://books.example.com/journal": "tests/pages/journal.html" },
+  "steps": [
+    { "tool": "browser_fill_cell", "args": { "row": "1", "column": "Account", "text": "Cash", "choose": "Cash" } },
+    { "tool": "browser_fill_cell", "args": { "row": "1", "column": "Debit", "text": "1200" } },
+    { "tool": "browser_fill_cell", "args": { "row": "2", "column": "Memo", "text": "x" }, "fails": true },
+    { "tool": "browser_read_table", "args": {} }
+  ],
+  "expect": {
+    "cells": [
+      { "row": "1", "column": "Account", "value": "101 Cash" },
+      { "row": "Cash", "column": "Debit", "value": "1,200.00" }
+    ]
+  }
+}
+```
+
+- Each step is `{ "tool": "…", "args": { … } }`, the same arguments Bearo would give the tool. Your plugin's tools can use their short name.
+- A step that errors stops the test there and fails it, unless it has `"fails": true`: then it **must** error (a refusal, a missing column) and the test goes on.
+- Tools run exactly as in a test with `request`: the browser ones for real against `pages`, the rest from `tools` (or your code, with `realTools`), and approvals are answered by `approvals`.
+- `expect` can check `cells`, `tools`, `notTools`, `approvals`, `requests`, `notRequests` and `url`. `skill`, `reply` and `notReply` check what the AI does, so they are refused here.
+- These tests run without an AI provider set up, and don't use the user's.
 
 ### Posted forms and API calls
 
@@ -345,7 +377,7 @@ List tools in `realTools` and their code runs during the test instead of answeri
 - What your code logs shows up in the results (`node bearo-dev.mjs test` prints it when a test fails).
 - **The plugin must be turned on**, and unchanged since the user turned it on. Bearo only runs plugin code the user has reviewed, in tests too. After you change `tools.mjs` or `bearo-plugin.json`, ask the user to review it and turn it on again before testing with `realTools`. Editing tests doesn't need that.
 
-**Running tests.** The user can run them in **Bearo → Plugins → Tests** (on the plugin's card), which shows every step Bearo took. A coding agent can run them with `node bearo-dev.mjs test <plugin-folder> [test-name]` once the user turns on **Let coding agents run tests** (in **Bearo → Plugins → Make one with AI**). It prints what failed and the steps Bearo took, and saves every detail in `_test-results/<plugin>/<test>.json`. Each run uses the user's AI provider, so run one test at a time while fixing a skill, and keep tests few and focused. Results vary a little between runs, like any AI: check for the important things (the right skill, the right page, an approval asked), not exact wording.
+**Running tests.** The user can run them in **Bearo → Plugins → Tests** (on the plugin's card), which shows every step Bearo took. A coding agent can run them with `node bearo-dev.mjs test <plugin-folder> [test-name]` once the user turns on **Let coding agents run tests** (in **Bearo → Plugins → Make one with AI**). It prints what failed and the steps Bearo took, and saves every detail in `_test-results/<plugin>/<test>.json`. Each test with `request` uses the user's AI provider, so run one at a time while fixing a skill, and keep those few and focused (tests with `steps` cost nothing). Results vary a little between runs, like any AI: check for the important things (the right skill, the right page, an approval asked), not exact wording.
 
 Tests without `realTools` never need the plugin to be turned on, and they don't run its code: its tools answer from `tools` like any other. Tests see the skills of every plugin the user has turned on, as Bearo does, so a similar skill from another plugin can be picked instead of yours; make each skill's `description` say clearly when it applies.
 

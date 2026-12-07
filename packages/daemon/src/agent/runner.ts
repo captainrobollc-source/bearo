@@ -150,9 +150,11 @@ export class Runner {
 
   // ─── controls ─────────────────────────────────────────────────────────────
 
-  cancel(taskId: string, reason = 'Cancelled') {
+  /** `quiet`: the chat that started the task is the one cancelling it, and says so itself. */
+  cancel(taskId: string, reason = 'Cancelled', opts: { quiet?: boolean } = {}) {
     const t = getTask(taskId);
     if (!t || TERMINAL.includes(t.status)) return t;
+    const said = !opts.quiet && this.saysWhenStopped(t);
     const ac = this.running.get(taskId);
     if (ac) {
       this.abortReason.set(taskId, 'cancel');
@@ -167,9 +169,16 @@ export class Runner {
     saveTask(t);
     addStep(taskId, 'info', reason);
     cancelApprovalsForTask(taskId);
+    // Otherwise the chat (or the phone) that asked for it is never told, and "any news?" finds nothing.
+    if (said) this.postTaskMessage(t, `Stopped **${t.title}** before it finished (${lowerFirst(reason)}).`);
     hub.emit('task.cancelled', t);
     hub.emit('status.dirty');
     return getTask(taskId);
+  }
+
+  /** A background task a chat asked for (not a heartbeat check): its chat hears when it stops without a result. */
+  private saysWhenStopped(t: TaskRecord): boolean {
+    return !t.foreground && t.origin !== 'heartbeat' && !!t.chatId;
   }
 
   pause(taskId: string) {
@@ -250,6 +259,7 @@ export class Runner {
     a.decidedAt = now();
     a.decidedVia = via;
     a.note = note ?? null;
+    let editedKeys: string[] = [];
     if (decision === 'approve' && edited) {
       // Only fields the user actually changed: the card's display defaults (an empty title on an event update, text
       // cut short for display, redacted values) must never be written back over what the action would do.
@@ -257,7 +267,8 @@ export class Runner {
       for (const k of a.editableFields) {
         if (k in edited && JSON.stringify(edited[k]) !== JSON.stringify(a.payload[k])) changed[k] = edited[k];
       }
-      if (Object.keys(changed).length) {
+      editedKeys = Object.keys(changed);
+      if (editedKeys.length) {
         a.payload = { ...a.payload, ...changed };
         a.args = applyEdits(tool, a.args, changed, Object.keys(changed));
       }
@@ -267,7 +278,7 @@ export class Runner {
 
     const t = a.taskId ? getTask(a.taskId) : null;
     if (t && t.state.waiting?.type === 'approval' && t.state.waiting.approvalId === a.id) {
-      t.state.resolution = { type: 'approval', approved: decision === 'approve', args: a.args, note: note ?? null };
+      t.state.resolution = { type: 'approval', approved: decision === 'approve', args: a.args, note: note ?? null, ...(editedKeys.length ? { edited: editedKeys } : {}) };
       if (t.status !== 'paused' && !TERMINAL.includes(t.status)) {
         t.status = 'queued';
         saveTask(t);
@@ -416,7 +427,11 @@ export class Runner {
         log.error(`task ${taskId} failed`, e);
         const msg = e instanceof NoProviderError ? e.message : `Something went wrong: ${errMsg(e)}`;
         if (t.foreground) addMessage({ role: 'assistant', text: msg, profileIds: t.profileIds, source: t.replyChannel === 'telegram' ? 'telegram' : 'app', chatId: t.chatId });
-        else hub.notice({ level: 'warning', title: `Task failed: ${t.title}`, body: truncate(errMsg(e), 200), taskId: t.id });
+        else {
+          // In its chat too: a Telegram thread only hears what's posted there (its notices are left to the mirror).
+          if (this.saysWhenStopped(t)) this.postTaskMessage(t, `**${t.title}** stopped with an error: ${truncate(errMsg(e), 200)}`);
+          hub.notice({ level: 'warning', title: `Task failed: ${t.title}`, body: truncate(errMsg(e), 200), taskId: t.id });
+        }
         this.finish(t, 'failed', truncate(msg, 400), errMsg(e));
       }
     } finally {
@@ -746,7 +761,15 @@ export class Runner {
       updateActivity(act.id, { tier: 2 });
     }
     const runArgs = decision.kind === 'rule' || decision.kind === 'mode' || decision.kind === 'plan' ? (decision.gate.args ?? args) : args;
-    return this.invoke(task, tool, call, runArgs, act.id, ctx, decision.tier, decision.kind === 'rule' ? decision.rule.id : null, decision.kind === 'auto' ? 'auto' : decision.kind);
+    const cleared =
+      decision.kind === 'rule'
+        ? `Pre-approved by the user's rule “${decision.rule.name}”, so no approval card was shown`
+        : decision.kind === 'mode'
+          ? 'Auto-approved without a card: the user set this chat to Auto-approve'
+          : decision.kind === 'plan'
+            ? 'Covered by the plan the user approved, so no separate card was shown'
+            : null;
+    return this.invoke(task, tool, call, runArgs, act.id, ctx, decision.tier, decision.kind === 'rule' ? decision.rule.id : null, decision.kind === 'auto' ? 'auto' : decision.kind, cleared);
   }
 
   private async invoke(
@@ -759,6 +782,8 @@ export class Runner {
     tier: 1 | 2 | 3,
     ruleId: string | null,
     decision: 'auto' | 'rule' | 'mode' | 'plan' | 'approved',
+    /** How an action that needed the user's say-so was cleared, said before its result so the agent reports it truly. */
+    cleared: string | null = null,
   ): Promise<StepOutcome> {
     let result: ToolResult;
     // The task's own tool list holds even for an approved or rule-approved call.
@@ -825,7 +850,7 @@ export class Runner {
       role: 'tool',
       toolCallId: call.id,
       name: tool.name,
-      content: redactContent(result.content),
+      content: cleared ? withLine(redactContent(result.content), `(${cleared}.)`) : redactContent(result.content),
       isError: result.isError,
     });
     updateActivity(activityId, {
@@ -878,7 +903,12 @@ export class Runner {
         const actId = approval.activityId ?? startActivity({ taskId: task.id, tool: tool.name, title: tool.title(approval.args) }).id;
         const ctx = this.ctxFor(task, actId, signal, profile);
         addStep(task.id, 'approval', `Approved: ${approval.title}`);
-        outcome = await this.invoke(task, tool, call, approval.args, actId, ctx, 3, null, 'approved');
+        // Said in the result: without it the agent can't tell an approved action from one that skipped the card,
+        // and tells the user it never asked.
+        const via = approval.decidedVia === 'telegram' ? ' on Telegram' : approval.decidedVia === 'app' ? ' in the app' : '';
+        const edits = r.edited?.length ? `, after changing ${r.edited.join(', ')} (it ran with their version)` : '';
+        const note = r.note ? `. Their note: “${truncate(r.note, 200)}”` : '';
+        outcome = await this.invoke(task, tool, call, approval.args, actId, ctx, 3, null, 'approved', `You asked, and the user approved this${via}${edits}${note}`);
       } else if (r.approved) {
         // Approved, but the tool (a plugin, an MCP server) or the approval is gone: that's not the user saying no.
         task.state.messages.push({
@@ -957,6 +987,9 @@ export class Runner {
     addStep(task.id, 'info', 'Compressed earlier context');
   }
 }
+
+/** "Cancelled by you" → "cancelled by you" (leaves an acronym like "API …" alone). */
+const lowerFirst = (s: string) => (/^[A-Z][a-z]/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s);
 
 const textOf = (c: string | Part[]) => (typeof c === 'string' ? c : c.map((p) => (p.type === 'text' ? p.text : '[image]')).join(' '));
 
@@ -1072,6 +1105,11 @@ function trimImages(msgs: LlmMessage[], keep = 2) {
     const content = m.content.map((p) => (p.type === 'image' && ++seen > keep ? { type: 'text' as const, text: '[earlier screenshot removed]' } : p));
     msgs[i] = { ...m, content } as LlmMessage;
   }
+}
+
+/** A tool result with a line put before it. */
+function withLine(c: string | Part[], line: string): string | Part[] {
+  return typeof c === 'string' ? `${line}\n\n${c}` : [{ type: 'text', text: line }, ...c];
 }
 
 function redactContent(c: string | Part[]): string | Part[] {

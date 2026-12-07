@@ -39,7 +39,9 @@ const codeRun: ToolDef = {
   description: [
     'Run Python 3.14 in a locked sandbox: no internet, no access to this computer, no programs. It only sees the files you hand in. Use it for anything that needs real computation instead of guessing: math, budgets and loan math, statistics, cleaning or analyzing spreadsheets/CSVs, charts, converting or merging files, parsing text or HTML.',
     `Libraries: ${pythonLibraries()}.`,
-    'Files you hand in are in in/ (by their own names). Save results in out/ — every file there is saved in Documents\\Bearo Drafts\\Code output and you see images. Open matplotlib figures are saved automatically. print() what you need to see; the last expression is returned too.',
+    'Files you hand in are in in/ (by their own names), and stay there for later runs in this task: hand each in once. Save results in out/ — every file there is saved in Documents\\Bearo Drafts\\Code output and you see images. Open matplotlib figures are saved automatically. print() what you need to see; the last expression is returned too.',
+    'For a report, deck or spreadsheet the user will read, work out the numbers or draw the charts here, then make the file with file_create (a chart goes in a document as ![caption](path); in a deck, prefer file_create’s native charts). Don’t draw pages or slides with matplotlib.',
+    'To change the user’s own Word, PowerPoint or Excel file, hand it in and edit it with python-docx, python-pptx or openpyxl, which keep its formatting, and save it in out/ under its own name. (A file made with file_create is changed with file_edit; so is any CSV.) A workbook openpyxl saves has no formula results until Excel opens it, but Bearo works them out when it reads it, so don’t compute them twice.',
   ].join('\n'),
   parameters: S.obj(
     {
@@ -56,17 +58,52 @@ const codeRun: ToolDef = {
     const inputs: PythonFile[] = [];
     const used = new Set<string>();
     let total = 0;
-    for (const ref of (Array.isArray(a.files) ? a.files : []).map(String)) {
+    const named = (f: { name: string }) => {
+      const ext = path.extname(f.name);
+      return { base: safeFileName(path.basename(f.name, ext), 100, 'file'), ext };
+    };
+    const explicit = (Array.isArray(a.files) ? a.files : []).map(String);
+    // The in/ name each file got: a later run gives it the same one ("report (2).csv" beside another "report.csv").
+    const names = new Map<string, string>();
+    for (const ref of explicit) {
       const f = inputFile(ref, ctx.profiles);
       total += f.data.length;
       if (total > MAX_INPUT_BYTES) return fail(`Files handed in add up to over ${MAX_INPUT_BYTES / 1024 / 1024} MB.`);
       // Two files with one name: the second becomes "name (2).ext".
-      const ext = path.extname(f.name);
-      const base = safeFileName(path.basename(f.name, ext), 100, 'file');
+      const { base, ext } = named(f);
       let name = `${base}${ext}`;
       for (let n = 2; used.has(name.toLowerCase()); n++) name = `${base} (${n})${ext}`;
       used.add(name.toLowerCase());
       inputs.push({ name, data: f.data });
+      names.set(ref, name);
+    }
+    // Files handed in by earlier runs of this task are there again, so a later run that forgets them still finds them.
+    const state = ctx.task.state as typeof ctx.task.state | undefined;
+    const earlier = (state?.codeFiles ?? []).filter((r) => !explicit.includes(r));
+    const carried: string[] = [];
+    for (const ref of earlier) {
+      let f: { name: string; data: Buffer };
+      try {
+        f = inputFile(ref, ctx.profiles);
+      } catch {
+        continue; // gone since, or too big
+      }
+      const { base, ext } = named(f);
+      const name = state?.codeNames?.[ref] ?? `${base}${ext}`;
+      // A file handed in now under that name is the newer one.
+      if (used.has(name.toLowerCase()) || total + f.data.length > MAX_INPUT_BYTES) continue;
+      total += f.data.length;
+      used.add(name.toLowerCase());
+      inputs.push({ name, data: f.data });
+      carried.push(name);
+    }
+    if (state) {
+      state.codeFiles = [...earlier, ...explicit].slice(-20);
+      // A task saved before codeNames existed has none: its files keep their own names, as they had then.
+      state.codeNames = Object.fromEntries(state.codeFiles.flatMap((r) => {
+        const name = names.get(r) ?? state.codeNames?.[r];
+        return name ? [[r, name]] : [];
+      }));
     }
     const r = await runPython(code, inputs, {
       timeoutMs: (Number(a.timeout_seconds) || 60) * 1000,
@@ -88,8 +125,10 @@ const codeRun: ToolDef = {
         images.push({ type: 'image', mime, data: f.data.toString('base64') });
       }
     }
+    const missing = r.error && /FileNotFoundError|No such file/.test(r.error);
     const lines = [
       r.error ? `Error:\n${r.error}` : `Finished in ${(r.ms / 1000).toFixed(1)} s.`,
+      missing ? `in/ has: ${inputs.map((f) => f.name).join(', ') || 'nothing (hand files in with files)'}` : carried.length ? `(in/ also had, from earlier runs: ${carried.join(', ')})` : '',
       r.stdout.trim() ? `--- output ---\n${truncate(r.stdout.trim(), 20_000)}` : '',
       r.result ? `--- last value ---\n${truncate(r.result, 4000)}` : '',
       r.stderr.trim() ? `--- warnings ---\n${truncate(r.stderr.trim(), 3000)}` : '',

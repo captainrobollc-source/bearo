@@ -4,6 +4,7 @@ import { logger } from '../core/log.js';
 import { getSettings } from '../core/settings.js';
 import { extractJson, isAbort, sleep } from '../core/util.js';
 import { anthropicProvider } from './anthropic.js';
+import { knownOllama, ollamaCan, ollamaChat, ollamaDefault } from './ollama.js';
 import { openAICompatProvider } from './openai.js';
 import { anthropicSearch, geminiSearch, openaiSearch, type SearchAnswer, type SearchOptions } from './search.js';
 import { LlmHttpError, type ChatParams, type ChatResult, type Part, type Provider, type ReasoningEffort } from './types.js';
@@ -39,20 +40,33 @@ const providers: Record<ProviderId, Provider> = {
   }),
   local: openAICompatProvider({
     id: 'local',
-    label: 'Local (OpenAI-compatible)',
+    label: () => (knownOllama(env.localBaseUrl) ? 'Ollama' : 'Local (OpenAI-compatible)'),
     style: 'compat',
-    vision: process.env.LOCAL_LLM_VISION === 'true',
+    // Ollama says which of its models can see images; other servers only through LOCAL_LLM_VISION.
+    vision: () => process.env.LOCAL_LLM_VISION === 'true' || ollamaCan(env.localBaseUrl, localModelInUse(), 'vision'),
+    nativeChat: (p, label) => ollamaChat(env.localBaseUrl, env.localKey, label, p),
     baseUrl: () => env.localBaseUrl,
     apiKey: () => env.localKey,
     configured: () => !!env.localBaseUrl,
-    defaultModel: () => env.localModel,
-    fastModel: () => process.env.LOCAL_LLM_FAST_MODEL || env.localModel,
+    defaultModel: () => localDefault(),
+    fastModel: () => process.env.LOCAL_LLM_FAST_MODEL || localDefault(),
     embedModel: () => env.localEmbedModel,
     transcribeModel: () => process.env.LOCAL_TRANSCRIBE_MODEL || '',
   }),
 };
 
 const ORDER: ProviderId[] = ['anthropic', 'openai', 'gemini', 'local'];
+
+/** The local server's default model: LOCAL_LLM_MODEL, else (Ollama) the one it suggests, else llama3.1. */
+function localDefault(): string {
+  return process.env.LOCAL_LLM_MODEL || ollamaDefault(env.localBaseUrl) || env.localModel;
+}
+
+/** The local model chats go to: the one picked in Settings when it was picked for the local server, else its default. */
+export function localModelInUse(): string {
+  const s = getSettings();
+  return s.modelProvider === 'local' && s.llmModel ? s.llmModel : localDefault();
+}
 
 function chain(): Provider[] {
   const s = getSettings();

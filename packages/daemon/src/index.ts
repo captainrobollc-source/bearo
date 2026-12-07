@@ -11,7 +11,8 @@ import { loadCredentials } from './core/credentials.js';
 import { getSettings } from './core/settings.js';
 import { errMsg } from './core/util.js';
 import { preloadProfileSecrets, redact } from './core/vault.js';
-import { llm } from './llm/router.js';
+import { warmOllama } from './llm/ollama.js';
+import { llm, localModelInUse } from './llm/router.js';
 
 // Tool modules register themselves on import.
 import './tools/control.js';
@@ -118,6 +119,8 @@ function registerStatusConnectors(vault: ConnectorStatus) {
 async function main() {
   log.info(`Bearo ${VERSION} starting (pid ${process.pid})`);
   await loadCredentials();
+  // Learn whether the local model server is Ollama, and what its model can do (images?), before the first chat.
+  void warmOllama(env.localBaseUrl, () => [localModelInUse()]).then(() => hub.send({ type: 'providers', providers: llm.info() }));
   await preloadProfileSecrets(config.profiles.map((p) => p.id));
   if (workspaceImported) log.info(configExists ? `imported profiles and accounts from ${configPath} into ${workspacePath}` : `created ${workspacePath} with a "Personal" profile`);
   else if (configExists) log.info(`connections are managed in the app (${workspacePath}); profiles/accounts/mcp in ${configPath} are no longer read`);
@@ -162,6 +165,7 @@ async function main() {
   hub.on('credentials.changed', (key: string) => {
     if (key.startsWith('TELEGRAM_')) telegram.restart();
     hub.send({ type: 'providers', providers: llm.info() });
+    if (key.startsWith('LOCAL_')) void warmOllama(env.localBaseUrl, () => [localModelInUse()]).then(() => hub.send({ type: 'providers', providers: llm.info() }));
     for (const c of allConnectors()) if (c.id === 'llm' || c.id === 'google-oauth' || c.kind === 'gmail' || c.kind === 'gcal' || c.kind === 'gdrive' || c.kind === 'outlook' || c.kind === 'outlookcal') hub.send({ type: 'connector', connector: c });
     hub.emit('status.dirty');
   });

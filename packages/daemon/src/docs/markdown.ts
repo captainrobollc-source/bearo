@@ -2,8 +2,41 @@ import JSZip from 'jszip';
 
 /**
  * Small Markdown reader shared by every export (Google Doc, Word, PDF, Canvas text entry).
- * Covers what drafts use: headings, paragraphs, lists, quotes, code, tables, rules, bold/italic/code/links.
+ * Covers what drafts use: headings, paragraphs, lists, quotes, code, tables, rules, bold/italic/code/links, images
+ * on a line of their own (![caption](path)) and page breaks (\pagebreak).
  */
+
+/** An image a document shows, as read by the caller (which decides which files may be read). */
+export interface MdImage {
+  data: Buffer;
+  mime: string;
+  ext: string;
+  w: number;
+  h: number;
+}
+
+export interface RenderOpts {
+  /** classic: an essay (Times, double-spaced, centred title). modern: a report (sans-serif, coloured headings). */
+  style?: 'classic' | 'modern';
+  /** Heading and table colour for the modern style, as hex. */
+  accent?: string;
+  /** Reads an image's path; without it (or when it gives null) an image shows as its caption in brackets. */
+  image?: (src: string) => MdImage | null;
+}
+
+const DEFAULT_ACCENT = '2B579A';
+const accentOf = (o: RenderOpts) => (/^#?[0-9a-f]{6}$/i.test(o.accent ?? '') ? o.accent!.replace('#', '').toUpperCase() : DEFAULT_ACCENT);
+/** `a` moved `t` of the way to `b` (hex colours). */
+const mixHex = (a: string, b: string, t: number) =>
+  [0, 2, 4]
+    .map((i) => {
+      const v = parseInt(a.slice(i, i + 2), 16);
+      return Math.round(v + (parseInt(b.slice(i, i + 2), 16) - v) * t)
+        .toString(16)
+        .padStart(2, '0');
+    })
+    .join('')
+    .toUpperCase();
 
 type Block =
   | { t: 'h'; level: number; text: string }
@@ -13,7 +46,13 @@ type Block =
   | { t: 'quote'; text: string }
   | { t: 'code'; text: string }
   | { t: 'table'; rows: string[][]; header: boolean }
-  | { t: 'hr' };
+  | { t: 'hr' }
+  | { t: 'img'; src: string; alt: string }
+  | { t: 'break' };
+
+const PAGE_BREAK = /^\s*(\\pagebreak|\\newpage|<!--\s*page\s*break\s*-->)\s*$/i;
+/** An image alone on its line: ![caption](path), the path optionally in <>, with an optional "title". */
+const IMAGE_LINE = /^\s*!\[([^\]]*)\]\(\s*<?(.+?)>?(?:\s+"[^"]*")?\s*\)\s*$/;
 
 /** A list item line: indentation, marker, the number of an ordered marker, content. */
 const LIST_ITEM = /^(\s*)([-*+]|(\d{1,9})[.)])\s+(.*)$/;
@@ -41,6 +80,17 @@ export function parseBlocks(md: string): Block[] {
     }
     if (!line.trim()) {
       flush();
+      continue;
+    }
+    if (PAGE_BREAK.test(line)) {
+      flush();
+      out.push({ t: 'break' });
+      continue;
+    }
+    const im = line.match(IMAGE_LINE);
+    if (im) {
+      flush();
+      out.push({ t: 'img', alt: im[1]!.trim(), src: im[2]!.trim() });
       continue;
     }
     const h = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
@@ -444,20 +494,43 @@ function plainInline(src: string): string {
   return rs.map((r, k) => (r.link && rs[k + 1]?.link !== r.link && showHref(r.link) ? `${r.text} (${r.link.href})` : r.text)).join('');
 }
 
-export function mdToHtml(md: string, title?: string): string {
-  const body = mdFragment(md);
-  return `<!DOCTYPE html><html><head><meta charset="utf-8">${title ? `<title>${esc(title)}</title>` : ''}<style>
-body{font-family:"Times New Roman",Times,serif;font-size:12pt;line-height:1.6;max-width:6.5in;margin:0 auto;color:#111}
+const FIGURE_CSS =
+  'figure{margin:1em 0;text-align:center;break-inside:avoid}figure img{max-width:100%;max-height:7.5in}figcaption{font-size:.85em;color:#555;margin-top:.35em}.pb{break-after:page;height:0}';
+
+const CLASSIC_CSS = `body{font-family:"Times New Roman",Times,serif;font-size:12pt;line-height:1.6;max-width:6.5in;margin:0 auto;color:#111}
 h1,h2,h3,h4{font-family:inherit;line-height:1.25;margin:1.2em 0 .4em}h1{font-size:16pt;text-align:center}h2{font-size:14pt}h3{font-size:12pt}
 p{margin:0 0 .8em}blockquote{margin:0 0 .8em 2em;font-style:italic}pre{font-family:Consolas,monospace;font-size:10pt;white-space:pre-wrap;background:#f4f4f4;padding:8px}
 code{font-family:Consolas,monospace;font-size:10.5pt}table{border-collapse:collapse;margin:0 0 1em}td,th{border:1px solid #888;padding:4px 8px;vertical-align:top}
+${FIGURE_CSS}`;
+
+const modernCss = (accent: string) => `body{font-family:"Segoe UI",Calibri,"Helvetica Neue",Arial,sans-serif;font-size:11pt;line-height:1.55;max-width:6.8in;margin:0 auto;color:#1f2937}
+@media screen{body{padding:40px 24px}}
+h1,h2,h3,h4{line-height:1.2;break-after:avoid}
+h1{font-size:26pt;margin:0 0 .5em;color:#111827;letter-spacing:-.01em}
+h1::after{content:"";display:block;width:64px;height:4px;background:#${accent};margin-top:.3em;border-radius:2px}
+h2{font-size:16pt;color:#${accent};margin:1.4em 0 .45em;padding-bottom:.2em;border-bottom:1px solid #e5e7eb}
+h3{font-size:12.5pt;color:#111827;margin:1.1em 0 .3em}h4{font-size:11pt;margin:1em 0 .3em}
+p{margin:0 0 .75em}ul,ol{margin:0 0 .85em;padding-left:1.4em}li{margin:.2em 0}
+blockquote{margin:1em 0;padding:.6em 1em;border-left:4px solid #${accent};background:#${mixHex(accent, 'FFFFFF', 0.92)};color:#374151;border-radius:0 6px 6px 0}
+table{border-collapse:collapse;width:100%;margin:.4em 0 1.1em;font-size:10pt}
+th{background:#${accent};color:#fff;text-align:left;font-weight:600}th,td{padding:6px 9px;border-bottom:1px solid #e5e7eb;vertical-align:top}
+tr:nth-child(even) td{background:#f9fafb}tr{break-inside:avoid}
+code{font-family:Consolas,monospace;font-size:9.5pt;background:#f3f4f6;padding:1px 4px;border-radius:3px}
+pre{background:#f3f4f6;padding:10px 12px;border-radius:6px;white-space:pre-wrap}pre code{background:none;padding:0}
+hr{border:0;border-top:1px solid #e5e7eb;margin:1.5em 0}a{color:#${accent}}
+${FIGURE_CSS}`;
+
+export function mdToHtml(md: string, title?: string, opts: RenderOpts = {}): string {
+  const body = mdFragment(md, opts);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">${title ? `<title>${esc(title)}</title>` : ''}<style>
+${opts.style === 'modern' ? modernCss(accentOf(opts)) : CLASSIC_CSS}
 </style></head><body>
 ${body}
 </body></html>`;
 }
 
 /** Just the HTML body (for Canvas text entry). */
-export function mdFragment(md: string): string {
+export function mdFragment(md: string, opts: RenderOpts = {}): string {
   return parseBlocks(md)
     .map((b) => {
       switch (b.t) {
@@ -474,6 +547,13 @@ export function mdFragment(md: string): string {
           return `<pre><code>${esc(b.text)}</code></pre>`;
         case 'hr':
           return '<hr>';
+        case 'break':
+          return '<div class="pb"></div>';
+        case 'img': {
+          const img = opts.image?.(b.src) ?? null;
+          if (!img) return b.alt ? `<p><em>[${esc(b.alt)}]</em></p>` : '';
+          return `<figure><img src="data:${img.mime};base64,${img.data.toString('base64')}" alt="${esc(b.alt)}">${b.alt ? `<figcaption>${inlineHtml(b.alt)}</figcaption>` : ''}</figure>`;
+        }
         case 'table':
           return `<table>${b.rows
             .map((r, i) => `<tr>${r.map((c) => (b.header && i === 0 ? `<th>${inlineHtml(c)}</th>` : `<td>${inlineHtml(c)}</td>`)).join('')}</tr>`)
@@ -502,6 +582,10 @@ export function mdToText(md: string): string {
           return b.text;
         case 'hr':
           return '———';
+        case 'break':
+          return '';
+        case 'img':
+          return b.alt ? `[Image: ${plain(b.alt)}]` : '[Image]';
         case 'table':
           return b.rows.map((r) => r.map(plain).join('\t')).join('\n');
       }
@@ -524,22 +608,22 @@ const wText = (s: string) =>
     .join('<w:tab/>');
 
 /** One run. rPr children go in schema order: rFonts, b, i, color, sz, u. */
-function wRun(text: string, o: { b?: boolean; i?: boolean; code?: boolean; link?: boolean }): string {
+function wRun(text: string, o: { b?: boolean; i?: boolean; code?: boolean; link?: boolean; color?: string }): string {
   const props =
     (o.code ? '<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/>' : '') +
     (o.b ? '<w:b/>' : '') +
     (o.i ? '<w:i/>' : '') +
-    (o.link ? '<w:color w:val="1F4E9A"/>' : '') +
+    (o.link ? '<w:color w:val="1F4E9A"/>' : o.color ? `<w:color w:val="${o.color}"/>` : '') +
     (o.code ? '<w:sz w:val="20"/>' : '') +
     (o.link ? '<w:u w:val="single"/>' : '');
   return `<w:r>${props ? `<w:rPr>${props}</w:rPr>` : ''}${wText(text)}</w:r>`;
 }
 
-function wRuns(src: string, force: { b?: boolean } = {}): string {
+function wRuns(src: string, force: { b?: boolean; color?: string } = {}): string {
   const rs = runs(src);
   return rs
     .map((r, k) => {
-      let out = wRun(r.text, { b: r.b || force.b, i: r.i, code: r.code, link: !!r.link });
+      let out = wRun(r.text, { b: r.b || force.b, i: r.i, code: r.code, link: !!r.link, color: force.color });
       // A link's address follows its text once, after the link's last run.
       if (r.link && rs[k + 1]?.link !== r.link && showHref(r.link)) out += wRun(` (${r.link.href})`, { b: force.b, link: true });
       return out;
@@ -552,7 +636,25 @@ const wP = (inner: string, style?: string, extra = '') => `<w:p>${style || extra
 /** Text width of a Letter page with 1" margins, in twentieths of a point. */
 const TEXT_WIDTH = 12240 - 2 * 1440;
 
-export async function mdToDocx(md: string, title?: string): Promise<Buffer> {
+/** Inches to the EMUs drawings are measured in. */
+const EMU = 914400;
+
+/** An inline picture, at most the text width wide and 8" tall, centred, keeping its proportions. */
+function wImage(rid: string, n: number, img: MdImage, alt: string): string {
+  const maxW = TEXT_WIDTH / 1440;
+  const scale = Math.min(maxW / (img.w / 96), 8 / (img.h / 96), 1.6);
+  const cx = Math.round((img.w / 96) * scale * EMU);
+  const cy = Math.round((img.h / 96) * scale * EMU);
+  return wP(
+    `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${n}" name="Picture ${n}" descr="${x(alt)}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${n}" name="image${n}.${img.ext}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`,
+    'Figure',
+  );
+}
+
+export async function mdToDocx(md: string, title?: string, opts: RenderOpts = {}): Promise<Buffer> {
+  const modern = opts.style === 'modern';
+  const accent = accentOf(opts);
+  const media: Array<{ rid: string; file: string; data: Buffer }> = [];
   const body = parseBlocks(md)
     .map((b) => {
       switch (b.t) {
@@ -571,30 +673,44 @@ export async function mdToDocx(md: string, title?: string): Promise<Buffer> {
             .map((l) => wP(`<w:r>${wText(l)}</w:r>`, 'Code'))
             .join('');
         case 'hr':
-          return wP('', undefined, '<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="999999"/></w:pBdr>');
+          return wP('', undefined, `<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="${modern ? 'D1D5DB' : '999999'}"/></w:pBdr>`);
+        case 'break':
+          return '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+        case 'img': {
+          const img = opts.image?.(b.src) ?? null;
+          if (!img) return b.alt ? wP(wRun(`[${b.alt}]`, { i: true }), 'BodyText') : '';
+          const n = media.length + 1;
+          const rid = `rIdImg${n}`;
+          media.push({ rid, file: `image${n}.${img.ext}`, data: img.data });
+          return wImage(rid, n, img, b.alt) + (b.alt ? wP(wRuns(b.alt), 'Caption') : '');
+        }
         case 'table': {
           if (!b.rows.length) return '';
           const cols = Math.max(1, ...b.rows.map((r) => r.length));
-          const border = '<w:tblBorders>' + ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((s) => `<w:${s} w:val="single" w:sz="4" w:color="888888"/>`).join('') + '</w:tblBorders>';
+          const lineColor = modern ? 'D1D5DB' : '888888';
+          const border = '<w:tblBorders>' + ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((s) => `<w:${s} w:val="single" w:sz="4" w:color="${lineColor}"/>`).join('') + '</w:tblBorders>';
           const grid = `<w:tblGrid>${`<w:gridCol w:w="${Math.floor(TEXT_WIDTH / cols)}"/>`.repeat(cols)}</w:tblGrid>`;
           const rows = b.rows
-            .map(
-              (r, i) =>
-                `<w:tr>${Array.from({ length: cols }, (_v, c) => `<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>${wP(wRuns(r[c] ?? '', { b: b.header && i === 0 }), 'TableText')}</w:tc>`).join('')}</w:tr>`,
-            )
+            .map((r, i) => {
+              const head = b.header && i === 0;
+              const shade = modern && head ? `<w:shd w:val="clear" w:color="auto" w:fill="${accent}"/>` : modern && i % 2 === 0 ? '<w:shd w:val="clear" w:color="auto" w:fill="F9FAFB"/>' : '';
+              return `<w:tr>${head ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}${Array.from({ length: cols }, (_v, c) => `<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/>${shade}</w:tcPr>${wP(wRuns(r[c] ?? '', { b: head, color: modern && head ? 'FFFFFF' : undefined }), 'TableText')}</w:tc>`).join('')}</w:tr>`;
+            })
             .join('');
-          return `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/>${border}</w:tblPr>${grid}${rows}</w:tbl>${wP('')}`;
+          return `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/>${border}<w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr>${grid}${rows}</w:tbl>${wP('')}`;
         }
       }
     })
     .join('');
+  const footerRef = modern ? '<w:footerReference w:type="default" r:id="rIdFooter"/>' : '';
   const doc = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>`;
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>${body}<w:sectPr>${footerRef}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>`;
   const style = (id: string, name: string, ppr: string, rpr: string, basedOn = 'Normal') =>
     `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:basedOn w:val="${basedOn}"/><w:qFormat/><w:pPr>${ppr}</w:pPr><w:rPr>${rpr}</w:rPr></w:style>`;
-  const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
+  const font = (f: string) => `<w:rFonts w:ascii="${f}" w:hAnsi="${f}" w:eastAsia="${f}" w:cs="${f}"/>`;
+  const figure = `${style('Figure', 'Figure', '<w:keepNext/><w:spacing w:before="160" w:after="60"/><w:jc w:val="center"/>', '')}
+${style('Caption', 'caption', '<w:spacing w:after="240"/><w:jc w:val="center"/>', `<w:i/><w:color w:val="6B7280"/><w:sz w:val="${modern ? 18 : 20}"/>`)}`;
+  const classicStyles = `<w:docDefaults><w:rPrDefault><w:rPr>${font('Times New Roman')}<w:sz w:val="24"/><w:szCs w:val="24"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
 <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
 ${style('BodyText', 'Body Text', '<w:spacing w:after="0" w:line="480" w:lineRule="auto"/><w:ind w:firstLine="720"/>', '')}
 ${style('Title', 'Title', '<w:spacing w:before="0" w:after="240"/><w:jc w:val="center"/>', '<w:b/><w:sz w:val="28"/>')}
@@ -605,19 +721,39 @@ ${style('Quote', 'Quote', '<w:spacing w:after="160" w:line="360" w:lineRule="aut
 ${style('ListItem', 'List Item', '<w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs><w:spacing w:after="80" w:line="360" w:lineRule="auto"/><w:ind w:left="720" w:hanging="360"/>', '')}
 ${style('Code', 'Code', '<w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/><w:spacing w:after="0"/>', '<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="20"/>')}
 ${style('TableText', 'Table Text', '<w:spacing w:before="40" w:after="40"/>', '<w:sz w:val="22"/>')}
+${figure}`;
+  const modernStyles = `<w:docDefaults><w:rPrDefault><w:rPr>${font('Calibri')}<w:color w:val="1F2937"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
+${style('BodyText', 'Body Text', '<w:spacing w:after="160" w:line="276" w:lineRule="auto"/>', '')}
+${style('Title', 'Title', `<w:pBdr><w:bottom w:val="single" w:sz="18" w:space="6" w:color="${accent}"/></w:pBdr><w:spacing w:before="0" w:after="320"/>`, '<w:b/><w:color w:val="111827"/><w:sz w:val="52"/>')}
+${style('Heading1', 'heading 1', '<w:keepNext/><w:spacing w:before="360" w:after="120"/>', `<w:b/><w:color w:val="${accent}"/><w:sz w:val="32"/>`)}
+${style('Heading2', 'heading 2', '<w:keepNext/><w:spacing w:before="280" w:after="80"/>', '<w:b/><w:color w:val="111827"/><w:sz w:val="26"/>')}
+${style('Heading3', 'heading 3', '<w:keepNext/><w:spacing w:before="200" w:after="60"/>', '<w:b/><w:color w:val="374151"/><w:sz w:val="23"/>')}
+${style('Quote', 'Quote', `<w:pBdr><w:left w:val="single" w:sz="24" w:space="10" w:color="${accent}"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="${mixHex(accent, 'FFFFFF', 0.92)}"/><w:spacing w:before="120" w:after="200" w:line="276" w:lineRule="auto"/><w:ind w:left="240" w:right="240"/>`, '<w:color w:val="374151"/>')}
+${style('ListItem', 'List Item', '<w:tabs><w:tab w:val="left" w:pos="360"/></w:tabs><w:spacing w:after="80" w:line="276" w:lineRule="auto"/><w:ind w:left="360" w:hanging="360"/>', '')}
+${style('Code', 'Code', '<w:shd w:val="clear" w:color="auto" w:fill="F3F4F6"/><w:spacing w:after="0"/>', '<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="19"/>')}
+${style('TableText', 'Table Text', '<w:spacing w:before="50" w:after="50"/>', '<w:sz w:val="20"/>')}
+${style('Footer', 'footer', '<w:jc w:val="center"/>', '<w:color w:val="9CA3AF"/><w:sz w:val="18"/>')}
+${figure}`;
+  const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+${modern ? modernStyles : classicStyles}
 </w:styles>`;
+  const footer = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:pStyle w:val="Footer"/></w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`;
+  const imageTypes = [...new Set(media.map((m) => m.file.split('.').pop()!))].map((e) => `<Default Extension="${e}" ContentType="image/${e}"/>`).join('');
   const zip = new JSZip();
   zip.file(
     '[Content_Types].xml',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>`,
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${imageTypes}<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${modern ? '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>' : ''}<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>`,
   );
   zip.file(
     '_rels/.rels',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>`,
   );
+  const rel = (id: string, type: string, target: string) => `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${type}" Target="${target}"/>`;
   zip.file(
     'word/_rels/document.xml.rels',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`,
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rel('rId1', 'styles', 'styles.xml')}${modern ? rel('rIdFooter', 'footer', 'footer1.xml') : ''}${media.map((m) => rel(m.rid, 'image', `media/${m.file}`)).join('')}</Relationships>`,
   );
   zip.file(
     'docProps/core.xml',
@@ -625,5 +761,7 @@ ${style('TableText', 'Table Text', '<w:spacing w:before="40" w:after="40"/>', '<
   );
   zip.file('word/document.xml', doc);
   zip.file('word/styles.xml', styles);
+  if (modern) zip.file('word/footer1.xml', footer);
+  for (const m of media) zip.file(`word/media/${m.file}`, m.data);
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }

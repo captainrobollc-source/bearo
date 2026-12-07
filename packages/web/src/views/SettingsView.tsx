@@ -150,6 +150,7 @@ function ModelPicker({
       {models.map((m) => (
         <option key={m.id} value={m.id}>
           {m.label === m.id ? m.id : `${m.label} · ${m.id}`}
+          {m.note ? ` — ${m.note}` : ''}
         </option>
       ))}
       {loading && !models.length && <option disabled>Loading models…</option>}
@@ -387,7 +388,9 @@ export function SettingsView() {
             hint={
               activeProvider?.id === 'openai'
                 ? 'How hard the agent model thinks before it acts. More is smarter and slower, and uses more tokens. Quick jobs use Low at most.'
-                : 'For OpenAI reasoning models. Other providers ignore it.'
+                : activeProvider?.id === 'local'
+                  ? 'Ollama’s thinking models think first only at High, which is smarter on hard tasks but much slower on a home graphics card.'
+                  : 'For OpenAI reasoning models, and Ollama’s thinking models at High. Other providers ignore it.'
             }
           >
             <Segmented

@@ -12,7 +12,9 @@ import { runner } from '../agent/runner.js';
 import { ingestBuffer } from '../docs/ingest.js';
 import { llm } from '../llm/router.js';
 import { getApproval, pendingApprovals, saveApproval, type ApprovalRecord } from '../store/approvals.js';
-import { getTask, liveTasks } from '../store/tasks.js';
+import { getTask, liveTasks, type TaskRecord } from '../store/tasks.js';
+import { recentMessages } from '../store/messages.js';
+import { followOnPhone, notePhone, takeFollow } from '../store/phone.js';
 
 const log = logger('telegram');
 const API = () => `https://api.telegram.org/bot${env.telegramToken}`;
@@ -30,13 +32,58 @@ interface TgMessage {
   document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
   voice?: { file_id: string; mime_type?: string };
   audio?: { file_id: string; mime_type?: string; file_name?: string };
-  reply_to_message?: { message_id: number };
+  reply_to_message?: { message_id: number; text?: string; caption?: string };
 }
+
+/** An error Telegram itself answered with (code, and how long to wait when it says "too many requests"). */
+class TelegramError extends Error {
+  constructor(
+    method: string,
+    description: string,
+    readonly code: number,
+    readonly retryAfter?: number,
+  ) {
+    super(`Telegram ${method}: ${description}`);
+  }
+}
+
+/**
+ * How long to wait before trying a call again, or null when trying again can't help (or could send twice): the
+ * connection failed before an answer came (a network blip), Telegram is overloaded, or it asked to slow down.
+ * A timeout isn't retried: the message may have gone through.
+ */
+function retryDelay(e: unknown, attempt: number): number | null {
+  if (e instanceof TelegramError) {
+    if (e.code === 429) return Math.min(30, e.retryAfter ?? 3) * 1000;
+    return e.code >= 500 ? 1500 * attempt : null;
+  }
+  return isNetworkError(e) ? 1500 * attempt : null;
+}
+
+/** The request never got an answer because the connection failed ("fetch failed", reset, DNS). */
+function isNetworkError(e: unknown): boolean {
+  if (!(e instanceof Error) || e instanceof TelegramError || e.name === 'TimeoutError' || e.name === 'AbortError') return false;
+  const cause = (e as { cause?: { code?: string } }).cause;
+  return /fetch failed|network|socket|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|UND_ERR/i.test(`${e.message} ${cause?.code ?? ''}`);
+}
+
+/** Telegram couldn't read our HTML (a tag cut in half, say): the same text as plain text will go through. */
+const isParseError = (e: unknown) => e instanceof TelegramError && e.code === 400 && /parse|entit|tag/i.test(e.message);
+
+/** Messages that couldn't be sent because Telegram was unreachable: sent when it answers again, if still recent. */
+const OUTBOX_MAX = 30;
+const OUTBOX_KEEP_MS = 6 * 60 * 60_000;
+/** Swipe-replies to Bearo's messages are routed by message id; kept across restarts. */
+const QUESTIONS_KEY = 'telegram.questions';
+const QUESTIONS_MAX = 300;
 interface TgUpdate {
   update_id: number;
   message?: TgMessage;
   callback_query?: { id: string; from: TgUser; message?: TgMessage; data?: string };
 }
+
+/** "Cancelled by you" -> "cancelled by you" (an acronym like "API ..." stays). */
+const lowerFirst = (s: string) => (/^[A-Z][a-z]/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s);
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -44,6 +91,8 @@ const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 const TG_MESSAGE_MAX = 4000;
 /** Longest submission text shown in full in an approval message (the rest of the card needs room too). */
 const TG_SUBMISSION_MAX = 3000;
+/** How much of a task's reply is sent after a decision made on the phone; the rest is in the app. */
+const FOLLOW_TEXT_MAX = 1500;
 /** How much of an email an approval card shows; the full text is in the app. */
 const TG_EMAIL_PREVIEW = 900;
 
@@ -109,8 +158,12 @@ class TelegramBridge {
   private connected = false;
   private botUsername: string | null = null;
   private lastError: string | null = null;
-  /** Telegram message id → (task id waiting on a reply) */
-  private questionMap = new Map<number, string>();
+  /** Telegram message id → (task id waiting on a reply). Saved, so a swipe-reply still lands after a restart. */
+  private questionMap = new Map<number, string>(kvGet<Array<[number, string]>>(QUESTIONS_KEY, []));
+  /** Chunks not delivered because Telegram was unreachable, with the task a reply to them goes to. */
+  private outbox: Array<{ at: number; chunk: string; html: boolean; extra: Record<string, unknown>; taskId?: string }> = [];
+  /** Approval cards that never reached the phone: sent again once Telegram answers. */
+  private unsentApprovals = new Set<string>();
   /** Current profile context for messages from the phone (set with /profile). */
   private phoneProfile: string | null = kvGet<string | null>('telegram.profile', null);
 
@@ -136,15 +189,36 @@ class TelegramBridge {
     };
   }
 
-  private async call<T>(method: string, body: Record<string, unknown>, timeoutMs = 20_000): Promise<T> {
+  /** One Bot API call. A network blip, an overloaded server or "slow down" is tried again (not getUpdates: its loop waits). */
+  private async call<T>(method: string, body: Record<string, unknown> | FormData, timeoutMs = 20_000): Promise<T> {
+    const tries = method === 'getUpdates' ? 1 : 3;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.request<T>(method, body, timeoutMs);
+      } catch (e) {
+        const wait = attempt < tries ? retryDelay(e, attempt) : null;
+        if (wait === null) throw e;
+        await sleep(wait);
+      }
+    }
+  }
+
+  private async request<T>(method: string, body: Record<string, unknown> | FormData, timeoutMs: number): Promise<T> {
+    const form = body instanceof FormData;
     const res = await fetch(`${API()}/${method}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      ...(form ? {} : { headers: { 'content-type': 'application/json' } }),
+      body: form ? body : JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const j = (await res.json()) as { ok: boolean; result: T; description?: string };
-    if (!j.ok) throw new Error(`Telegram ${method}: ${j.description}`);
+    const j = (await res.json().catch(() => ({ ok: false, error_code: res.status, description: `HTTP ${res.status}` }))) as {
+      ok: boolean;
+      result: T;
+      description?: string;
+      error_code?: number;
+      parameters?: { retry_after?: number };
+    };
+    if (!j.ok) throw new TelegramError(method, j.description ?? `HTTP ${res.status}`, j.error_code ?? res.status, j.parameters?.retry_after);
     return j.result;
   }
 
@@ -154,33 +228,75 @@ class TelegramBridge {
     form.set('chat_id', String(env.telegramChatId));
     form.set('caption', redact(caption).slice(0, 1000));
     form.set('photo', new Blob([Buffer.from(jpegBase64, 'base64')], { type: 'image/jpeg' }), 'page.jpg');
-    const res = await fetch(`${API()}/sendPhoto`, { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) });
-    const j = (await res.json()) as { ok: boolean; description?: string };
-    if (!j.ok) throw new Error(`Telegram sendPhoto: ${j.description}`);
+    await this.call('sendPhoto', form, 30_000);
   }
 
-  /** Send a message. `html` = text is already Telegram HTML; otherwise Markdown is converted. */
-  async send(text: string, extra: Record<string, unknown> = {}, html = false): Promise<number | null> {
+  /**
+   * Send a message. `html` = text is already Telegram HTML; otherwise Markdown is converted. `taskId`: a swipe-reply
+   * to it goes to that task, also when it goes out later because Telegram couldn't be reached.
+   */
+  async send(text: string, extra: Record<string, unknown> = {}, html = false, taskId?: string): Promise<number | null> {
     if (!this.configured) return null;
     let last: number | null = null;
-    for (const chunk of split(redact(text))) {
-      try {
-        const r = await this.call<{ message_id: number }>('sendMessage', {
-          chat_id: env.telegramChatId,
-          text: html ? chunk : toHtml(chunk),
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-          ...extra,
-        });
-        last = r.message_id;
-      } catch (e) {
-        // Fall back to plain text if our HTML conversion upset the parser.
-        const r = await this.call<{ message_id: number }>('sendMessage', { chat_id: env.telegramChatId, text: chunk, ...extra }).catch(() => null);
-        last = r?.message_id ?? null;
-        if (!r) log.warn('send failed', errMsg(e));
+    const chunks = split(redact(text));
+    for (let i = 0; i < chunks.length; i++) {
+      const r = await this.sendChunk(chunks[i]!, html, extra);
+      if (r === 'unreachable') {
+        // Telegram can't be reached: keep this and the rest for when it answers again, in order.
+        this.queue(chunks.slice(i), html, extra, taskId);
+        break;
       }
+      if (r !== null) last = r;
     }
+    if (last !== null && taskId) this.rememberQuestion(last, taskId);
     return last;
+  }
+
+  /** One chunk; falls back to plain text when Telegram can't read the HTML. */
+  private async sendChunk(chunk: string, html: boolean, extra: Record<string, unknown>): Promise<number | null | 'unreachable'> {
+    const base = { chat_id: env.telegramChatId, disable_web_page_preview: true, ...extra };
+    try {
+      return (await this.call<{ message_id: number }>('sendMessage', { ...base, text: html ? chunk : toHtml(chunk), parse_mode: 'HTML' })).message_id;
+    } catch (e) {
+      if (isNetworkError(e)) {
+        log.warn('send failed, will retry when Telegram answers', errMsg(e));
+        return 'unreachable';
+      }
+      const plain = html ? chunk.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') : chunk;
+      const r = isParseError(e) ? await this.call<{ message_id: number }>('sendMessage', { ...base, text: plain }).catch(() => null) : null;
+      if (!r) log.warn('send failed', errMsg(e));
+      return r?.message_id ?? null;
+    }
+  }
+
+  private queue(chunks: string[], html: boolean, extra: Record<string, unknown>, taskId?: string) {
+    for (const chunk of chunks) this.outbox.push({ at: Date.now(), chunk, html, extra, ...(taskId ? { taskId } : {}) });
+    if (this.outbox.length > OUTBOX_MAX) this.outbox.splice(0, this.outbox.length - OUTBOX_MAX);
+  }
+
+  /** Telegram answers again: send what didn't go out while it was unreachable (still recent), and missed approval cards. */
+  private async flushMissed() {
+    const due = this.outbox.splice(0).filter((m) => Date.now() - m.at < OUTBOX_KEEP_MS);
+    for (let i = 0; i < due.length; i++) {
+      const m = due[i]!;
+      const r = await this.sendChunk(m.chunk, m.html, m.extra);
+      if (r === 'unreachable') {
+        this.outbox.unshift(...due.slice(i));
+        return;
+      }
+      if (r !== null && m.taskId) this.rememberQuestion(r, m.taskId);
+    }
+    for (const id of [...this.unsentApprovals]) {
+      this.unsentApprovals.delete(id);
+      const a = getApproval(id);
+      if (a?.status === 'pending' && !a.telegramMessageId) await this.sendApproval(a, true);
+    }
+  }
+
+  private saveQuestions() {
+    const entries = [...this.questionMap.entries()].slice(-QUESTIONS_MAX);
+    if (entries.length < this.questionMap.size) this.questionMap = new Map(entries);
+    kvSet(QUESTIONS_KEY, entries);
   }
 
   start() {
@@ -190,6 +306,8 @@ class TelegramBridge {
       hub.on('approval.decided', (a: ApprovalRecord) => this.running && void this.syncApproval(a));
       hub.on('chat.message', (m: ChatMessage) => this.running && void this.mirror(m));
       hub.on('notice', (n: Notice) => this.running && void this.alert(n));
+      for (const ev of ['task.finished', 'task.cancelled'])
+        hub.on(ev, (t: TaskRecord) => this.running && void this.followThrough(t).catch((e) => log.warn('follow-through failed', errMsg(e))));
     }
     if (!this.configured || this.running) return;
     this.running = true;
@@ -207,12 +325,17 @@ class TelegramBridge {
     this.stop();
     this.botUsername = null;
     this.lastError = null;
+    // Message ids belong to the old bot and chat: a reply in the new one must not be routed by them, and what was
+    // queued for the old chat isn't sent to the new one.
     this.questionMap.clear();
+    kvSet(QUESTIONS_KEY, []);
+    this.outbox = [];
     this.start();
     hub.send({ type: 'connector', connector: this.status() });
   }
 
-  private async loop(gen: number) {
+  /** The bot's name and its command menu. Tried again once Telegram answers, if the network was down at start. */
+  private async introduce(): Promise<boolean> {
     try {
       const me = await this.call<{ username: string }>('getMe', {});
       this.botUsername = me.username;
@@ -228,10 +351,16 @@ class TelegramBridge {
           { command: 'heartbeat', description: 'Check everything now' },
         ],
       }).catch(() => undefined);
+      return true;
     } catch (e) {
       this.lastError = errMsg(e);
       log.warn('getMe failed', this.lastError);
+      return false;
     }
+  }
+
+  private async loop(gen: number) {
+    await this.introduce();
     // Offsets are per bot: key them by the bot id (the token's numeric prefix).
     const offsetKey = `telegram.offset.${env.telegramToken.split(':')[0]}`;
     let offset = kvGet<number>(offsetKey, 0);
@@ -248,9 +377,11 @@ class TelegramBridge {
         if (!this.connected) {
           this.connected = true;
           this.lastError = null;
+          if (!this.botUsername) await this.introduce();
           hub.send({ type: 'connector', connector: this.status() });
         }
         backoff = 1000;
+        if (this.outbox.length || this.unsentApprovals.size) await this.flushMissed().catch((e) => log.warn('resend failed', errMsg(e)));
         for (const u of updates) {
           if (gen !== this.generation) break;
           offset = u.update_id + 1;
@@ -309,6 +440,8 @@ class TelegramBridge {
         return;
       }
     }
+    // Otherwise the message it replies to says what "this", "why?" or "no, the other one" is about.
+    const quoted = m.reply_to_message ? (m.reply_to_message.text ?? m.reply_to_message.caption ?? '').trim() : '';
 
     const { profileId, text } = this.parseProfile(raw);
     const attachments: string[] = [];
@@ -342,7 +475,7 @@ class TelegramBridge {
       return;
     }
     if (!body.trim()) return;
-    await handleUserMessage({ text: body, profileId, attachments, source: 'telegram' });
+    await handleUserMessage({ text: body, profileId, attachments, source: 'telegram', ...(quoted ? { quoted } : {}) });
   }
 
   private async command(text: string): Promise<boolean> {
@@ -509,21 +642,33 @@ class TelegramBridge {
         parse_mode: 'HTML',
         disable_web_page_preview: true,
         reply_markup: markup,
-      }).catch(() =>
+      }).catch((e) =>
         // The HTML upset Telegram's parser (or was cut mid-tag): send the same card as plain text, so it still arrives.
-        this.call<{ message_id: number }>('sendMessage', {
-          chat_id: env.telegramChatId,
-          text: html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').slice(0, TG_MESSAGE_MAX),
-          disable_web_page_preview: true,
-          reply_markup: markup,
-        }),
+        isParseError(e)
+          ? this.call<{ message_id: number }>('sendMessage', {
+              chat_id: env.telegramChatId,
+              text: html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').slice(0, TG_MESSAGE_MAX),
+              disable_web_page_preview: true,
+              reply_markup: markup,
+            })
+          : Promise.reject(e),
       );
       const fresh = getApproval(a.id);
       if (fresh) {
         fresh.telegramMessageId = r.message_id;
         saveApproval(fresh);
       }
+      const task = a.taskId ? getTask(a.taskId) : null;
+      notePhone({
+        key: `apr:${a.id}`,
+        text: `Approval card: “${a.title}”${a.summary ? ` (${truncate(a.summary, 120)})` : ''}, waiting for a decision`,
+        profileIds: a.profileId ? [a.profileId] : (task?.profileIds ?? []),
+        chatId: task?.chatId ?? null,
+        taskId: a.taskId,
+      });
     } catch (e) {
+      // Unreachable: the card goes out once Telegram answers again (if it's still waiting by then).
+      if (isNetworkError(e)) this.unsentApprovals.add(a.id);
       log.warn('sendApproval failed', errMsg(e));
     }
   }
@@ -532,6 +677,21 @@ class TelegramBridge {
     const fresh = getApproval(a.id);
     if (!this.configured || !fresh?.telegramMessageId) return;
     const verdict = fresh.status === 'approved' ? '✅ Approved' : fresh.status === 'rejected' ? '✖️ Rejected' : '— Cancelled';
+    const task = fresh.taskId ? getTask(fresh.taskId) : null;
+    const phone = fresh.decidedVia === 'telegram';
+    notePhone({
+      key: `apr:${fresh.id}`,
+      text: `${
+        fresh.status === 'approved'
+          ? phone ? 'You approved on your phone' : 'Approved in the app'
+          : fresh.status === 'rejected'
+            ? phone ? 'You turned down on your phone' : 'Turned down in the app'
+            : 'Withdrawn (its task stopped)'
+      }: “${fresh.title}”${fresh.summary ? ` (${truncate(fresh.summary, 120)})` : ''}`,
+      profileIds: fresh.profileId ? [fresh.profileId] : (task?.profileIds ?? []),
+      chatId: task?.chatId ?? null,
+      taskId: fresh.taskId,
+    });
     await this.call('editMessageText', {
       chat_id: env.telegramChatId,
       message_id: fresh.telegramMessageId,
@@ -548,8 +708,14 @@ class TelegramBridge {
       const current = verdict === 'y' ? getApproval(id) : null;
       if (current?.status === 'pending' && this.appOnly(current)) answer = 'Open the app to review and approve';
       else {
+        const before = getApproval(id)?.status;
         const a = runner.decideApproval(id, verdict === 'y' ? 'approve' : 'reject', 'telegram');
         answer = a ? (a.status === 'approved' ? 'Approved' : a.status === 'rejected' ? 'Rejected' : `Already ${a.status}`) : 'Not found';
+        // Decided from the phone for work that answers in the app: its outcome comes back here too, so "well, what
+        // did you get?" isn't the next message.
+        const t = a && before === 'pending' && a.decidedVia === 'telegram' && a.taskId ? getTask(a.taskId) : null;
+        if (t && t.replyChannel !== 'telegram' && !['done', 'failed', 'cancelled'].includes(t.status))
+          followOnPhone(t.id, `${a!.status === 'approved' ? 'approved' : 'turned down'} “${a!.title}”`);
       }
     } else if (kind === 'p' && id) {
       runner.pause(id);
@@ -564,9 +730,39 @@ class TelegramBridge {
     const task = m.taskId ? getTask(m.taskId) : null;
     const isTelegramThread = m.source === 'telegram' || task?.replyChannel === 'telegram';
     if (!isTelegramThread) return;
-    const id = await this.send(withProfile(profileLabel(m.profileIds?.length ? m.profileIds : (task?.profileIds ?? [])), m.text));
     // Replying (swipe-reply) to a task's message routes the answer to that task if it is waiting.
-    if (id && task && !task.foreground) this.questionMap.set(id, task.id);
+    await this.send(withProfile(profileLabel(m.profileIds?.length ? m.profileIds : (task?.profileIds ?? [])), m.text), {}, false, task && !task.foreground ? task.id : undefined);
+  }
+
+  /**
+   * A task the user approved (or turned down) from the phone has ended: say how it went there, since its reply is in
+   * the app's chat. Nothing is sent for work whose replies already come to Telegram.
+   */
+  private async followThrough(t: TaskRecord) {
+    const f = takeFollow(t.id);
+    if (!f || !this.configured || t.replyChannel === 'telegram') return;
+    const fresh = getTask(t.id) ?? t;
+    // Its last reply since the decision: a chat turn's own message, or the background task's post.
+    const reply = recentMessages(fresh.chatId ?? MAIN_CHAT, 20)
+      .filter((m) => m.role === 'assistant' && m.createdAt >= f.at && (m.taskId === fresh.id || (!m.taskId && fresh.foreground)))
+      .pop()?.text;
+    const head =
+      fresh.status === 'done'
+        ? `✅ After you ${f.what}:`
+        : fresh.status === 'cancelled'
+          ? `⏹ Stopped after you ${f.what}${fresh.summary ? ` (${lowerFirst(fresh.summary)})` : ''}.`
+          : `⚠️ Didn't finish after you ${f.what}:`;
+    const body = reply ?? (fresh.status === 'cancelled' ? '' : (fresh.summary ?? ''));
+    const short = truncate(body, FOLLOW_TEXT_MAX);
+    const text = `${head}${short ? `\n${short}` : ''}${short.length < body.length ? '\n\n(The rest is in the app.)' : ''}`;
+    await this.send(withProfile(profileLabel(fresh.profileIds), text), {}, false, fresh.id);
+    notePhone({
+      key: `follow:${fresh.id}`,
+      text: `Sent you how it went after you ${f.what}: ${truncate(body || fresh.status, 400)}`,
+      profileIds: fresh.profileIds,
+      chatId: fresh.chatId,
+      taskId: fresh.id,
+    });
   }
 
   private async alert(n: Notice) {
@@ -587,12 +783,20 @@ class TelegramBridge {
       `${urgent ? '🔴' : n.level === 'warning' ? '🟠' : n.level === 'success' ? '🟢' : '🔵'} ${label ? `[${esc(label)}] ` : ''}<b>${esc(n.title)}</b>${n.body ? `\n${esc(n.body)}` : ''}`,
       { disable_notification: quiet },
       true,
+      n.taskId ?? undefined,
     );
-    if (id && n.taskId) this.questionMap.set(id, n.taskId);
+    if (id)
+      notePhone({
+        text: `Alert: ${n.title}${n.body ? ` — ${truncate(n.body, 200)}` : ''}`,
+        profileIds: n.profileId ? [n.profileId] : (t?.profileIds ?? []),
+        chatId: t?.chatId ?? null,
+        taskId: n.taskId,
+      });
   }
 
   rememberQuestion(telegramMessageId: number, taskId: string) {
     this.questionMap.set(telegramMessageId, taskId);
+    this.saveQuestions();
   }
 }
 

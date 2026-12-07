@@ -8,6 +8,9 @@ export type Extracted = { text: string; images: Array<{ mime: string; data: stri
 
 export const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 export const XLSM_MIME = 'application/vnd.ms-excel.sheet.macroEnabled.12';
+/** Excel 97–2003 workbooks, and OpenDocument spreadsheets (LibreOffice, Google Sheets' .ods download). */
+export const XLS_MIME = 'application/vnd.ms-excel';
+export const ODS_MIME = 'application/vnd.oasis.opendocument.spreadsheet';
 export const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
 export const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -74,33 +77,156 @@ export async function checkedZip(buf: Buffer, what: string): Promise<JSZipT> {
   return zip;
 }
 
-/** Every sheet as CSV under a "## Sheet" heading (formula cells show their last computed value). */
+/**
+ * Every sheet as CSV under a "## Sheet" heading, each row numbered, with the column letters and headings, and the
+ * formulas listed under it. Formula cells show their value: the one saved in the file, or, for a file saved without
+ * them (as openpyxl and scripts do), one worked out here.
+ */
 export async function readXlsx(buf: Buffer): Promise<string> {
   await checkedZip(buf, 'workbook');
   const ExcelJS = (await import('exceljs')).default;
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buf as unknown as ArrayBuffer);
+  const { Engine, displayValue, general, isDateFormat, plainFormula, relativeForm, cellName, colName, XlError, toSerial } = await import('./formula.js');
+  const { layoutOf } = await import('./sheet.js');
+  type Scalar = import('./formula.js').Scalar;
+  type XCell = import('exceljs').Cell;
+  const sheets = wb.worksheets;
+  const cellAt = (s: number, r: number, c: number): XCell | undefined => {
+    const x = sheets[s]?.findCell(r + 1, c + 1);
+    // A merged cell's other parts are empty to formulas, as in Excel.
+    return x && x.isMerged && x.master !== x ? undefined : x;
+  };
+  const scalarOf = (v: unknown): Scalar | undefined => {
+    if (v === null || v === undefined) return undefined;
+    if (v instanceof Date) return toSerial(v);
+    if (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') return v;
+    if (typeof v === 'object') {
+      const o = v as { error?: string; richText?: Array<{ text: string }>; text?: unknown };
+      if (o.error) return new XlError(o.error as never);
+      if (o.richText) return o.richText.map((r) => r.text).join('');
+      if (typeof o.text === 'string') return o.text;
+    }
+    return undefined;
+  };
+  const formulaOf = (x: XCell): string | undefined => (x.type === ExcelJS.ValueType.Formula ? (x.formula ?? undefined) : undefined);
+  const names: Record<string, string> = {};
+  for (const n of (wb.definedNames as unknown as { model?: Array<{ name: string; ranges: string[] }> }).model ?? []) if (n.ranges.length === 1) names[n.name] = n.ranges[0]!;
+  const engine = new Engine({
+    sheets: sheets.map((w) => w.name),
+    names,
+    cell(s, r, c) {
+      const x = cellAt(s, r, c);
+      if (!x) return undefined;
+      const f = formulaOf(x);
+      if (f !== undefined) {
+        const res = scalarOf(x.result);
+        return res !== undefined ? { v: res } : { f };
+      }
+      const v = scalarOf(x.value);
+      return v === undefined ? undefined : { v };
+    },
+    size(s) {
+      return { rows: sheets[s]?.rowCount ?? 0, cols: sheets[s]?.columnCount ?? 0 };
+    },
+  });
+
+  let worked = 0;
+  /** What a cell shows: numbers plain (percentages and dates as such), formulas as their value. */
+  const shown = (x: XCell, s: number): string => {
+    const f = formulaOf(x);
+    let v: unknown = f !== undefined ? x.result : x.value;
+    if (f !== undefined && (v === undefined || v === null)) {
+      const r = engine.result(s, Number(x.row) - 1, Number(x.col) - 1);
+      if (!('value' in r)) return `=${plainFormula(f)}`;
+      worked++;
+      v = r.value;
+    }
+    const fmt = x.numFmt;
+    if (typeof v === 'number') {
+      if (fmt && isDateFormat(fmt)) return displayValue(v, /h/i.test(fmt) && v % 1 ? (v < 1 ? 'hh:mm' : 'yyyy-mm-dd hh:mm') : 'yyyy-mm-dd');
+      if (fmt && /%/.test(fmt.replace(/"[^"]*"/g, ''))) return displayValue(v, fmt.split(';')[0]);
+      return general(v, 12);
+    }
+    if (v instanceof Date) {
+      // A time alone is stored as a time on Excel's day zero.
+      if (v.getUTCFullYear() < 1900) return v.toISOString().slice(11, 16);
+      return cellText(v);
+    }
+    if (v instanceof XlError) return v.code;
+    return cellText(v);
+  };
+
   const parts: string[] = [];
   let total = 0;
-  for (const ws of wb.worksheets) {
+  for (const [s, ws] of sheets.entries()) {
     if (ws.state === 'veryHidden') continue;
     const lines: string[] = [];
+    const grid: Array<{ value: unknown }[]> = [];
+    const formulas: Array<{ r: number; c: number; f: string }> = [];
     let rows = 0;
     ws.eachRow({ includeEmpty: false }, (row) => {
       rows++;
+      const vals: string[] = [];
+      row.eachCell({ includeEmpty: false }, (x, col) => {
+        if (x.isMerged && x.master !== x) return;
+        vals[col - 1] = shown(x, s);
+        const f = formulaOf(x);
+        if (f !== undefined) formulas.push({ r: Number(row.number) - 1, c: col - 1, f: plainFormula(f) });
+      });
+      if (row.number <= 30) {
+        const cells: { value: unknown }[] = [];
+        row.eachCell({ includeEmpty: false }, (x, col) => {
+          // A merged title's other cells repeat its text: counted, they'd make the title row look like the headings.
+          if (x.isMerged && x.master !== x) return;
+          cells[col - 1] = { value: formulaOf(x) !== undefined ? { formula: 1 } : x.value instanceof Date ? x.value : typeof x.value === 'object' && x.value ? cellText(x.value) : x.value };
+        });
+        grid[row.number - 1] = Array.from({ length: cells.length }, (_, i) => cells[i] ?? { value: null });
+      }
       if (lines.length >= MAX_ROWS_PER_SHEET) return;
-      const vals = Array.isArray(row.values) ? (row.values as unknown[]).slice(1) : [];
-      const cells = vals.map((v) => csvCell(cellText(v)));
+      const cells = Array.from({ length: vals.length }, (_, i) => csvCell(vals[i] ?? ''));
       while (cells.length && !cells[cells.length - 1]) cells.pop();
       lines.push(`${row.number}: ${cells.join(',')}`);
     });
+    // The column headings, by letter, so cells can be named ("C" is Amount).
+    const top = Array.from({ length: grid.length }, (_, i) => grid[i] ?? []);
+    const layout = layoutOf(top as never);
+    let columns = '';
+    if (layout.header >= 0) {
+      const heads = (top[layout.header] ?? []).map((c, i) => {
+        const h = String(c?.value ?? '').trim();
+        if (!h) return '';
+        const sample = ws.getRow(layout.dataStart + 1).getCell(i + 1).numFmt;
+        const kind = sample && isDateFormat(sample) ? ' (dates)' : sample && /%/.test(sample) ? ' (%)' : sample && /[$€£¥₹]/.test(sample) ? ' (money)' : '';
+        return `${colName(i)} ${h}${kind}`;
+      });
+      columns = `Columns (headings in row ${layout.header + 1}): ${heads.filter(Boolean).join(' · ')}\n`;
+    }
+    // Formulas, a formula filled down a column shown once with its range.
+    const groups: string[] = [];
+    formulas.sort((a, b) => a.c - b.c || a.r - b.r);
+    for (let i = 0; i < formulas.length; ) {
+      const f = formulas[i]!;
+      const key = relativeForm(f.f, f.r, f.c);
+      let j = i + 1;
+      while (j < formulas.length && formulas[j]!.c === f.c && formulas[j]!.r === formulas[j - 1]!.r + 1 && relativeForm(formulas[j]!.f, formulas[j]!.r, formulas[j]!.c) === key) j++;
+      groups.push(j - i > 1 ? `${cellName(f.r, f.c)}:${cellName(formulas[j - 1]!.r, f.c)} =${f.f} (filled down)` : `${cellName(f.r, f.c)} =${f.f}`);
+      i = j;
+    }
+    groups.sort((a, b) => {
+      const pa = a.match(/^([A-Z]+)(\d+)/)!;
+      const pb = b.match(/^([A-Z]+)(\d+)/)!;
+      return Number(pa[2]) - Number(pb[2]) || pa[1]!.length - pb[1]!.length || pa[1]!.localeCompare(pb[1]!);
+    });
+    const fx = groups.length ? `\nFormulas: ${groups.slice(0, 60).join('; ')}${groups.length > 60 ? `; … ${groups.length - 60} more` : ''}` : '';
     const more = rows > lines.length ? `\n… ${rows - lines.length} more rows not shown` : '';
-    const block = `## Sheet: ${ws.name}${ws.state === 'hidden' ? ' (hidden)' : ''} — ${rows} rows\n${lines.join('\n')}${more}`;
+    const block = `## Sheet: ${ws.name}${ws.state === 'hidden' ? ' (hidden)' : ''} — ${rows} rows\n${columns}${lines.join('\n')}${more}${fx}`;
     parts.push(block);
     total += block.length;
     if (total > MAX_TEXT) break;
   }
-  const text = parts.join('\n\n');
+  const note = worked ? `(The file was saved without its formula results; Bearo worked out ${worked}. Excel works them out again when it opens the file.)\n\n` : '';
+  const text = note + parts.join('\n\n');
   return text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}\n… (workbook cut off here)` : text;
 }
 
