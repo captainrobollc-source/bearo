@@ -2,12 +2,12 @@
 # builds her, starts her at every login and opens setup in your browser. Running it again updates an existing install.
 #
 # Press Windows + R, paste this and press Enter:
-#   powershell -NoExit -c "irm https://raw.githubusercontent.com/captainrobollc-source/bearo/main/install.ps1 | iex"
+#   powershell -NoExit -c "irm https://raw.githubusercontent.com/captainrobollc-source/clara/main/install.ps1 | iex"
 #
 # If your partner sent you an invite file, save it in Downloads first: setup finds it and uses it.
 
 $ErrorActionPreference = 'Stop'
-$RepoUrl = 'https://github.com/captainrobollc-source/bearo.git'
+$RepoUrl = 'https://github.com/captainrobollc-source/clara.git'
 $Dir = Join-Path $env:LOCALAPPDATA 'Clara'
 $Port = 7420
 

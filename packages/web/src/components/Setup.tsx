@@ -761,7 +761,7 @@ export function Setup() {
             Skip setup; I’ll do it in Settings
           </button>
         )}
-        <a className="mt-2 inline-flex items-center gap-1 self-center text-[12px] text-muted/80 underline" href="https://github.com/captainrobollc-source/bearo#sharing-clara-with-a-partner" target="_blank" rel="noreferrer">
+        <a className="mt-2 inline-flex items-center gap-1 self-center text-[12px] text-muted/80 underline" href="https://github.com/captainrobollc-source/clara#sharing-clara-with-a-partner" target="_blank" rel="noreferrer">
           Help <ExternalLink size={11} />
         </a>
       </div>

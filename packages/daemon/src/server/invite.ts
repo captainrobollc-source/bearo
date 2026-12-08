@@ -66,7 +66,7 @@ async function installLine(): Promise<string> {
     execFile('git', ['remote', 'get-url', 'origin'], { cwd: ROOT, windowsHide: true, timeout: 10_000 }, (e, out) => resolve(e ? '' : String(out).trim())),
   );
   const m = /github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?$/i.exec(remote);
-  const [owner, repo] = m ? [m[1], m[2]] : ['captainrobollc-source', 'bearo'];
+  const [owner, repo] = m ? [m[1], m[2]] : ['captainrobollc-source', 'clara'];
   return `powershell -NoExit -c "irm https://raw.githubusercontent.com/${owner}/${repo}/main/install.ps1 | iex"`;
 }
 

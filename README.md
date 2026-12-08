@@ -51,7 +51,7 @@ Clara runs on your own computer around the clock. You talk to her in a main chat
 **On another Windows computer** (for example your business partner's), press **Windows + R**, paste this line and press Enter:
 
 ```powershell
-powershell -NoExit -c "irm https://raw.githubusercontent.com/captainrobollc-source/bearo/main/install.ps1 | iex"
+powershell -NoExit -c "irm https://raw.githubusercontent.com/captainrobollc-source/clara/main/install.ps1 | iex"
 ```
 
 The installer:
