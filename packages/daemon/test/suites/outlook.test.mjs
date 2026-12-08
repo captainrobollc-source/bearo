@@ -3,7 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 const dist = process.argv[2];
 const imp = (p) => import(pathToFileURL(path.join(dist, p)).href);
-const EMAIL = 'bearo-test@example.invalid';
+const EMAIL = 'clara-test@example.invalid';
 process.env.MS_CLIENT_ID = '11111111-2222-3333-4444-555555555555';
 const { config } = await imp('core/config.js');
 const { keychainGet, keychainSet, keychainDelete } = await imp('core/vault.js');
@@ -48,7 +48,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (throttleOnce) { throttleOnce = false; return json({ error: { code: 'TooManyRequests' } }, 429, { 'retry-after': '0' }); }
   const p = decodeURIComponent(u.pathname.replace('/v1.0', ''));
   const q = Object.fromEntries(u.searchParams);
-  if (p === '/me') return json({ mail: EMAIL, userPrincipalName: 'bearo_test#EXT#@example.onmicrosoft.com' });
+  if (p === '/me') return json({ mail: EMAIL, userPrincipalName: 'clara_test#EXT#@example.onmicrosoft.com' });
   if (p === '/me/mailFolders/inbox') return json({ id: 'inbox' });
   if (p === '/me/mailFolders/deleteditems') return json({ id: 'deleted' });
   if (p === '/me/mailFolders/inbox/messages') return json({ value: messages.filter((m) => m.parentFolderId === 'inbox').sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime)) });
@@ -122,7 +122,7 @@ try {
     tokenResponses.push(tok({ access_token: 'A2', refresh_token: 'R2', expires_in: 3600, scope: '', id_token: idToken({ preferred_username: 'other@example.com' }) }));
     const realMe = globalThis.fetch;
     globalThis.fetch = async (url, init) => (String(url).endsWith('/me') ? new Response(JSON.stringify({ mail: 'other@example.com' }), { status: 200 }) : realMe(url, init));
-    await expectThrow(() => ms.handleMsCallback('c', c2.searchParams.get('state')), /signed in as other@example\.com.*set up for bearo-test/, 'signing in as a different account is refused');
+    await expectThrow(() => ms.handleMsCallback('c', c2.searchParams.get('state')), /signed in as other@example\.com.*set up for clara-test/, 'signing in as a different account is refused');
     globalThis.fetch = realMe;
     report(JSON.parse(await keychainGet(KEY)).refresh_token === 'R1', 'the refused sign-in did not replace the stored one');
   }

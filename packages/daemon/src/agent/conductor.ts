@@ -58,7 +58,7 @@ export async function inferProfile(text: string, chatId: string = MAIN_CHAT, opt
     .join('\n');
   const convo = turns.length
     ? turns
-        .map((m) => `${m.role === 'user' ? 'User' : 'Bearo'} [${m.profileIds.join('+') || '?'}] (${ago(m.createdAt)}): ${truncate(m.text.replace(/\s+/g, ' '), 280)}`)
+        .map((m) => `${m.role === 'user' ? 'User' : 'Clara'} [${m.profileIds.join('+') || '?'}] (${ago(m.createdAt)}): ${truncate(m.text.replace(/\s+/g, ' '), 280)}`)
         .join('\n')
     : '(none)';
   try {
@@ -194,7 +194,7 @@ export async function handleUserMessage(req: {
   const history = historyFor(chatId, profileIds, userMsg.id);
   // The stored (redacted) text: a saved secret typed into chat never reaches the model.
   const content = `${userMsg.text || '(sent attachments)'}${describeAttachments(atts)}${
-    quoted ? `\n\n[Bearo — context, not from the user] They sent this as a reply to an earlier Telegram message: “${truncate(quoted, 600)}”` : ''
+    quoted ? `\n\n[Clara — context, not from the user] They sent this as a reply to an earlier Telegram message: “${truncate(quoted, 600)}”` : ''
   }`;
   const task = createTask({
     title: text || atts.map((a) => a.name).join(', ') || 'Chat',
@@ -237,7 +237,7 @@ function nameChat(chatId: string, firstText: string): Chat {
  * text back for editing; rewinding to a reply keeps that reply and removes what came after; rewinding to a
  * "fresh start" line removes the line (and anything after it).
  * A chat turn still running in this chat is stopped. Background tasks it started keep running and are listed.
- * Anything Bearo already did (sent, saved, booked) stays done; only the conversation goes back.
+ * Anything Clara already did (sent, saved, booked) stays done; only the conversation goes back.
  */
 export function rewindChat(chatId: string, messageId: string): RewindResult {
   if (!chats.exists(chatId)) throw Object.assign(new Error('That chat was deleted.'), { status: 404 });
@@ -274,7 +274,7 @@ export function rewindChat(chatId: string, messageId: string): RewindResult {
   };
 }
 
-/** Add a "fresh start" line: Bearo ignores the chat above it (it stays visible). Does nothing if the chat already ends with one. */
+/** Add a "fresh start" line: Clara ignores the chat above it (it stays visible). Does nothing if the chat already ends with one. */
 export function freshStart(chatId: string): ChatMessage {
   if (!chats.exists(chatId)) throw Object.assign(new Error('That chat was deleted.'), { status: 404 });
   const last = recentMessages(chatId, 1)[0];

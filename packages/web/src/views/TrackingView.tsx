@@ -353,7 +353,7 @@ function WatchesTab({ list, now }: { list: Watch[]; now: number }) {
   return (
     <>
       <TabBar
-        hint="Bearo checks these pages on its own and tells you the moment something happens — restocks, price drops, seats opening up."
+        hint="Clara checks these pages on its own and tells you the moment something happens — restocks, price drops, seats opening up."
         actions={
           <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => setEditing('new')}>
             Watch a page
@@ -461,7 +461,7 @@ function BillForm({ bill, onDone }: { bill: Bill | null; onDone: () => void }) {
         <div className="flex items-center justify-between gap-3 rounded-xl border border-line px-3.5 py-2.5">
           <div>
             <div className="text-[13.5px] font-medium">Autopay</div>
-            <div className="text-[12px] text-muted">Bearo reminds you it’s coming instead of asking you to pay.</div>
+            <div className="text-[12px] text-muted">Clara reminds you it’s coming instead of asking you to pay.</div>
           </div>
           <Toggle checked={autopay} onChange={setAutopay} label="Autopay" />
         </div>
@@ -575,7 +575,7 @@ function BillsTab({ list, settings }: { list: Bill[]; settings: Settings | null 
     setScanning(true);
     const r = await act(() => post<{ taskId: string | null }>('/api/trackers/scan', { kind: 'bills', profileId: filter || undefined }), 'Couldn’t start');
     setScanning(false);
-    if (r) localNotice('info', 'Looking through your email', 'Bearo will add what it finds here and post a summary in Chat.');
+    if (r) localNotice('info', 'Looking through your email', 'Clara will add what it finds here and post a summary in Chat.');
   };
   const setDays = async (n: number) => {
     const r = await act(() => patch<{ settings: Settings }>('/api/settings', { billReminderDays: n }), 'Not saved');
@@ -586,7 +586,7 @@ function BillsTab({ list, settings }: { list: Bill[]; settings: Settings | null 
       <TabBar
         hint={
           <>
-            Bearo reminds you{' '}
+            Clara reminds you{' '}
             <InlineSelect label="Days of notice before a bill is due" value={settings?.billReminderDays ?? 3} onChange={setDays} options={[1, 2, 3, 5, 7].map((n) => ({ v: n, l: `${n} day${n === 1 ? '' : 's'}` }))} /> before
             each one. Bills and renewals in your email are picked up automatically.
           </>
@@ -614,7 +614,7 @@ function BillsTab({ list, settings }: { list: Bill[]; settings: Settings | null 
           ))}
         </ListCard>
       ) : (
-        <Empty icon={<Receipt size={26} />} title="No bills tracked yet" body="Add one, or let Bearo look through your email for bills, renewals and subscriptions." />
+        <Empty icon={<Receipt size={26} />} title="No bills tracked yet" body="Add one, or let Clara look through your email for bills, renewals and subscriptions." />
       )}
       <Folded title="Paid, paused & cancelled" count={inactive.length}>
         <ListCard>
@@ -758,7 +758,7 @@ function PackagesTab({ list, now }: { list: Shipment[]; now: number }) {
   return (
     <>
       <TabBar
-        hint="Tracking numbers in shipping emails are added automatically. Bearo tells you when something is out for delivery, delivered, or stuck."
+        hint="Tracking numbers in shipping emails are added automatically. Clara tells you when something is out for delivery, delivered, or stuck."
         actions={
           <>
             <Button size="sm" icon={<Search size={14} />} onClick={scan} disabled={scanning}>
@@ -873,7 +873,7 @@ function FollowupsTab({ list, now, settings }: { list: FollowUp[]; now: number; 
         hint={
           <>
             Emails you sent that asked for something. If nobody answers within{' '}
-            <InlineSelect label="Days to wait for a reply" value={days} onChange={setDays} options={[{ v: 0, l: 'never (off)' }, ...[2, 3, 5, 7, 10].map((n) => ({ v: n, l: `${n} days` }))]} />, Bearo tells you and drafts a polite
+            <InlineSelect label="Days to wait for a reply" value={days} onChange={setDays} options={[{ v: 0, l: 'never (off)' }, ...[2, 3, 5, 7, 10].map((n) => ({ v: n, l: `${n} days` }))]} />, Clara tells you and drafts a polite
             follow-up — it never sends one by itself.
           </>
         }
@@ -1020,7 +1020,7 @@ export function TrackingView({ route }: { route: Route }) {
       <div className="mx-auto max-w-[860px] px-6 py-8">
         <ViewHeader
           title="Tracking"
-          subtitle="Pages Bearo keeps an eye on, bills it reminds you about, packages on the way, and emails waiting on a reply."
+          subtitle="Pages Clara keeps an eye on, bills it reminds you about, packages on the way, and emails waiting on a reply."
           actions={
             profiles.length > 1 ? (
               <Select value={profile} onChange={(e) => setProfile(e.target.value)} className="w-auto min-w-[150px]" aria-label="Profile">

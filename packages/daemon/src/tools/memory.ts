@@ -7,7 +7,7 @@ import { createNote, getNote, listNotes, search, updateNote } from '../store/mem
 import { docs } from '../store/misc.js';
 
 const KINDS = ['preference', 'scratchpad', 'document', 'feedback'];
-/** Work the user started (a chat message, Telegram, a schedule they set up), not Bearo's own background reviews. */
+/** Work the user started (a chat message, Telegram, a schedule they set up), not Clara's own background reviews. */
 const USER_STARTED = new Set(['chat', 'telegram', 'schedule']);
 
 /** The card for a note every profile will see (one profile's details would otherwise reach the others unseen). */
@@ -16,7 +16,7 @@ function sharedNoteGate(title: string, payload: { title?: unknown; body?: unknow
     kind: 'generic',
     title,
     summary: 'Notes saved for every profile show up in all of your profiles’ chats and tasks.',
-    reason: 'Shared with every profile, so Bearo asks first.',
+    reason: 'Shared with every profile, so Clara asks first.',
     payload: { title: String(payload.title ?? ''), body: String(payload.body ?? '') },
     editable,
     whitelistable: false,

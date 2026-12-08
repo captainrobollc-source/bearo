@@ -1,4 +1,4 @@
-// A made-up workspace with two profiles, for suites about how Bearo tells profiles apart (tags on Telegram messages,
+// A made-up workspace with two profiles, for suites about how Clara tells profiles apart (tags on Telegram messages,
 // routing a message to a profile, "#business" in a request). Call it before importing anything from the build: the
 // config is read when it is first imported.
 import fs from 'node:fs';

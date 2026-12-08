@@ -1,7 +1,7 @@
 /**
  * Excel workbooks and CSV files from rows of typed cells: real numbers, money, dates and formulas under a styled
  * header row, with column formats, dropdowns, highlights and native charts. Formulas are worked out here (formula.ts)
- * so the file opens with its numbers in place (phone previews and Bearo's own reader don't recalculate) and so a
+ * so the file opens with its numbers in place (phone previews and Clara's own reader don't recalculate) and so a
  * broken formula (#DIV/0!, a lookup that finds nothing) is caught before the user sees it.
  */
 import type { Worksheet } from 'exceljs';
@@ -555,7 +555,7 @@ export async function buildWorkbook(sheets: SheetSpec[], look: { accent?: string
   const accent = hexOf(look.accent, DEFAULT_ACCENT);
   const ExcelJS = (await import('exceljs')).default;
   const wb = new ExcelJS.Workbook();
-  wb.creator = 'Bearo';
+  wb.creator = 'Clara';
   wb.created = new Date();
   // Excel works every formula out again when it opens the file, so anything not worked out here still shows.
   wb.calcProperties.fullCalcOnLoad = true;
@@ -924,7 +924,7 @@ function highlightRule(h: HighlightSpec, letter: string, first: number, _width: 
     if (op === '=' || op === '<>') return expr(`${X}${op}${q(rhs)}`, op === '=');
     return `“${when}” compares text with ${op}; use = or <>, or a number.`;
   }
-  return `“${when}” isn't a condition Bearo knows (try "< 0", "= Done", "contains late", "blank", "before today", "within 7 days", "top 3", "above average", "duplicates", "bars" or "scale").`;
+  return `“${when}” isn't a condition Clara knows (try "< 0", "= Done", "contains late", "blank", "before today", "within 7 days", "top 3", "above average", "duplicates", "bars" or "scale").`;
 }
 
 // ─── charts ─────────────────────────────────────────────────────────────────
@@ -1121,7 +1121,7 @@ async function addCharts(buf: Buffer, charts: Array<{ sheet: number; xml: string
     types = types.replace('</Types>', `<Override PartName="/xl/drawings/drawing${drawingN}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>`);
     // Link the drawing from its sheet.
     const relsPath = part.replace(/([^/]+)$/, '_rels/$1.rels');
-    const rel = `<Relationship Id="rIdBearoDrawing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing${drawingN}.xml"/>`;
+    const rel = `<Relationship Id="rIdClaraDrawing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing${drawingN}.xml"/>`;
     const existing = await zip.file(relsPath)?.async('string');
     zip.file(
       relsPath,
@@ -1129,7 +1129,7 @@ async function addCharts(buf: Buffer, charts: Array<{ sheet: number; xml: string
     );
     let sx = await zip.file(part)!.async('string');
     // <drawing> goes after the last part the schema puts before it (an <extLst> nested in a rule doesn't count).
-    const tag = '<drawing r:id="rIdBearoDrawing"/>';
+    const tag = '<drawing r:id="rIdClaraDrawing"/>';
     let at = 0;
     for (const el of ['sheetData', 'mergeCells', 'phoneticPr', 'conditionalFormatting', 'dataValidations', 'hyperlinks', 'printOptions', 'pageMargins', 'pageSetup', 'headerFooter', 'rowBreaks', 'colBreaks', 'customProperties', 'cellWatches', 'ignoredErrors', 'smartTags']) {
       const close = sx.lastIndexOf(`</${el}>`);

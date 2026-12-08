@@ -11,11 +11,11 @@ const log = logger('plugins');
 /**
  * Plugin code runs in its own Node process with the permission model on:
  * it can read only its own folder (and this runner), and can't write files, start programs, use worker threads
- * or native addons. It gets no environment variables, so no API keys. It asks Bearo for its own declared
+ * or native addons. It gets no environment variables, so no API keys. It asks Clara for its own declared
  * secrets and storage over the IPC channel. (Node 24 can't restrict the network, so the manifest's "network"
  * list is shown to the user but not enforced.)
  */
-const RUNNER = String.raw`// Written by Bearo: runs one plugin's tools in a sandboxed process. Changes are overwritten.
+const RUNNER = String.raw`// Written by Clara: runs one plugin's tools in a sandboxed process. Changes are overwritten.
 import { pathToFileURL } from 'node:url';
 
 let mod = null;
@@ -87,13 +87,13 @@ process.on('message', async (m) => {
   }
 });
 
-// In a Bearo test, fetch() is answered from the test's "pages", and every other way to reach the network is blocked
+// In a Clara test, fetch() is answered from the test's "pages", and every other way to reach the network is blocked
 // before the plugin's code loads.
-if (process.argv[3] === '--bearo-test') {
+if (process.argv[3] === '--clara-test') {
   const { createRequire, syncBuiltinESMExports } = await import('node:module');
   const load = createRequire(import.meta.url);
   const blocked = (what) => function () {
-    throw new Error('Blocked in a Bearo test: ' + what + '. In tests a plugin reaches the web only through fetch(), and the test\'s "pages" answer it.');
+    throw new Error('Blocked in a Clara test: ' + what + '. In tests a plugin reaches the web only through fetch(), and the test\'s "pages" answer it.');
   };
   const swap = (obj, keys, what) => {
     for (const k of keys) {
@@ -117,7 +117,7 @@ if (process.argv[3] === '--bearo-test') {
   for (const o of [dns, dns.promises, dns.Resolver && dns.Resolver.prototype, dns.promises.Resolver && dns.promises.Resolver.prototype])
     swap(o, names(o).filter((k) => /^(lookup|resolve|reverse)/.test(k)), 'DNS lookups');
   syncBuiltinESMExports();
-  globalThis.WebSocket = function WebSocket() { throw new Error('Blocked in a Bearo test: WebSockets.'); };
+  globalThis.WebSocket = function WebSocket() { throw new Error('Blocked in a Clara test: WebSockets.'); };
   const RealRequest = globalThis.Request;
   const RealResponse = globalThis.Response;
   globalThis.fetch = async function fetch(input, init) {
@@ -151,7 +151,7 @@ function ensureRunner() {
   if (!fs.existsSync(p) || fs.readFileSync(p, 'utf8') !== RUNNER) fs.writeFileSync(p, RUNNER, 'utf8');
 }
 
-/** Requests the plugin makes of Bearo while it runs. */
+/** Requests the plugin makes of Clara while it runs. */
 export interface HostServices {
   secret(key: string): Promise<string | null>;
   storageGet(key: string): unknown;
@@ -159,7 +159,7 @@ export interface HostServices {
   storageDelete(key: string): void;
   /** Test mode only: answers the plugin's fetch() calls. */
   fetch?(req: { method: string; url: string; headers: Record<string, string>; body: Buffer | null }): Promise<{ status: number; contentType: string | null; body: string }>;
-  /** Also hands over what the plugin logs (it's always written to Bearo's log too). */
+  /** Also hands over what the plugin logs (it's always written to Clara's log too). */
   onLog?(level: string, text: string): void;
 }
 
@@ -205,7 +205,7 @@ export class PluginProcess {
     const allow = (p: string) => `--allow-fs-read=${path.resolve(p).replace(/\\/g, '/').replace(/\/?$/, '/')}`;
     const env: Record<string, string> = {};
     for (const k of ['SYSTEMROOT', 'SystemRoot', 'TZ']) if (process.env[k]) env[k] = process.env[k]!;
-    const child = fork(runnerPath(), [path.join(this.folder, this.main), ...(this.opts.test ? ['--bearo-test'] : [])], {
+    const child = fork(runnerPath(), [path.join(this.folder, this.main), ...(this.opts.test ? ['--clara-test'] : [])], {
       cwd: this.folder,
       execArgv: ['--permission', allow(runnerDir()), allow(this.folder), '--max-old-space-size=256'],
       env,
@@ -369,6 +369,20 @@ export class PluginProcess {
   /** The functions the main file exports (starts the process). */
   async exports(): Promise<string[]> {
     return this.start();
+  }
+
+  /** Stop it, and wait until the process has really exited (at most 5 s): until then Windows won't move its folder. */
+  async stopped(): Promise<void> {
+    const c = this.child;
+    this.stop();
+    if (!c || c.exitCode !== null || c.signalCode !== null) return;
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, 5000);
+      c.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
   }
 
   stop() {

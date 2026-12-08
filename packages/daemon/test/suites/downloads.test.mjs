@@ -1,4 +1,4 @@
-// Downloads in the browser are kept (Bearo Drafts\Downloads + the library) and reported; a click that names a file waits
+// Downloads in the browser are kept (Clara Drafts\Downloads + the library) and reported; a click that names a file waits
 // for a slow export; an address that is a file downloads it instead of failing; hidden frames give no script source;
 // code_run keeps files handed in earlier in the task.
 // Usage: node test/suites/downloads.test.mjs <daemon dist dir>   (run with a throwaway DOT_DATA_DIR and DOT_DRAFTS_DIR)
@@ -85,7 +85,7 @@ let docId = null;
   let r = await run('browser_click', { ref: link, intent: 'navigate' }, s);
   let m = savedPath(text(r));
   ok(!r.isError && /Downloaded “report\.csv”/.test(text(r)) && m && fs.existsSync(m[1]), 'a download link’s file is kept and the result says where', text(r).split('\n')[0]);
-  ok(m && path.dirname(m[1]) === path.join(process.env.DOT_DRAFTS_DIR, 'Downloads') && fs.readFileSync(m[1], 'utf8') === CSV, 'in Bearo Drafts\\Downloads, byte for byte', m?.[1]);
+  ok(m && path.dirname(m[1]) === path.join(process.env.DOT_DRAFTS_DIR, 'Downloads') && fs.readFileSync(m[1], 'utf8') === CSV, 'in Clara Drafts\\Downloads, byte for byte', m?.[1]);
   docId = m?.[2];
   const { docs } = await imp('store/misc.js');
   const d = docId && docs.get(docId);

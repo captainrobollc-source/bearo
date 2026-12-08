@@ -3,7 +3,7 @@
 # Use it only for advanced options (machine.allowedRoots, browser, dropzone, userName, timezone).
 # Profiles / accounts / mcp below are imported ONCE, on the first start without data/workspace.json.
 
-# Bearo — example configuration
+# Clara — example configuration
 #
 # Copy to the project root as dot.config.yaml (or point DOT_CONFIG at it) and edit.
 # Secrets are never written here in plain text. Every password or token is a REFERENCE:
@@ -13,7 +13,7 @@
 #   op://vault/item/field       → 1Password CLI (`op read`), needs `op` signed in
 # Store keychain values with:  npm run secret:set -- <name> --profile <profile>
 
-userName: Alex                 # how Bearo addresses you
+userName: Alex                 # how Clara addresses you
 # timezone: America/New_York   # defaults to the system timezone
 defaultProfile: personal
 
@@ -24,7 +24,7 @@ dataDir: data
 # read, summarized, indexed and scanned for due dates. Processed files move to .processed/.
 dropzone: ~/DotDropzone
 
-# Files and shell: Bearo may read inside these folders; every write, delete or command
+# Files and shell: Clara may read inside these folders; every write, delete or command
 # still needs your approval (Tier 3). Set shell: false to remove the terminal tool entirely.
 machine:
   allowedRoots: [~/Documents, ~/Downloads, ~/Desktop]

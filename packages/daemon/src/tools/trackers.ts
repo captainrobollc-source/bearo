@@ -28,7 +28,7 @@ const watchCreate: ToolDef = {
       target: S.str('appears/vanishes: the exact text; change/price: optional phrase near the part of the page to watch'),
       threshold: S.num('price mode: alert at or below this amount'),
       interval_minutes: S.num('How often to check (default 60, minimum 5)'),
-      use_browser: S.bool("Load in Bearo's Chrome instead of a plain request"),
+      use_browser: S.bool("Load in Clara's Chrome instead of a plain request"),
       profile: profileArg,
     },
     ['url', 'mode'],
@@ -101,7 +101,7 @@ const billTrack: ToolDef = {
   tier: 1,
   inChat: true,
   description:
-    'Record a bill or subscription so Bearo reminds the user before it is due / renews (updates the existing entry with the same name). Use for bills, invoices, statements with an amount due, renewal notices and subscription receipts. Never pays anything.',
+    'Record a bill or subscription so Clara reminds the user before it is due / renews (updates the existing entry with the same name). Use for bills, invoices, statements with an amount due, renewal notices and subscription receipts. Never pays anything.',
   parameters: S.obj(
     {
       name: S.str('Payee or service, e.g. "Verizon", "Netflix"'),
@@ -275,7 +275,7 @@ const followupsList: ToolDef = {
   name: 'followups_list',
   group: 'trackers',
   tier: 1,
-  description: 'Sent emails Bearo is waiting on a reply for.',
+  description: 'Sent emails Clara is waiting on a reply for.',
   parameters: S.obj({}),
   title: () => 'Checked follow-ups',
   async run(_a, ctx) {

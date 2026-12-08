@@ -102,7 +102,7 @@ async function telegramCall<T>(method: string, body: Record<string, unknown> = {
 }
 
 async function doctor() {
-  console.log(`Bearo doctor — ${os.platform()} ${os.release()}, Node ${process.versions.node}`);
+  console.log(`Clara doctor — ${os.platform()} ${os.release()}, Node ${process.versions.node}`);
 
   c.head('Runtime');
   const [maj, min] = process.versions.node.split('.').map(Number) as [number, number];

@@ -209,7 +209,7 @@ function SystemSection() {
       <Row
         icon={<Bot size={16} />}
         title={`Telegram${telegram.botUsername ? ` · @${telegram.botUsername}` : ''}`}
-        detail={telegram.configured ? 'Chat with Bearo and approve actions from your phone.' : <>Add a bot token in {settingsLink('Settings')} to use Bearo from your phone.</>}
+        detail={telegram.configured ? 'Chat with Clara and approve actions from your phone.' : <>Add a bot token in {settingsLink('Settings')} to use Clara from your phone.</>}
         chip={<Chip tone={telegram.connected ? 'ok' : telegram.configured ? 'warn' : 'neutral'}>{telegram.connected ? 'Connected' : telegram.configured ? 'Connecting' : 'Not set'}</Chip>}
       />
       {dropzonePath && <Row icon={<FolderOpen size={16} />} title="Dropzone folder" detail={<span className="font-mono text-[12px]">{dropzonePath}</span>} />}
@@ -310,7 +310,7 @@ export function ConnectionsView() {
                 <Orb state={status?.orb ?? 'idle'} size={22} />
                 <div>
                   <div className="text-[15px] font-medium">Let’s hook up your stuff</div>
-                  <div className="text-[13px] text-muted">Pick a service below. Bearo will check it works before saving, and will always ask before sending anything.</div>
+                  <div className="text-[13px] text-muted">Pick a service below. Clara will check it works before saving, and will always ask before sending anything.</div>
                 </div>
               </div>
             )}
@@ -327,13 +327,13 @@ export function ConnectionsView() {
                 <Puzzle size={18} className="shrink-0 text-muted" />
                 <span className="min-w-0 flex-1">
                   <span className="block text-[14px] font-medium">App not listed?</span>
-                  <span className="block text-[13px] text-muted">Add it as a plugin. You, or an AI coding agent like Codex, can build one from Bearo’s guide.</span>
+                  <span className="block text-[13px] text-muted">Add it as a plugin. You, or an AI coding agent like Codex, can build one from Clara’s guide.</span>
                 </span>
                 <ChevronRight size={16} className="shrink-0 text-muted" />
               </button>
             </Section>
 
-            <Section title="Saved logins" icon={<KeyRound size={16} className="text-muted" />} hint="Usernames and passwords Bearo can type into websites. The AI never sees your passwords.">
+            <Section title="Saved logins" icon={<KeyRound size={16} className="text-muted" />} hint="Usernames and passwords Clara can type into websites. The AI never sees your passwords.">
               <SavedLogins />
             </Section>
 

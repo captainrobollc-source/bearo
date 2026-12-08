@@ -3,5 +3,5 @@
   "title": "Order status (example)",
   "version": "1.0.0",
   "description": "Example of a skill that works in a website: signs in to Example Shop and reports where an order is. Its tests show simulated pages and a fake saved login.",
-  "author": "Bearo example"
+  "author": "Clara example"
 }

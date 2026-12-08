@@ -21,9 +21,9 @@ function copyTree(from: string, to: string) {
   }
 }
 
-/** The standalone checker, with the same manifest and skill checks Bearo runs. */
+/** The standalone checker, with the same manifest and skill checks Clara runs. */
 export function devScript(): string {
-  const template = fs.readFileSync(path.join(assetsDir(), 'bearo-dev.mjs'), 'utf8');
+  const template = fs.readFileSync(path.join(assetsDir(), 'clara-dev.mjs'), 'utf8');
   const checks = [
     `const checkManifest = ${checkManifest.toString()};`,
     `const parseSkill = ${parseSkill.toString()};`,
@@ -32,15 +32,17 @@ export function devScript(): string {
   return template.replace('/*__CHECKS__*/', () => checks);
 }
 
-/** Put README.md, bearo-dev.mjs and _examples in the plugins folder (rewritten when Bearo's copies change). */
+/** Put README.md, clara-dev.mjs and _examples in the plugins folder (rewritten when Clara's copies change). */
 export function writeGuide(dir: string) {
   const src = assetsDir();
   writeIfChanged(path.join(dir, 'README.md'), fs.readFileSync(path.join(src, 'README.md'), 'utf8'));
-  writeIfChanged(path.join(dir, 'bearo-dev.mjs'), devScript());
+  writeIfChanged(path.join(dir, 'clara-dev.mjs'), devScript());
+  // Clara used to be called Bearo: `node bearo-dev.mjs …` (in notes and coding agents' habits) still works.
+  writeIfChanged(path.join(dir, 'bearo-dev.mjs'), "// Clara used to be called Bearo: this runs clara-dev.mjs, the same tool.\nawait import('./clara-dev.mjs');\n");
   const examples = path.join(src, '_examples');
   if (fs.existsSync(examples)) {
     const dest = path.join(dir, '_examples');
-    // Examples are Bearo's: start from a clean copy so removed or renamed ones don't linger.
+    // Examples are Clara's: start from a clean copy so removed or renamed ones don't linger.
     const fresh = path.join(dir, '_examples.tmp');
     fs.rmSync(fresh, { recursive: true, force: true });
     copyTree(examples, fresh);

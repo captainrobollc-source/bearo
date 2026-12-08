@@ -101,10 +101,10 @@ export function expectsReply(m: { to: string; subject: string; text: string }, m
 /** A short excerpt of what the user wrote, kept for the nudge draft. */
 export const excerptOf = (text: string, signature?: string | null) => truncate(writtenText(text, signature), 600);
 
-/** The body as it went out: Bearo adds the account signature unless the text already has it (as mail.ts compose does). */
+/** The body as it went out: Clara adds the account signature unless the text already has it (as mail.ts compose does). */
 const asSent = (body: string, signature?: string) => (signature && !body.includes(signature.trim()) ? `${body.trimEnd()}\n\n${signature}` : body);
 
-/** Start waiting on a message the user just sent through Bearo. Tests the same text the Sent-folder scan would see. */
+/** Start waiting on a message the user just sent through Clara. Tests the same text the Sent-folder scan would see. */
 export function trackSent(acct: MailAccount, m: { id: string; to: string; subject: string; body: string }) {
   const days = getSettings().followUpDays;
   const text = asSent(m.body, acct.cfg.signature);
@@ -125,7 +125,7 @@ export function trackSent(acct: MailAccount, m: { id: string; to: string; subjec
   });
 }
 
-/** When Bearo stops watching a thread: 30 days after sending, but never sooner than a week after it was due (or snoozed to). */
+/** When Clara stops watching a thread: 30 days after sending, but never sooner than a week after it was due (or snoozed to). */
 export const giveUpAt = (f: { sentAt: number; remindAt: number }) => Math.max(f.sentAt + 30 * DAY, f.remindAt + 7 * DAY);
 
 /** The only tools a nudge task gets: it reads and drafts, and can never send or submit anything. */
@@ -155,7 +155,7 @@ function spawnNudge(pid: string, list: FollowUpFull[], more: number) {
     const said = f.excerpt ? `\n  What the user wrote: “${f.excerpt.replace(/\s*\n\s*/g, ' ')}”` : '';
     return `- followup_id=${f.id} · account=${f.accountId} · ${gmail ? `message_id=${f.messageId}` : 'no message_id (IMAP)'} · to ${f.to} · “${f.subject}” · sent ${fmtDateTime(f.sentAt)}${said}`;
   });
-  const rest = more > 0 ? `\n\n${more} more overdue follow-up${more === 1 ? ' is' : 's are'} waiting; Bearo will draft ${more === 1 ? 'it' : 'them'} next time. Mention that in your notice.` : '';
+  const rest = more > 0 ? `\n\n${more} more overdue follow-up${more === 1 ? ' is' : 's are'} waiting; Clara will draft ${more === 1 ? 'it' : 'them'} next time. Mention that in your notice.` : '';
   const goal = `${NUDGE}\n\nProfile: ${profileName(pid)} (${pid})\nNo reply yet:\n${lines.join('\n')}${rest}`;
   return createTask({
     title: `Draft ${list.length} follow-up${list.length === 1 ? '' : 's'} · ${profileName(pid)}`,
@@ -177,7 +177,7 @@ async function collectSent(acct: MailAccount, pid: string, days: number, resumed
   const key = sinceKey(acct.cfg.id);
   const floor = now() - days * DAY;
   let since = kvGet<number | null>(key, null);
-  // First run, or turned back on: only mail from the last `days` days, so Bearo doesn't nudge about a backlog at once.
+  // First run, or turned back on: only mail from the last `days` days, so Clara doesn't nudge about a backlog at once.
   // Never moves earlier, so raising the days setting doesn't reach back either.
   if (since == null || (resumed && since < floor)) {
     since = Math.max(since ?? 0, floor);
@@ -278,7 +278,7 @@ export async function scanFollowUps(opts: { enqueue: (taskId: string) => void; p
       list.length === 1 ? 'An email didn’t arrive' : `${list.length} emails didn’t arrive`,
       `${list.map((f) => `- “${truncate(f.subject, 80)}” to ${truncate(f.to, 60)} — sent ${dayLabel(f.sentAt)}`).join('\n')}\n\nThe mail server sent ${
         list.length === 1 ? 'it' : 'them'
-      } back (often a mistyped or closed address), so Bearo stopped waiting for a reply.`,
+      } back (often a mistyped or closed address), so Clara stopped waiting for a reply.`,
       'warning',
     );
   }

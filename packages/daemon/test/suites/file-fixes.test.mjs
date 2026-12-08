@@ -1,5 +1,5 @@
 // file_create, file_edit and code_run fixes: sheet names in formulas, sheets given one name, find and replace of a
-// sheet's name, files changed outside Bearo, CSV encodings and round trips, comparing sums, merged titles, deck text,
+// sheet's name, files changed outside Clara, CSV encodings and round trips, comparing sums, merged titles, deck text,
 // missing slide images, cell names, risky extensions and code_run's in/ names.
 // Usage: node test/suites/file-fixes.test.mjs <daemon dist dir>
 import fs from 'node:fs';
@@ -89,13 +89,13 @@ const one = (s) => s.replace(/\n/g, ' | ').slice(0, 300);
   report(e2.isError && /isn't in the file/.test(text(e2)), 'find and replace never rewrites a cell reference', one(text(e2)));
 }
 
-// 4. A file changed outside Bearo isn't rebuilt from what Bearo made; a moved one still is.
+// 4. A file changed outside Clara isn't rebuilt from what Clara made; a moved one still is.
 {
   const sheet = [{ name: 'S', rows: [['Item', 'Amount'], ['A', '1'], ['Total', '=SUM(B2:B2)']] }];
   const r = await create({ title: 'Disk', format: 'xlsx', sheets: sheet });
   fs.appendFileSync(r.data.file, 'changed in Excel');
   const e = await edit({ file: r.data.documentId, edits: [{ cell: 'A2', value: 'Apple' }] });
-  report(e.isError && /changed outside Bearo/.test(text(e)) && /code_run/.test(text(e)) && /Nothing was saved/.test(text(e)), 'a workbook changed since it was made is refused, pointing to code_run', one(text(e)));
+  report(e.isError && /changed outside Clara/.test(text(e)) && /code_run/.test(text(e)) && /Nothing was saved/.test(text(e)), 'a workbook changed since it was made is refused, pointing to code_run', one(text(e)));
   const c = await create({ title: 'DiskCsv', format: 'csv', sheets: sheet });
   fs.appendFileSync(c.data.file, 'B,2\r\n');
   const ec = await edit({ file: c.data.documentId, edits: [{ cell: 'A2', value: 'Apple' }] });

@@ -8,7 +8,8 @@ import { addLogRedactor, logger } from './log.js';
 
 const run = promisify(execFile);
 const log = logger('vault');
-const SERVICE = 'dot-clone';
+// Tests use their own (DOT_KEYCHAIN_SERVICE), so they never touch keys saved on this computer.
+const SERVICE = process.env.DOT_KEYCHAIN_SERVICE || 'dot-clone';
 
 /**
  * Secret resolution. References:
@@ -93,7 +94,11 @@ function writeFallback(obj: Record<string, string>) {
 
 function splitKeychain(spec: string): [string, string] {
   const i = spec.indexOf('/');
-  return i > 0 ? [spec.slice(0, i), spec.slice(i + 1)] : [SERVICE, spec];
+  if (i <= 0) return [SERVICE, spec];
+  // Clara's own keys are written "dot-clone/…" in many places (and in saved references): they follow SERVICE too, so
+  // a test or a second copy with DOT_KEYCHAIN_SERVICE set never reads or overwrites the keys saved on this computer.
+  const service = spec.slice(0, i);
+  return [service === 'dot-clone' ? SERVICE : service, spec.slice(i + 1)];
 }
 
 /**
@@ -102,6 +107,7 @@ function splitKeychain(spec: string): [string, string] {
  * holding a marker that says how many pieces there are and a hash of the whole, so a half-written set is never used.
  */
 const CHUNK = 1000;
+// Named when Clara was called Bearo; it is in secrets already saved, so it stays.
 const CHUNK_MARK = '__bearo_chunks__:';
 const MAX_CHUNKS = 64;
 

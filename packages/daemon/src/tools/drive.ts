@@ -1,5 +1,5 @@
 import { register, S, ok, type ToolContext, type ToolDef } from '../agent/tools.js';
-import { profileName } from '../core/config.js';
+import { findAccountByName, profileName } from '../core/config.js';
 import { truncate } from '../core/util.js';
 import { kindLabel, type DriveAccount } from '../connectors/drive.js';
 import { connectors } from '../connectors/registry.js';
@@ -8,7 +8,7 @@ import { mdToHtml } from '../docs/markdown.js';
 export function pickDrive(account: string | undefined, ctx: ToolContext): DriveAccount {
   const list = connectors.driveFor(ctx.profiles);
   if (account) {
-    const a = list.find((x) => x.cfg.id === account);
+    const a = findAccountByName(list, account);
     if (!a) throw new Error(`No Google Drive account "${account}" in scope. Available: ${list.map((x) => x.cfg.id).join(', ') || 'none'}`);
     return a;
   }
@@ -86,14 +86,14 @@ const driveCreateDoc: ToolDef = {
   tier: 1,
   inChat: true,
   description:
-    'Save a NEW Google Doc in the "Bearo drafts" folder of the user’s Drive (private; never shared, never overwrites anything). Content is Markdown. Use for drafts the user should review.',
+    'Save a NEW Google Doc in the "Clara drafts" folder of the user’s Drive (private; never shared, never overwrites anything). Content is Markdown. Use for drafts the user should review.',
   parameters: S.obj({ account: accountArg, title: S.str('Document title'), markdown: S.str('Content (Markdown: headings, lists, bold, links, tables)') }, ['title', 'markdown']),
   available: (p) => connectors.driveFor(p).length > 0,
   title: (a) => `Saved “${truncate(a.title ?? '', 40)}” to Drive`,
   async run(a, ctx) {
     const d = pickDrive(a.account, ctx);
     const f = await d.createDoc(a.title, mdToHtml(a.markdown, a.title));
-    return ok(`Created Google Doc “${f.name}” in Bearo drafts: ${f.webViewLink ?? f.id}`, 'Saved to Drive', { id: f.id, link: f.webViewLink });
+    return ok(`Created Google Doc “${f.name}” in Clara drafts: ${f.webViewLink ?? f.id}`, 'Saved to Drive', { id: f.id, link: f.webViewLink });
   },
 };
 

@@ -1,4 +1,5 @@
 import type { CredentialKey, CredentialStatus, CredentialTest } from '@dot/shared';
+import { randomInt } from 'node:crypto';
 import { hub } from './hub.js';
 import { logger } from './log.js';
 import { errMsg } from './util.js';
@@ -69,7 +70,7 @@ const DEFS: Def[] = [
     normalize: async (v) => {
       let u = v.replace(/\/+$/, '');
       if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(u)) u = `http://${u}`;
-      // Ollama's own address (as its docs and app show it) has no /v1: Bearo uses its root plus /v1.
+      // Ollama's own address (as its docs and app show it) has no /v1: Clara uses its root plus /v1.
       return (await isOllama(u, true)) ? `${serverRoot(u)}/v1` : u;
     },
   },
@@ -146,7 +147,7 @@ const DEFS: Def[] = [
     group: 'ebay',
     secret: false,
     placeholder: 'YourName-AppName-PRD-…',
-    help: 'From your Production keyset at developer.ebay.com → Application Keys. Lets Bearo search eBay listings and prices (read-only).',
+    help: 'From your Production keyset at developer.ebay.com → Application Keys. Lets Clara search eBay listings and prices (read-only).',
     helpUrl: 'https://developer.ebay.com/my/keys',
     validate: (v) => (isSandboxKey(v) ? SANDBOX : /\s/.test(v) || v.length < 10 ? 'App IDs look like YourName-AppName-PRD-1a2b3c4d5-6e7f8a9b' : null),
   },
@@ -220,6 +221,23 @@ export function listCredentials(): CredentialStatus[] {
   return DEFS.map((d) => credentialStatus(d.key));
 }
 
+/** Is a value set for this key (saved in the app or from .env)? */
+export const hasCredential = (key: string) => !!process.env[def(key).key];
+
+/** The current value, for packing into a partner invite. It reaches the page only inside the invite file you asked for. */
+export const credentialValue = (key: string): string | null => process.env[def(key).key] || null;
+
+/** Tidy and check a value the way saving it would, without saving it. */
+export async function checkCredentialValue(key: string, raw: string): Promise<string> {
+  const d = def(key);
+  let value = raw.trim();
+  if (!value || value.length > 4000 || /[\r\n]/.test(value)) throw Object.assign(new Error('That value doesn’t look right.'), { status: 400 });
+  if (d.normalize) value = await d.normalize(value);
+  const problem = d.validate?.(value);
+  if (problem) throw Object.assign(new Error(problem), { status: 400 });
+  return value;
+}
+
 export async function saveCredential(key: string, raw: string): Promise<CredentialStatus> {
   const d = def(key);
   let value = raw.trim();
@@ -269,7 +287,10 @@ async function probe(url: string, init: RequestInit, describe: (j: unknown) => s
       /* not json */
     }
     const why = res.status === 401 || res.status === 403 ? 'Key was rejected' : `HTTP ${res.status}`;
-    return { ok: false, message: `${why}${detail ? `: ${detail.slice(0, 160)}` : ''}` };
+    // A 4xx is about the request (Gemini answers a bad key with 400, Telegram with 404); timeouts, rate limits and
+    // server trouble say nothing about the key.
+    const rejected = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+    return { ok: false, message: `${why}${detail ? `: ${detail.slice(0, 160)}` : ''}`, rejected };
   } catch (e) {
     return { ok: false, message: `Couldn’t reach the service: ${errMsg(e).slice(0, 160)}` };
   }
@@ -305,7 +326,7 @@ export async function testCredential(key: string): Promise<CredentialTest> {
       if (!base || !(await isOllama(base, true))) return { ok: true, message: 'Saved' };
       const m = (await ollamaModels(serverRoot(base)).catch(() => [])).find((x) => x.name === v || x.name === `${v}:latest`);
       if (!m) return { ok: false, message: `Ollama has no model “${v}”. Download it from the Ollama card, or run: ollama pull ${v}` };
-      return m.tools ? { ok: true, message: 'Ollama has this model' } : { ok: false, message: 'Ollama has this model, but it can’t use tools, so Bearo’s agent can’t work with it. Pick one that can.' };
+      return m.tools ? { ok: true, message: 'Ollama has this model' } : { ok: false, message: 'Ollama has this model, but it can’t use tools, so Clara’s agent can’t work with it. Pick one that can.' };
     }
     case 'TELEGRAM_BOT_TOKEN':
       return probe(`https://api.telegram.org/bot${v}/getMe`, {}, (j) => {
@@ -328,6 +349,70 @@ export async function testCredential(key: string): Promise<CredentialTest> {
     default:
       return { ok: true, message: 'Saved' };
   }
+}
+
+// ─── linking your Telegram chat with a code (setup) ─────────────────────────
+
+let link: { code: string; bot: string; at: number } | null = null;
+const LINK_FOR = 30 * 60_000;
+
+async function telegramCall<T>(method: string, body: Record<string, unknown>): Promise<T> {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw Object.assign(new Error('Add the bot token first.'), { status: 400 });
+  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(12_000),
+  });
+  const j = (await res.json().catch(() => ({ ok: false, description: `HTTP ${res.status}` }))) as { ok: boolean; description?: string; result?: T };
+  if (!j.ok) throw Object.assign(new Error(res.status === 401 ? 'Telegram didn’t accept that bot token.' : (j.description ?? 'Telegram error')), { status: 502 });
+  return j.result as T;
+}
+
+/**
+ * Start linking: a 6-digit code to send to the bot. Whoever sends it is the person looking at this screen, so their
+ * chat becomes the only one the bot answers. Only while the bot isn't running yet (it needs no chat ID to link).
+ */
+export async function startTelegramLink(): Promise<{ bot: string; code: string; url: string }> {
+  if (process.env.TELEGRAM_ALLOWED_CHAT_ID) throw Object.assign(new Error('Your chat is already linked. Remove the chat ID in Settings to link another.'), { status: 409 });
+  const me = await telegramCall<{ username: string }>('getMe', {});
+  if (!link || link.bot !== me.username || Date.now() - link.at > LINK_FOR) link = { code: String(randomInt(100000, 1000000)), bot: me.username, at: Date.now() };
+  return { bot: link.bot, code: link.code, url: `https://t.me/${link.bot}?start=${link.code}` };
+}
+
+/** Has the code arrived? If so, lock the bot to that chat and say hello there. */
+export async function checkTelegramLink(): Promise<{ linked: boolean; name: string | null }> {
+  if (process.env.TELEGRAM_ALLOWED_CHAT_ID) return { linked: true, name: null };
+  const l = link;
+  if (!l || Date.now() - l.at > LINK_FOR) throw Object.assign(new Error('The code ran out. Start again.'), { status: 410 });
+  const updates = await telegramCall<Array<{ update_id: number; message?: { text?: string; chat: { id: number; type: string; first_name?: string; last_name?: string; username?: string } } }>>(
+    'getUpdates',
+    { timeout: 0, limit: 100, allowed_updates: ['message'] },
+  );
+  // Everything fetched is marked read: messages from before the link are dropped anyway, and a bot with a backlog of
+  // over 100 (or someone flooding it) can't bury the code. Marking read also keeps the code out of Clara's chat.
+  const markRead = () =>
+    updates.length ? telegramCall('getUpdates', { offset: updates[updates.length - 1]!.update_id + 1, timeout: 0, limit: 1 }).catch(() => {}) : Promise.resolve();
+  const hit = updates.find((u) => u.message?.chat.type === 'private' && (u.message.text ?? '').replace(/^\/start\s*/, '').trim() === l.code);
+  if (!hit) {
+    await markRead();
+    return { linked: false, name: null };
+  }
+  // Two checks at once: only the first links.
+  if (link !== l) return { linked: !!process.env.TELEGRAM_ALLOWED_CHAT_ID, name: null };
+  link = null;
+  const chat = hit.message!.chat;
+  // Marked read first: saving the chat starts the bot, which would otherwise read the code as a message to Clara.
+  await markRead();
+  try {
+    await saveCredential('TELEGRAM_ALLOWED_CHAT_ID', String(chat.id));
+  } catch (e) {
+    link = l;
+    throw e;
+  }
+  await telegramCall('sendMessage', { chat_id: chat.id, text: 'Linked! This chat is the only one I answer. Say hi any time.' }).catch(() => {});
+  return { linked: true, name: [chat.first_name, chat.last_name].filter(Boolean).join(' ') || (chat.username ? `@${chat.username}` : null) };
 }
 
 /** Recent chats that messaged the bot (to find your chat id). Only works while the bot isn't polling. */

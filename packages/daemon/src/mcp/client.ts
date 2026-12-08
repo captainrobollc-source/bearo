@@ -24,8 +24,8 @@ const servers = new Map<string, ServerState>();
 const safe = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_');
 
 /**
- * What a server program inherits from Bearo besides its own settings: only what Windows/npm need to start a program and
- * reach the network (the SDK adds PATH, the user folders and the like). Never Bearo's own keys, which live in its
+ * What a server program inherits from Clara besides its own settings: only what Windows/npm need to start a program and
+ * reach the network (the SDK adds PATH, the user folders and the like). Never Clara's own keys, which live in its
  * environment too.
  */
 const PASS_THROUGH = [

@@ -200,7 +200,7 @@ function evaluate(w: WatchFull, page: { html: string; text: string }, t: number)
             triggeredAt = t;
           } else if (price > w.threshold) triggeredAt = null;
         } else if (prev != null && price < prev - 0.005) {
-          tell(w.profileId, `Price drop: ${w.name}`, `${money(prev)} → **${money(price)}**${price <= lowest ? ' (lowest Bearo has seen)' : ''}.\n\n${w.url}`);
+          tell(w.profileId, `Price drop: ${w.name}`, `${money(prev)} → **${money(price)}**${price <= lowest ? ' (lowest Clara has seen)' : ''}.\n\n${w.url}`);
         }
         return watches.record(w.id, { lastValue: String(price), lowestPrice: lowest, triggeredAt, lastChange, lastChangedAt: changedAt, error: null, failCount: 0 });
       }

@@ -9,7 +9,7 @@ const log = logger('llm');
 
 /**
  * The models each provider offers, for the model pickers in Settings. Read from the provider's
- * own model list (the same free endpoints the API-key check uses), filtered to models Bearo can
+ * own model list (the same free endpoints the API-key check uses), filtered to models Clara can
  * chat with, and cached for ten minutes per key.
  */
 
@@ -55,7 +55,7 @@ async function anthropicModels(): Promise<ModelOption[]> {
   return out; // the API lists newest first
 }
 
-/** OpenAI lists every model it serves; keep the ones Bearo can use through chat completions with tools. */
+/** OpenAI lists every model it serves; keep the ones Clara can use through chat completions with tools. */
 const OPENAI_CHAT = /^(gpt-|chatgpt-|o\d)/i;
 const OPENAI_SKIP = /(embed|tts|whisper|dall-e|image|audio|realtime|live|transcribe|search|moderation|instruct|codex|davinci|babbage|deep-research|diarize|-pro\b)/i;
 
@@ -93,7 +93,7 @@ async function geminiModels(): Promise<ModelOption[]> {
 
 async function localModels(): Promise<ModelOption[]> {
   if (await isOllama(env.localBaseUrl)) {
-    // Ollama says what each model can do: ones that can use tools first (Bearo's agent needs them), no embedding-only ones.
+    // Ollama says what each model can do: ones that can use tools first (Clara's agent needs them), no embedding-only ones.
     const chat = (await ollamaModels(serverRoot(env.localBaseUrl))).filter((m) => !m.embeddingOnly);
     return [...chat.filter((m) => m.tools), ...chat.filter((m) => !m.tools)].map((m) => ({
       id: m.name,

@@ -142,7 +142,7 @@ export class CanvasAccount {
   async ready(): Promise<{ ok: boolean; detail: string | null }> {
     if (!this.base) return { ok: false, detail: 'Add your school’s Canvas address in Connections' };
     const token = await resolveRef(this.cfg.token);
-    if (!token) return { ok: false, detail: 'No access token — add one in Connections. (Bearo can still use Canvas through Chrome if you are signed in.)' };
+    if (!token) return { ok: false, detail: 'No access token — add one in Connections. (Clara can still use Canvas through Chrome if you are signed in.)' };
     try {
       const me = await this.api<{ name: string }>('/api/v1/users/self');
       return { ok: true, detail: me.name };
@@ -376,16 +376,16 @@ export class CanvasAccount {
     const res = await fetch(pub?.public_url || file.url, { redirect: 'follow', signal: AbortSignal.timeout(60_000) });
     if (!res.ok) throw new Error(`Couldn’t download ${file.name} (HTTP ${res.status}).`);
     const mime = file.mime || mimeFor(file.name);
-    if (this.isLoginPage(res.url)) throw new Error(`Canvas asked for a sign-in instead of sending ${file.name}, so Bearo couldn’t read it. Open it in Canvas and download it yourself.`);
+    if (this.isLoginPage(res.url)) throw new Error(`Canvas asked for a sign-in instead of sending ${file.name}, so Clara couldn’t read it. Open it in Canvas and download it yourself.`);
     const buf = Buffer.from(await res.arrayBuffer());
     if (!/html/i.test(mime)) {
       const served = (res.headers.get('content-type') ?? '').toLowerCase();
       const head = mime.startsWith('text/') ? '' : buf.subarray(0, 512).toString('utf8');
       if (served.includes('text/html') || /^\s*<(!doctype\s+html|html|head|body)\b/i.test(head))
-        throw new Error(`Canvas sent a web page (probably its sign-in page) instead of ${file.name}, so Bearo couldn’t read it. Open it in Canvas and download it yourself.`);
+        throw new Error(`Canvas sent a web page (probably its sign-in page) instead of ${file.name}, so Clara couldn’t read it. Open it in Canvas and download it yourself.`);
     }
     const { text } = await extractFromBuffer(buf, mime);
-    if (!text.trim()) throw new Error(`${file.name} has no readable text (it may be a scan, an image or a slide deck Bearo can’t read).`);
+    if (!text.trim()) throw new Error(`${file.name} has no readable text (it may be a scan, an image or a slide deck Clara can’t read).`);
     return { file, text };
   }
 

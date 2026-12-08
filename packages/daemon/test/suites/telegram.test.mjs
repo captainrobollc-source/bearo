@@ -39,7 +39,7 @@ await check('reply that starts with a heading', () => telegram.mirror({ role: 'a
 await check('reply that spans two profiles', () => telegram.mirror({ role: 'assistant', text: 'Both calendars are free.', source: 'telegram', profileIds: [a, b], taskId: null }), [`[${A} + ${B}]`]);
 await check('alert from a profile', () => telegram.alert({ id: 'n1', level: 'urgent', title: 'Bill due tomorrow', body: 'Electric, $84', taskId: null, profileId: b, createdAt: Date.now() }), [`🔴 [${B}] <b>Bill due tomorrow</b>`]);
 await check('alert whose title already names it', () => telegram.alert({ id: 'n2', level: 'urgent', title: `Take over the browser (${A})`, body: 'x', taskId: null, profileId: a, createdAt: Date.now() }), [new RegExp(`^🔴 <b>Take over the browser \\(${A}\\)</b>`)]);
-await check('alert about the whole app', () => telegram.alert({ id: 'n3', level: 'warning', title: 'Bearo is paused', body: null, taskId: null, profileId: null, createdAt: Date.now() }), [/^🟠 <b>Bearo is paused<\/b>$/]);
+await check('alert about the whole app', () => telegram.alert({ id: 'n3', level: 'warning', title: 'Clara is paused', body: null, taskId: null, profileId: null, createdAt: Date.now() }), [/^🟠 <b>Clara is paused<\/b>$/]);
 console.log('\nwithProfile on a list:', JSON.stringify(withProfile(A, '- item')));
 console.log(fails ? `\n${fails} FAILED` : '\nall passed');
 process.exit(fails ? 1 : 0);

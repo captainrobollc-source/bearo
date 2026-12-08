@@ -30,7 +30,7 @@ const MIME: Record<Format, string> = {
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
-/** A file Bearo may read for a slide image: inside the allowed folders, or something it saved in Bearo Drafts. */
+/** A file Clara may read for a slide image: inside the allowed folders, or something it saved in Clara Drafts. */
 export function readableFile(p: string): string {
   try {
     return resolveAllowed(p);
@@ -48,7 +48,7 @@ export function readableFile(p: string): string {
   }
 }
 
-/** An image's path as given, or a bare name found in Bearo Drafts\Code output (where code_run saves charts) or Bearo Drafts. */
+/** An image's path as given, or a bare name found in Clara Drafts\Code output (where code_run saves charts) or Clara Drafts. */
 export function imagePath(src: string): string {
   const p = src.trim().replace(/^file:\/\/\/?/i, '');
   if (!path.isAbsolute(p)) {
@@ -148,7 +148,7 @@ async function build(c: Content): Promise<Built | string> {
     problems.push(...w.problems);
     const notes: string[] = [];
     if (w.results.length) notes.push(`Worked out: ${w.results.join('; ')}.`);
-    if (w.unchecked.length) notes.push(`Excel works these out when it opens the file (Bearo can't check them here): ${w.unchecked.slice(0, 6).join(', ')}${w.unchecked.length > 6 ? '…' : ''}.`);
+    if (w.unchecked.length) notes.push(`Excel works these out when it opens the file (Clara can't check them here): ${w.unchecked.slice(0, 6).join(', ')}${w.unchecked.length > 6 ? '…' : ''}.`);
     const facts = [count(clean.length, 'sheet'), count(rows, 'row')];
     if (w.formulas) facts.push(count(w.formulas, 'formula'));
     if (w.charts) facts.push(count(w.charts, 'chart'));
@@ -159,7 +159,7 @@ async function build(c: Content): Promise<Built | string> {
   const slides = (Array.isArray(c.slides) ? c.slides : []) as SlideSpec[];
   if (!slides.length) return 'A pptx file needs "slides".';
   if (slides.length > MAX_SLIDES) return `That's ${slides.length} slides; the most in one deck is ${MAX_SLIDES}.`;
-  // A slide image must be one Bearo may read: a path it can't is an error, as with any file it's asked to read. One
+  // A slide image must be one Clara may read: a path it can't is an error, as with any file it's asked to read. One
   // that isn't there (moved, or cleaned up since the deck was made) leaves its slide without it, so the deck can
   // still be made or changed.
   const gone = (src: string) => !fs.existsSync(path.resolve(src.trim().replace(/^file:\/\/\/?/i, '')));
@@ -308,7 +308,7 @@ const fileCreate: ToolDef = {
   tier: 1,
   inChat: true,
   description: [
-    'Make a real file and save it in Documents\\Bearo Drafts (a new file every time, never overwriting): reports, resumes, letters, handouts, budgets, trackers, schedules and slide decks.',
+    'Make a real file and save it in Documents\\Clara Drafts (a new file every time, never overwriting): reports, resumes, letters, handouts, budgets, trackers, schedules and slide decks.',
     'docx, pdf, html, md, txt: write the content as `markdown`: headings, lists, bold/italic, links, tables, > callouts, \\pagebreak on a line of its own, and an image on a line of its own as ![caption](path) (a chart code_run saved, say). A PDF or Word report with charts is made this way, not drawn with matplotlib.',
     'xlsx: one or more `sheets`; csv: the first sheet. Cells are text: 42, 3.5, $1,234.50, 12%, 2026-12-05, 14:30 and TRUE/FALSE become numbers, money, percentages, dates, times and booleans; "=SUM(B2:B9)" is a formula; a leading \' keeps text as typed (\'00123). Give a headings row (a title line above it is fine) and a row starting "Total" for totals: they’re styled in the accent colour, and the headings stay in view with filter buttons.',
     'In a spreadsheet, use formulas for everything derived (totals, differences, running balances, lookups) so it stays live, rather than typing results. Formulas are worked out as the file is made: the result gives key values and any errors (#DIV/0!, #N/A) to fix. `columns` set formats, widths, dropdown choices and highlights (negative red, overdue dates, a "Done" row green, data bars); `charts` add native Excel charts of the sheet’s rows.',
@@ -324,7 +324,7 @@ const fileCreate: ToolDef = {
       sheets: sheetsSchema,
       slides: S.arr(slideSchema('A slide'), 'For pptx'),
       ...lookSchema,
-      folder: S.str('Sub-folder of Bearo Drafts to save in (optional)'),
+      folder: S.str('Sub-folder of Clara Drafts to save in (optional)'),
       preview: S.bool('Attach a picture of the pages, slides or sheets (default true for pdf, docx, pptx and xlsx)'),
     },
     ['title', 'format'],
@@ -355,7 +355,7 @@ const NOT_MADE = (name: string, ref: string) =>
   `“${name}” wasn't made by file_create, so file_edit can't rebuild it. To change it, hand it to code_run (files: ["${ref}"]) and edit it with python-docx, python-pptx or openpyxl, which keep its formatting, saving the result in out/ under the same name.`;
 
 const CHANGED = (file: string, table: boolean) =>
-  `“${path.basename(file)}” was changed outside Bearo since Bearo made it, so file_edit can't rebuild it from what Bearo made: those changes would be lost. ${
+  `“${path.basename(file)}” was changed outside Clara since Clara made it, so file_edit can't rebuild it from what Clara made: those changes would be lost. ${
     table
       ? `To change it as it is now, give file_edit its path (${file}) instead of its document id.`
       : `To change it as it is now, hand it to code_run (files: ["${file}"]) and edit it with python-docx, python-pptx or openpyxl, which keep its formatting, saving the result in out/ under the same name.`
@@ -378,8 +378,8 @@ function tableContent(file: string, name: string): Content | string {
 }
 
 /**
- * The document a file_edit names: by id, or by the path of a file Bearo saved (found by its contents). A CSV or TSV
- * file Bearo didn't make comes back as `table`, to be read in.
+ * The document a file_edit names: by id, or by the path of a file Clara saved (found by its contents). A CSV or TSV
+ * file Clara didn't make comes back as `table`, to be read in.
  */
 function findDoc(ref: string, profiles: string[]): DocFull | { table: string } | string {
   if (/^doc_[\w-]+$/.test(ref)) {
@@ -819,7 +819,7 @@ const fileEdit: ToolDef = {
     '`edits` apply in order (slide and row numbers count the file as it is at that edit): {find, replace} changes text anywhere in it; {append} adds Markdown to the end of a document; {slide, set} changes some fields of a slide (its layout, bullets, chart…); {slide, remove: true} drops one; {after, add} inserts a slide. If one can’t be applied, nothing is saved.',
     'Spreadsheets (add sheet to name one other than the first): {cell, value} sets a cell, and with {to} fills it through to another cell as Excel’s fill handle does; {add_rows} adds rows to the end of the table, above its Total row, whose sums then take them in; {row, insert} and {row, delete} put rows in or take them out, and formulas everywhere follow; {columns}, {charts}, {header} and {freeze} change its settings; {add_sheet}, {sheet, rename} and {sheet, remove: true} add, rename and drop sheets. The result says where added rows went.',
     'Or give whole new content (markdown, slides or sheets), a new theme, accent or style, a new title, or another format of the same kind (a document can go from docx to pdf, a CSV become an xlsx workbook).',
-    'A CSV or TSV file can be changed here even if Bearo didn’t make it. Other files Bearo didn’t make (the user’s own Word, PowerPoint or Excel file) can’t: use code_run with python-docx, python-pptx or openpyxl, which keep their formatting.',
+    'A CSV or TSV file can be changed here even if Clara didn’t make it. Other files Clara didn’t make (the user’s own Word, PowerPoint or Excel file) can’t: use code_run with python-docx, python-pptx or openpyxl, which keep their formatting.',
   ].join('\n'),
   parameters: S.obj(
     {
@@ -861,14 +861,14 @@ const fileEdit: ToolDef = {
     if (!FORMATS.includes(format)) return fail(`format must be one of ${FORMATS.join(', ')}.`);
     if (kindOf(format) !== kindOf(c.format)) return fail(`This file is a ${kindOf(c.format)} (${c.format}); file_edit can make it another ${kindOf(c.format)} format, not a ${format}. Make a ${format} with file_create instead.`);
     const notes: string[] = [];
-    // The file as Bearo saved it is what it's rebuilt from: one the user has changed since (in Excel, Word…) would
-    // lose those changes. One that's been moved or deleted can still be made again from what Bearo made it from.
+    // The file as Clara saved it is what it's rebuilt from: one the user has changed since (in Excel, Word…) would
+    // lose those changes. One that's been moved or deleted can still be made again from what Clara made it from.
     if (stored.file && !('table' in found)) {
       let st: fs.Stats | null = null;
       try {
         st = fs.statSync(stored.file);
       } catch {
-        notes.push(`${stored.file} isn't there anymore, so this version was made from what Bearo built it from.`);
+        notes.push(`${stored.file} isn't there anymore, so this version was made from what Clara built it from.`);
       }
       if (st?.isFile() && (st.size !== found.size || sha256(fs.readFileSync(stored.file)) !== found.sha256)) return fail(CHANGED(stored.file, isTable(stored.file)));
     }

@@ -55,6 +55,23 @@ export interface AccountConfig {
   enabled?: boolean;
 }
 
+/**
+ * The account a tool call names. Models often give a near miss ("canvas" for "canvas-ilearn", an address or a label),
+ * so after the exact id this accepts the id, label or address in any case, then the account type or the start of the
+ * id, each only when exactly one account fits. Only accounts in the list (already scoped to the task) can match.
+ */
+export function findAccountByName<T extends { cfg: AccountConfig }>(list: T[], name: string): T | undefined {
+  const exact = list.find((x) => x.cfg.id === name);
+  if (exact) return exact;
+  const n = name.trim().toLowerCase();
+  if (!n) return undefined;
+  const same = list.filter((x) => [x.cfg.id, x.cfg.label, x.cfg.email].some((v) => v?.trim().toLowerCase() === n));
+  if (same.length === 1) return same[0];
+  if (same.length > 1) return undefined;
+  const near = list.filter((x) => x.cfg.type === n || x.cfg.id.toLowerCase().startsWith(`${n}-`));
+  return near.length === 1 ? near[0] : undefined;
+}
+
 export interface SecretConfig {
   /** env:NAME | keychain:service/account | op://vault/item/field */
   ref: string;
@@ -165,7 +182,7 @@ function loadConfig(): { config: DotConfig; path: string; exists: boolean; works
     try {
       ws = read(workspacePath);
     } catch (e) {
-      // A damaged file (edited by hand, a disk error) would stop Bearo from starting at all: keep it aside, and
+      // A damaged file (edited by hand, a disk error) would stop Clara from starting at all: keep it aside, and
       // carry on from the last good copy if there is one.
       const aside = `${workspacePath}.damaged-${Date.now()}`;
       try {

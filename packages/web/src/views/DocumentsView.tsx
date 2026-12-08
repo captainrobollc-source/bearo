@@ -88,7 +88,7 @@ function DocumentCard({ doc, focused }: { doc: DocumentRecord; focused: boolean 
             <span>{bytes(doc.size)}</span>
             <span>·</span>
             <span>
-              {doc.source === 'telegram' ? 'via Telegram' : doc.source === 'dropzone' ? 'from dropzone' : doc.source === 'chat' ? 'from chat' : doc.source === 'draft' ? 'draft by Bearo' : 'uploaded'}{' '}
+              {doc.source === 'telegram' ? 'via Telegram' : doc.source === 'dropzone' ? 'from dropzone' : doc.source === 'chat' ? 'from chat' : doc.source === 'draft' ? 'draft by Clara' : 'uploaded'}{' '}
               {relativeTime(doc.createdAt)}
             </span>
           </div>
@@ -212,7 +212,7 @@ export function DocumentsView({ route }: { route: Route }) {
       <div className="mx-auto max-w-[900px] px-6 py-8">
         <ViewHeader
           title="Documents"
-          subtitle="Everything you drop is parsed, summarized into the right profile's memory, and ready for Bearo to use in forms and support chats."
+          subtitle="Everything you drop is parsed, summarized into the right profile's memory, and ready for Clara to use in forms and support chats."
         />
 
         <div

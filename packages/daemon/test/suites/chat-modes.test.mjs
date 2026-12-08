@@ -59,7 +59,7 @@ const ctxFor = (mode) => ({
   setBrowserSession() {},
 });
 const decide = async (tool, args, mode) => (await authorize(getTool(tool), args, ctxFor(mode))).kind;
-const newFile = path.join(os.homedir(), 'Desktop', `__bearo_mode_test_${Date.now()}.txt`);
+const newFile = path.join(os.homedir(), 'Desktop', `__clara_mode_test_${Date.now()}.txt`);
 
 const table = [
   // tool, args, { mode: expected decision }
@@ -93,7 +93,7 @@ register({ name: 'plugin_x__lookup', group: 'plugin:x', tier: 1, description: 'l
 ok((await decide('plugin_x__lookup', {}, 'readonly')) === 'auto' && (await decide('plugin_x__lookup', {}, 'ask')) === 'auto', 'a read-only plugin tool runs in every mode');
 
 // Custom Rules: used in normal and auto, ignored in Ask first.
-const rule = rules.create({ name: 'Desktop writes', tools: ['fs_write'], conditions: [{ field: 'path', op: 'contains', value: '__bearo_mode_test_' }], enabled: true });
+const rule = rules.create({ name: 'Desktop writes', tools: ['fs_write'], conditions: [{ field: 'path', op: 'contains', value: '__clara_mode_test_' }], enabled: true });
 ok((await decide('fs_write', { path: newFile, content: 'hi' }, 'normal')) === 'rule', 'a matching rule pre-approves in normal');
 ok((await decide('fs_write', { path: newFile, content: 'hi' }, 'auto')) === 'rule', 'a matching rule still wins in auto (so it is credited)');
 ok((await decide('fs_write', { path: newFile, content: 'hi' }, 'ask')) === 'approval', 'Ask first ignores Custom Rules');

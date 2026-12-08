@@ -3,7 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 const dist = process.argv[2];
 const imp = (p) => import(pathToFileURL(path.join(dist, p)).href);
-const EMAIL = 'bearo-test@example.invalid';
+const EMAIL = 'clara-test@example.invalid';
 const { keychainSet, keychainDelete } = await imp('core/vault.js');
 const { DriveAccount } = await imp('connectors/drive.js');
 const { connectors } = await imp('connectors/registry.js');
@@ -173,7 +173,7 @@ try {
   {
     const r = await tool('sheets_create').run({ title: 'Trip costs', sheets: [{ name: 'Costs', rows: [['What', 'Cost'], ['Hotel', '$420.00'], ['Total', '=SUM(B2:B2)']] }] }, ctx);
     const up = uploads.at(-1);
-    report(!r.isError && /multipart\/related/.test(up.contentType) && up.head.includes('"mimeType":"application/vnd.google-apps.spreadsheet"') && up.head.includes('"parents":["folder1"]') && up.zip, 'sheets_create uploads an xlsx converted into Bearo drafts', r.content);
+    report(!r.isError && /multipart\/related/.test(up.contentType) && up.head.includes('"mimeType":"application/vnd.google-apps.spreadsheet"') && up.head.includes('"parents":["folder1"]') && up.zip, 'sheets_create uploads an xlsx converted into Clara drafts', r.content);
   }
   // ── docs ──
   {

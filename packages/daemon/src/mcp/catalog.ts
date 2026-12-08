@@ -40,6 +40,8 @@ export interface CatalogDef {
   writeTools?: string[];
   /** Tools a custom rule may never pre-approve ("*" = every tool that asks). */
   alwaysAsk?: string[];
+  /** The profile it belongs in, by id or name ("business"), picked first in the dialog when there is one. */
+  profileHint?: string;
 }
 
 const BEARER = 'Bearer ';
@@ -95,7 +97,7 @@ export const CATALOG: CatalogDef[] = [
         secret: true,
         required: true,
         placeholder: 'ntn_…',
-        help: 'Create an internal integration, copy its secret, then share the pages Bearo may use with it (page → ⋯ → Connections). Give it only "Read content" for read-only access.',
+        help: 'Create an internal integration, copy its secret, then share the pages Clara may use with it (page → ⋯ → Connections). Give it only "Read content" for read-only access.',
         helpUrl: 'https://www.notion.so/profile/integrations',
       },
     ],
@@ -172,7 +174,7 @@ export const CATALOG: CatalogDef[] = [
     tagline: 'Lights, climate and devices you expose to Assist',
     category: 'home',
     docsUrl: 'https://www.home-assistant.io/integrations/mcp_server/',
-    risk: 'Controls real devices (locks, garage doors, heating). Expose only what Bearo should touch; every control asks you first and can’t be pre-approved.',
+    risk: 'Controls real devices (locks, garage doors, heating). Expose only what Clara should touch; every control asks you first and can’t be pre-approved.',
     fields: [
       {
         key: 'url',
@@ -302,6 +304,41 @@ export const CATALOG: CatalogDef[] = [
     ],
     alwaysAsk: ['attach_file_to_card', 'attach_image_to_card', 'download_attachment', 'perform_system_repair'],
   },
+  {
+    id: 'vapi',
+    name: 'Vapi',
+    tagline: 'Your AI voice receptionist: calls, transcripts and assistants',
+    category: 'business',
+    docsUrl: 'https://docs.vapi.ai/sdk/mcp-server',
+    risk: 'Can phone people in your assistant’s voice, change what it tells callers and re-route your business number: those always ask you first and can’t be pre-approved. Call transcripts hold your callers’ names and numbers, so keep it in your business profile.',
+    cost: 'Vapi bills per minute for calls Clara places and for test (simulation) runs.',
+    npx: ['-y', '@vapi-ai/mcp-server@0.4.0'],
+    fields: [
+      {
+        key: 'VAPI_TOKEN',
+        kind: 'env',
+        label: 'Private API key',
+        secret: true,
+        required: true,
+        help: 'In the Vapi dashboard, open API Keys and copy the Private key (not the Public one).',
+        helpUrl: 'https://docs.vapi.ai/security-and-privacy/api-keys',
+      },
+    ],
+    readTools: [
+      'ask_vapi_docs', 'search_skills', 'load_skill', 'get_api_schema', 'list_assistants', 'get_assistant', 'list_calls', 'get_call', 'list_phone_numbers',
+      'get_phone_number', 'list_tools', 'get_tool', 'list_simulation_personalities', 'list_simulation_scenarios', 'list_simulations', 'list_simulation_suites',
+      'list_simulation_runs', 'get_simulation_run', 'get_simulation_run_item', 'list_goals', 'list_goal_calls', 'get_goal_performance', 'get_call_goal_evaluation',
+      'list_call_health_issues', 'get_call_health_issue',
+    ],
+    writeTools: [
+      'create_call', 'create_assistant', 'update_assistant', 'create_phone_number', 'update_phone_number', 'create_tool', 'update_tool', 'create_simulation_personality',
+      'create_simulation_scenario', 'create_simulation', 'create_simulation_suite', 'run_simulations', 'save_goal', 'update_call_health_issue',
+    ],
+    // A call reaches a real person; the assistant, its tools and the number's routing are what every caller gets; a
+    // test run is billed.
+    alwaysAsk: ['create_call', 'update_assistant', 'create_phone_number', 'update_phone_number', 'create_tool', 'update_tool', 'run_simulations'],
+    profileHint: 'business',
+  },
 ];
 
 /** What the UI shows: no commands or tool lists, just what to fill in. */
@@ -327,6 +364,7 @@ export function catalogEntries(installed: McpServerInfo[]): McpCatalogEntry[] {
     risk: d.risk ?? null,
     cost: d.cost ?? null,
     docsUrl: d.docsUrl ?? null,
+    profileHint: d.profileHint ?? null,
     installed: installed.filter((s) => s.catalog === d.id).map((s) => s.name),
   }));
 }

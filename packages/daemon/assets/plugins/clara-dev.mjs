@@ -1,15 +1,16 @@
 #!/usr/bin/env node
-// bearo-dev.mjs: check and try Bearo plugins without Bearo running. Written by Bearo; changes are overwritten.
+// clara-dev.mjs: check and try Clara plugins without Clara running. Written by Clara; changes are overwritten.
 //
-//   node bearo-dev.mjs check <plugin-folder>
-//   node bearo-dev.mjs run <plugin-folder> <tool_name> ['{"json": "arguments"}']
-//   node bearo-dev.mjs test <plugin-folder> [test-name]
+//   node clara-dev.mjs check <plugin-folder>
+//   node clara-dev.mjs run <plugin-folder> <tool_name> ['{"json": "arguments"}']
+//   node clara-dev.mjs test <plugin-folder> [test-name]
 //
-// "run" uses the same limits as Bearo: the plugin can read only its own folder, can't write files or start programs.
-// Secrets come from environment variables named BEARO_SECRET_<KEY> (e.g. BEARO_SECRET_API_TOKEN).
-// bearo.storage works but isn't kept between runs here.
-// "test" asks the running Bearo to run the plugin's tests/*.json (simulated: nothing real is sent or changed). It needs
-// "Let coding agents run tests" turned on in Bearo → Plugins → Make one with AI.
+// "run" uses the same limits as Clara: the plugin can read only its own folder, can't write files or start programs.
+// Secrets come from environment variables named CLARA_SECRET_<KEY> (e.g. CLARA_SECRET_API_TOKEN; BEARO_SECRET_<KEY>,
+// from when Clara was called Bearo, works too).
+// clara.storage works but isn't kept between runs here.
+// "test" asks the running Clara to run the plugin's tests/*.json (simulated: nothing real is sent or changed). It needs
+// "Let coding agents run tests" turned on in Clara → Plugins → Make one with AI.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,13 +24,21 @@ const SCRIPT = fileURLToPath(import.meta.url);
 const HERE = path.dirname(SCRIPT);
 const [, , cmd, ...rest] = process.argv;
 
+// A plugin's manifest: clara-plugin.json, or bearo-plugin.json (its name when Clara was called Bearo).
+const manifestOf = (folder) => {
+  const now = path.join(folder, 'clara-plugin.json');
+  const old = path.join(folder, 'bearo-plugin.json');
+  return !fs.existsSync(now) && fs.existsSync(old) ? old : now;
+};
+const SECRET_ENV = /^(CLARA|BEARO)_SECRET_/;
+
 const red = (s) => (process.stdout.isTTY ? `\x1b[31m${s}\x1b[0m` : s);
 const green = (s) => (process.stdout.isTTY ? `\x1b[32m${s}\x1b[0m` : s);
 const yellow = (s) => (process.stdout.isTTY ? `\x1b[33m${s}\x1b[0m` : s);
 
 function usage(code = 1) {
   console.log(
-    'Usage:\n  node bearo-dev.mjs check <plugin-folder>\n  node bearo-dev.mjs run <plugin-folder> <tool_name> [\'{"json": "arguments"}\']\n  node bearo-dev.mjs test <plugin-folder> [test-name]',
+    'Usage:\n  node clara-dev.mjs check <plugin-folder>\n  node clara-dev.mjs run <plugin-folder> <tool_name> [\'{"json": "arguments"}\']\n  node clara-dev.mjs test <plugin-folder> [test-name]',
   );
   process.exit(code);
 }
@@ -38,7 +47,7 @@ function resolveFolder(arg) {
   if (!arg) usage();
   for (const base of [process.cwd(), HERE]) {
     const p = path.resolve(base, arg);
-    if (fs.existsSync(path.join(p, 'bearo-plugin.json'))) return p;
+    if (fs.existsSync(manifestOf(p))) return p;
   }
   const p = path.resolve(process.cwd(), arg);
   if (!fs.existsSync(p)) {
@@ -62,19 +71,19 @@ function findLinks(dir, rel = '') {
   return null;
 }
 
-/** Run the plugin's main file in a child process with Bearo's limits. */
+/** Run the plugin's main file in a child process with Clara's limits. */
 function sandboxed(folder, main, mode, fn = '', args = '{}') {
   const allow = (p, dir) => `--allow-fs-read=${path.resolve(p).replace(/\\/g, '/')}${dir ? '/' : ''}`;
   const env = {};
   for (const k of ['SYSTEMROOT', 'SystemRoot', 'TZ']) if (process.env[k]) env[k] = process.env[k];
-  for (const [k, v] of Object.entries(process.env)) if (k.startsWith('BEARO_SECRET_')) env[k] = v;
+  for (const [k, v] of Object.entries(process.env)) if (SECRET_ENV.test(k)) env[k] = v;
   const r = spawnSync(
     process.execPath,
     ['--permission', allow(folder, true), allow(SCRIPT, false), '--max-old-space-size=256', SCRIPT, '__child', mode, path.join(folder, main), fn, args],
     { cwd: folder, env, encoding: 'utf8', timeout: 900_000, maxBuffer: 64 * 1024 * 1024 },
   );
   const out = r.stdout ?? '';
-  const i = out.lastIndexOf('\n@@BEARO@@');
+  const i = out.lastIndexOf('\n@@CLARA@@');
   const logs = (i >= 0 ? out.slice(0, i) : out).trim();
   let result = null;
   if (i >= 0) {
@@ -90,12 +99,12 @@ function sandboxed(folder, main, mode, fn = '', args = '{}') {
 async function child(mode, mainPath, fn, argsJson) {
   const secrets = {};
   for (const k of Object.keys(process.env)) {
-    if (k.startsWith('BEARO_SECRET_')) {
-      secrets[k.slice(13)] = process.env[k];
+    if (SECRET_ENV.test(k)) {
+      secrets[k.replace(SECRET_ENV, '')] = process.env[k];
       delete process.env[k];
     }
   }
-  const done = (value) => process.stdout.write(`\n@@BEARO@@${JSON.stringify(value)}`);
+  const done = (value) => process.stdout.write(`\n@@CLARA@@${JSON.stringify(value)}`);
   let mod;
   try {
     const m = await import(pathToFileURL(mainPath).href);
@@ -113,7 +122,7 @@ async function child(mode, mainPath, fn, argsJson) {
     return done({ ok: false, error: `The arguments aren't valid JSON: ${e.message}` });
   }
   const store = new Map();
-  const bearo = {
+  const clara = {
     profile: { id: 'personal', name: 'Personal' },
     signal: new AbortController().signal,
     secret: async (key) => secrets[key] ?? null,
@@ -126,7 +135,7 @@ async function child(mode, mainPath, fn, argsJson) {
     },
   };
   try {
-    const r = await mod[fn](args, bearo);
+    const r = await mod[fn](args, clara);
     done({ ok: true, result: r === undefined || r === null ? { text: 'Done.' } : typeof r === 'string' ? { text: r } : r });
   } catch (e) {
     done({ ok: false, error: e?.message ?? String(e), stack: e?.stack ?? null });
@@ -144,23 +153,23 @@ function check(arg) {
   const good = (m) => console.log(green(`✓ ${m}`));
   console.log(`Checking ${folder}\n`);
 
-  const mPath = path.join(folder, 'bearo-plugin.json');
+  const mPath = manifestOf(folder);
   if (!fs.existsSync(mPath)) {
-    bad('No bearo-plugin.json in this folder.');
+    bad('No clara-plugin.json in this folder.');
     process.exit(1);
   }
   let raw;
   try {
     raw = JSON.parse(fs.readFileSync(mPath, 'utf8').replace(/^﻿/, ''));
   } catch (e) {
-    bad(`bearo-plugin.json isn't valid JSON: ${e.message}`);
+    bad(`clara-plugin.json isn't valid JSON: ${e.message}`);
     process.exit(1);
   }
   const res = checkManifest(raw, (rel) => fs.existsSync(path.join(folder, rel)));
   for (const e of res.errors) bad(e);
   for (const w of res.warnings) warn(w);
   const m = res.manifest;
-  if (m) good(`bearo-plugin.json: "${m.title}" with ${m.tools.length} tool${m.tools.length === 1 ? '' : 's'}`);
+  if (m) good(`clara-plugin.json: "${m.title}" with ${m.tools.length} tool${m.tools.length === 1 ? '' : 's'}`);
 
   const skillsDir = path.join(folder, 'skills');
   if (fs.existsSync(skillsDir)) {
@@ -178,7 +187,7 @@ function check(arg) {
 
   const testsDir = path.join(folder, 'tests');
   if (fs.existsSync(testsDir)) {
-    // Follows links, like Bearo: a file that is really somewhere else on disk doesn't count.
+    // Follows links, like Clara: a file that is really somewhere else on disk doesn't count.
     const inside = (rel) => {
       try {
         const root = fs.realpathSync(folder);
@@ -189,7 +198,7 @@ function check(arg) {
       }
     };
     const files = fs.readdirSync(testsDir).filter((x) => x.toLowerCase().endsWith('.json')).sort();
-    if (files.length > 50) bad(`tests/ has ${files.length} test files; Bearo runs at most 50.`);
+    if (files.length > 50) bad(`tests/ has ${files.length} test files; Clara runs at most 50.`);
     for (const f of files.slice(0, 50)) {
       let rawTest;
       try {
@@ -215,7 +224,7 @@ function check(arg) {
   }
 
   const link = findLinks(folder);
-  if (link) bad(`"${link}" is a link (shortcut). Bearo refuses plugins with links; copy the files in instead.`);
+  if (link) bad(`"${link}" is a link (shortcut). Clara refuses plugins with links; copy the files in instead.`);
 
   if (m?.main) {
     const r = sandboxed(folder, m.main, 'exports');
@@ -225,12 +234,12 @@ function check(arg) {
     else {
       const missing = m.tools.filter((t) => !r.result.exports.includes(t.name)).map((t) => t.name);
       if (missing.length) bad(`${m.main} doesn't export: ${missing.join(', ')}. Export one async function per tool, with the tool's exact name.`);
-      else good(`${m.main} loads with Bearo's limits and exports every tool`);
+      else good(`${m.main} loads with Clara's limits and exports every tool`);
       if (r.result.exports.includes('check')) good('has a check() for the Test button');
     }
   }
 
-  console.log(failed ? red('\nFix the problems above, then run the check again.') : green('\nAll good. Open Bearo → Plugins to review and turn it on.'));
+  console.log(failed ? red('\nFix the problems above, then run the check again.') : green('\nAll good. Open Clara → Plugins to review and turn it on.'));
   process.exit(failed ? 1 : 0);
 }
 
@@ -239,9 +248,9 @@ function run(arg, fn, args) {
   if (!fn) usage();
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(path.join(folder, 'bearo-plugin.json'), 'utf8').replace(/^﻿/, ''));
+    raw = JSON.parse(fs.readFileSync(manifestOf(folder), 'utf8').replace(/^﻿/, ''));
   } catch (e) {
-    console.log(red(`✗ Can't read bearo-plugin.json: ${e.message}`));
+    console.log(red(`✗ Can't read clara-plugin.json: ${e.message}`));
     process.exit(1);
   }
   const res = checkManifest(raw, (rel) => fs.existsSync(path.join(folder, rel)));
@@ -251,10 +260,10 @@ function run(arg, fn, args) {
   }
   const m = res.manifest;
   if (fn !== 'check' && !m.tools.some((t) => t.name === fn)) {
-    console.log(red(`✗ No tool "${fn}" in bearo-plugin.json. Tools: ${m.tools.map((t) => t.name).join(', ') || 'none'}.`));
+    console.log(red(`✗ No tool "${fn}" in clara-plugin.json. Tools: ${m.tools.map((t) => t.name).join(', ') || 'none'}.`));
     process.exit(1);
   }
-  for (const s of m.secrets) if (!s.optional && !process.env[`BEARO_SECRET_${s.key}`]) console.log(yellow(`! BEARO_SECRET_${s.key} isn't set, so bearo.secret('${s.key}') returns null.`));
+  for (const s of m.secrets) if (!s.optional && !process.env[`CLARA_SECRET_${s.key}`] && !process.env[`BEARO_SECRET_${s.key}`]) console.log(yellow(`! CLARA_SECRET_${s.key} isn't set, so clara.secret('${s.key}') returns null.`));
   const r = sandboxed(folder, m.main, 'run', fn, args || '{}');
   if (r.logs) console.log(r.logs);
   if (!r.result) {
@@ -272,7 +281,7 @@ function run(arg, fn, args) {
   if (out.data !== undefined) console.log(`\ndata: ${JSON.stringify(out.data, null, 2).slice(0, 4000)}`);
 }
 
-// ─── test: run tests/*.json in the running Bearo ────────────────────────────
+// ─── test: run tests/*.json in the running Clara ────────────────────────────
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const secs = (ms) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`);
@@ -285,25 +294,25 @@ async function test(arg, only) {
   const folder = resolveFolder(arg);
   let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(path.join(folder, 'bearo-plugin.json'), 'utf8').replace(/^\uFEFF/, ''));
+    manifest = JSON.parse(fs.readFileSync(manifestOf(folder), 'utf8').replace(/^\uFEFF/, ''));
   } catch (e) {
-    console.log(red(`✗ Can't read bearo-plugin.json: ${e.message}`));
+    console.log(red(`✗ Can't read clara-plugin.json: ${e.message}`));
     process.exit(1);
   }
   const name = manifest?.name;
   if (path.resolve(path.dirname(folder)) !== path.resolve(HERE)) {
-    console.log(red(`✗ Bearo only runs tests for plugins in its plugins folder (${HERE}). Move the plugin folder there first.`));
+    console.log(red(`✗ Clara only runs tests for plugins in its plugins folder (${HERE}). Move the plugin folder there first.`));
     process.exit(1);
   }
-  const devFile = path.join(HERE, '.bearo-dev.json');
+  const devFile = path.join(HERE, '.clara-dev.json');
   let dev;
   try {
     dev = JSON.parse(fs.readFileSync(devFile, 'utf8'));
   } catch {
     console.log(
-      red('✗ Bearo isn\'t letting coding agents run tests yet.') +
-        '\n  Ask the user to open Bearo → Plugins → "Make one with AI" and turn on "Let coding agents run tests".' +
-        '\n  Or they can run the tests themselves: Bearo → Plugins → the plugin\'s Tests button.',
+      red('✗ Clara isn\'t letting coding agents run tests yet.') +
+        '\n  Ask the user to open Clara → Plugins → "Make one with AI" and turn on "Let coding agents run tests".' +
+        '\n  Or they can run the tests themselves: Clara → Plugins → the plugin\'s Tests button.',
     );
     process.exit(2);
   }
@@ -312,23 +321,23 @@ async function test(arg, only) {
     try {
       res = await fetch(`${dev.url}/dev/plugins/${encodeURIComponent(name)}${p}`, {
         method,
-        headers: { 'x-bearo-dev-key': dev.key, ...(body ? { 'content-type': 'application/json' } : {}) },
+        headers: { 'x-clara-dev-key': dev.key, ...(body ? { 'content-type': 'application/json' } : {}) },
         body: body ? JSON.stringify(body) : undefined,
       });
     } catch (e) {
-      console.log(red(`✗ Couldn't reach Bearo at ${dev.url}. Is it running? (${e.cause?.code ?? e.message})`));
+      console.log(red(`✗ Couldn't reach Clara at ${dev.url}. Is it running? (${e.cause?.code ?? e.message})`));
       process.exit(2);
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      console.log(red(`✗ ${data.error ?? `Bearo answered ${res.status}`}`));
+      console.log(red(`✗ ${data.error ?? `Clara answered ${res.status}`}`));
       process.exit(res.status === 401 ? 2 : 1);
     }
     return data;
   };
 
   const { run } = await call('POST', '/tests/run', only ? { test: only } : {});
-  console.log(`Running ${only ? `"${only}"` : 'the tests'} for ${name} in Bearo (simulated: nothing real is sent or changed)…\n`);
+  console.log(`Running ${only ? `"${only}"` : 'the tests'} for ${name} in Clara (simulated: nothing real is sent or changed)…\n`);
   const shown = new Set();
   let last = run;
   for (;;) {
@@ -367,7 +376,7 @@ function printResult(r, plugin) {
     if (c.detail) console.log(`      ${clip(c.detail, 400)}`);
   }
   if (r.steps.length) {
-    console.log('    What Bearo did:');
+    console.log('    What Clara did:');
     r.steps.forEach((s, i) => {
       const args = Object.keys(s.args).length ? ` ${clip(JSON.stringify(s.args), 160)}` : '';
       const tags = [s.approval ? `approval: ${s.approval}` : null, s.error ? 'error' : null, !s.simulated && s.tool.startsWith('plugin_') ? 'ran your code' : null]

@@ -1,5 +1,5 @@
 /**
- * Bearo daemon entrypoint: boots storage, connectors, the agent runner, heartbeat,
+ * Clara daemon entrypoint: boots storage, connectors, the agent runner, heartbeat,
  * Telegram bridge, MCP servers, the dropzone watcher and the local HTTP/WS server.
  */
 import http from 'node:http';
@@ -39,6 +39,10 @@ import { startDropzone } from './docs/ingest.js';
 import { startMcp, stopMcp } from './mcp/client.js';
 import { plugins } from './plugins/registry.js';
 import { initPluginTests } from './plugins/testing.js';
+import { moveOldFolders } from './docs/drafts.js';
+import { renameOldFreshStarts } from './store/chats.js';
+import { startUpdates } from './core/updates.js';
+import { startReports } from './core/reports.js';
 import { backfillEmbeddings } from './store/memory.js';
 import { closeOrphanActivities } from './store/messages.js';
 import { rules } from './store/misc.js';
@@ -117,8 +121,16 @@ function registerStatusConnectors(vault: ConnectorStatus) {
 }
 
 async function main() {
-  log.info(`Bearo ${VERSION} starting (pid ${process.pid})`);
+  log.info(`Clara ${VERSION} starting (pid ${process.pid})`);
+  // Clara used to be called Bearo: its Documents folders and saved fresh-start lines take the new name.
+  moveOldFolders();
+  const fresh = renameOldFreshStarts();
+  if (fresh) log.info(`renamed ${fresh} fresh-start line(s) from before Clara's rename`);
   await loadCredentials();
+  // An install that already had a model before first-run setup existed doesn't need it. Decided before the server
+  // listens, so a page that reconnects after an update never sees setup. One where setup was shown and isn't
+  // finished (a key saved, then a restart) carries on with it.
+  if (!kvGet<boolean>('setup.done', false) && !kvGet<boolean>('setup.started', false) && llm.configured()) kvSet('setup.done', true);
   // Learn whether the local model server is Ollama, and what its model can do (images?), before the first chat.
   void warmOllama(env.localBaseUrl, () => [localModelInUse()]).then(() => hub.send({ type: 'providers', providers: llm.info() }));
   await preloadProfileSecrets(config.profiles.map((p) => p.id));
@@ -128,7 +140,7 @@ async function main() {
   for (const msg of [workspaceRecovered, dbRecovered]) {
     if (!msg) continue;
     log.error(msg);
-    hub.notice({ level: 'warning', title: 'Bearo recovered from a damaged file', body: msg });
+    hub.notice({ level: 'warning', title: 'Clara recovered from a damaged file', body: msg });
   }
 
   closeOrphanActivities();
@@ -176,12 +188,12 @@ async function main() {
   // HTTP + WebSocket (loopback only).
   sessionToken();
   const host = ['127.0.0.1', 'localhost', '::1'].includes(env.host) ? env.host : '127.0.0.1';
-  if (host !== env.host) log.warn(`DOT_HOST=${env.host} ignored — Bearo only listens on loopback`);
+  if (host !== env.host) log.warn(`DOT_HOST=${env.host} ignored — Clara only listens on loopback`);
   const server = http.createServer(createApp());
   const sockets = attachWebSocket(server);
   await new Promise<void>((resolve, reject) => {
     server.once('error', (e: NodeJS.ErrnoException) => {
-      if (e.code === 'EADDRINUSE') reject(new Error(`Port ${env.port} is already in use — is Bearo already running? (set DOT_PORT to change it)`));
+      if (e.code === 'EADDRINUSE') reject(new Error(`Port ${env.port} is already in use — is Clara already running? (set DOT_PORT to change it)`));
       else reject(e);
     });
     server.listen(env.port, host, () => resolve());
@@ -196,6 +208,8 @@ async function main() {
   heartbeat.start();
   trackers.start();
   telegram.start();
+  startUpdates();
+  await startReports().catch((e) => log.warn('error reports failed to start', e));
   startDropzone();
   void startMcp().catch((e) => log.warn('MCP start failed', e));
   void connectors.checkAll();

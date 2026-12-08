@@ -22,7 +22,7 @@ import { ownBlock } from '../tools/accounts.js';
 const log = logger('plugins');
 
 /**
- * Plugin tests: run a plugin's skills through Bearo's real agent (same model, prompt and skills) with nothing real
+ * Plugin tests: run a plugin's skills through Clara's real agent (same model, prompt and skills) with nothing real
  * at stake.
  *  - The browser is a throwaway headless Chrome whose every request is answered from the test's own pages.
  *    Nothing reaches the network, and it shares no cookies or logins with the user's Chrome.
@@ -453,7 +453,7 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
     return tool.startsWith(prefix) ? tool.slice(prefix.length) : tool;
   };
 
-  // The tools the model is offered: Bearo's own (foreground ones) plus this plugin's, whatever their state.
+  // The tools the model is offered: Clara's own (foreground ones) plus this plugin's, whatever their state.
   const offered = new Map<string, ToolDef | { name: string; tier: 1 | 3; pluginTool: true }>();
   const toolSpecs: ToolSpec[] = [];
   for (const t of allTools()) {
@@ -530,7 +530,7 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
   const messages: LlmMessage[] = [{ role: 'user', content: test.request }];
   const usage = { input: 0, output: 0 };
   const stubCalls = new Map<string, number>();
-  /** Logins approved for a site in this test ("login|host"), as Bearo remembers them for the rest of a task. */
+  /** Logins approved for a site in this test ("login|host"), as Clara remembers them for the rest of a task. */
   const loginGrants = new Set<string>();
   let model: string | null = null;
   let reply = '';
@@ -540,7 +540,7 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
   /** What the cells the test checks showed at the end (read before the tab closes). */
   const cellsSeen: Array<{ c: PluginTest['expect']['cells'][number]; shows: string | null; problem: string | null }> = [];
   let finalUrl: string | null = null;
-  /** Where the tab was last seen, so closing it at the end doesn't hide where Bearo got to. */
+  /** Where the tab was last seen, so closing it at the end doesn't hide where Clara got to. */
   let lastUrl: string | null = null;
   const noteUrl = () => {
     const s = task.browserSessionId ? browser.get(task.browserSessionId) : undefined;
@@ -743,7 +743,7 @@ async function runOne(pluginName: string, folder: string, test: PluginTest, sign
         messages.push({ role: 'tool', toolCallId: c.id, name: c.name, content: out.content, isError: out.isError });
       }
     }
-    if (!finished) runError = `Bearo didn't finish within ${test.maxSteps} steps (raise "maxSteps" up to 40 if the task really needs more).`;
+    if (!finished) runError = `Clara didn't finish within ${test.maxSteps} steps (raise "maxSteps" up to 40 if the task really needs more).`;
   } catch (e) {
     runError = signal.aborted ? (signal.reason instanceof Error ? signal.reason.message : 'Stopped') : errMsg(e);
   } finally {
@@ -925,7 +925,7 @@ function lastRun(plugin: string): PluginTestRun | null {
       return null;
     }
   }
-  // Saved mid-run and then Bearo stopped (or the run crashed): it isn't running any more.
+  // Saved mid-run and then Clara stopped (or the run crashed): it isn't running any more.
   if (run.running && active?.plugin !== plugin) run = { ...run, running: false, current: null, finishedAt: run.finishedAt ?? run.startedAt };
   return { ...run, planned: run.planned ?? run.results.map((r) => r.test) };
 }
@@ -956,7 +956,7 @@ export function startTests(plugin: string, only?: string | null): PluginTestRun 
   if (!chosen.length) throw Object.assign(new Error('This plugin has no tests yet. Add JSON files to its tests folder (see README.md).'), { status: 400 });
   // Tests with "steps" run without the AI; the others need it.
   if (chosen.some((t) => !tests.get(t.name)?.steps.length) && !llm.configured())
-    throw Object.assign(new Error('Tests that ask Bearo something run on your AI provider. Add an API key in Settings first (tests with "steps" run without one).'), { status: 400 });
+    throw Object.assign(new Error('Tests that ask Clara something run on your AI provider. Add an API key in Settings first (tests with "steps" run without one).'), { status: 400 });
 
   const ac = new AbortController();
   const run: PluginTestRun = { plugin, running: true, current: null, planned: chosen.map((t) => t.name), results: [], startedAt: now(), finishedAt: null };
@@ -1019,12 +1019,12 @@ export function stopTests(plugin: string) {
 
 // ─── "Coding agents can run tests" ──────────────────────────────────────────
 
-const DEV_FILE = '.bearo-dev.json';
+const DEV_FILE = '.clara-dev.json';
 
 function writeDevFile(key: string) {
   const file = path.join(plugins.dir(), DEV_FILE);
   const body = {
-    note: 'Lets bearo-dev.mjs start plugin test runs in Bearo. Turn it off on the Plugins page to remove this file. Keep it private.',
+    note: 'Lets clara-dev.mjs start plugin test runs in Clara. Turn it off on the Plugins page to remove this file. Keep it private.',
     url: `http://${env.host === '::1' ? '[::1]' : env.host === 'localhost' ? 'localhost' : '127.0.0.1'}:${env.port}`,
     key,
   };
@@ -1054,13 +1054,15 @@ export function devKeyMatches(candidate: unknown): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-/** At startup: keep .bearo-dev.json in step with the switch (the port may have changed). */
+/** At startup: keep .clara-dev.json in step with the switch (the port may have changed). */
 export function initPluginTests() {
   try {
     const key = kvGet<string | null>('plugins.devKey', null);
     if (kvGet<boolean>('plugins.devTests', false) && key) writeDevFile(key);
     else fs.rmSync(path.join(plugins.dir(), DEV_FILE), { force: true });
+    // The key file from when Clara was called Bearo (clara-dev.mjs reads .clara-dev.json).
+    fs.rmSync(path.join(plugins.dir(), '.bearo-dev.json'), { force: true });
   } catch (e) {
-    log.warn('could not update .bearo-dev.json', errMsg(e));
+    log.warn('could not update .clara-dev.json', errMsg(e));
   }
 }

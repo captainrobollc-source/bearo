@@ -10,7 +10,7 @@ const GROUPS: Array<{ id: CredentialStatus['group']; title: string; blurb: React
   {
     id: 'llm',
     title: 'Language models',
-    blurb: 'Add at least one. Bearo uses Anthropic → OpenAI → Gemini → local, falling back down the list. Keys are stored in your OS keychain, never in the database, and never shown to the model.',
+    blurb: 'Add at least one. Clara uses Anthropic → OpenAI → Gemini → local, falling back down the list. Keys are stored in your OS keychain, never in the database, and never shown to the model.',
   },
   {
     id: 'google',
@@ -25,12 +25,12 @@ const GROUPS: Array<{ id: CredentialStatus['group']; title: string; blurb: React
   {
     id: 'telegram',
     title: 'Telegram',
-    blurb: 'Chat with Bearo and approve actions from your phone. The bot answers only your chat ID.',
+    blurb: 'Chat with Clara and approve actions from your phone. The bot answers only your chat ID.',
   },
   {
     id: 'ebay',
     title: 'eBay',
-    blurb: 'Lets Bearo search eBay listings and prices through eBay’s official API (read-only). Use the Production keyset; Connections → eBay walks you through it.',
+    blurb: 'Lets Clara search eBay listings and prices through eBay’s official API (read-only). Use the Production keyset; Connections → eBay walks you through it.',
   },
 ];
 
@@ -117,7 +117,7 @@ export function CredentialRow({ c }: { c: CredentialStatus }) {
   };
 
   const remove = async () => {
-    if (!window.confirm(`Remove the ${c.label.toLowerCase()} saved in Bearo?`)) return;
+    if (!window.confirm(`Remove the ${c.label.toLowerCase()} saved in Clara?`)) return;
     setBusy('remove');
     try {
       apply(await api<CredentialSaveResult>(`/api/credentials/${c.key}`, { method: 'DELETE' }));

@@ -8,6 +8,8 @@ import { webSpeechAvailable } from '../lib/voice';
 import { localNotice, store, useDot } from '../store';
 import { Button, IconButton, Input, Segmented, Select, Skeleton, Toggle, ViewHeader } from '../components/ui';
 import { CredentialsSettings } from '../components/Credentials';
+import { ReportsRows, UpdatesRows } from '../components/Team';
+import { InviteRow } from '../components/Invite';
 
 async function saveSettings(partial: Partial<Settings>) {
   const prev = useDot.getState().settings;
@@ -301,7 +303,7 @@ export function SettingsView() {
           </Row>
           <Row
             label="Sign in by hand"
-            hint="For sites that won’t sign in inside Bearo’s browser (Google: “This browser or app may not be secure”). Opens the profile’s browser as a normal Chrome window Bearo doesn’t control. Sign in, close the window, and Bearo keeps the sign-in."
+            hint="For sites that won’t sign in inside Clara’s browser (Google: “This browser or app may not be secure”). Opens the profile’s browser as a normal Chrome window Clara doesn’t control. Sign in, close the window, and Clara keeps the sign-in."
           >
             <div className="flex flex-wrap justify-end gap-2">
               {profiles.map((p) => {
@@ -458,6 +460,18 @@ export function SettingsView() {
               Run now
             </Button>
           </Row>
+        </Group>
+
+        <Group title="Your partner">
+          <InviteRow />
+        </Group>
+
+        <Group title="Updates">
+          <UpdatesRows />
+        </Group>
+
+        <Group title="Error reports">
+          <ReportsRows />
         </Group>
 
         <Group title="About">

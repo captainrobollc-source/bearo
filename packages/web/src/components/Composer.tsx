@@ -496,8 +496,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 }
               }}
               rows={1}
-              placeholder={voice === 'listening' ? 'Listening…' : 'Message Bearo'}
-              aria-label="Message Bearo"
+              placeholder={voice === 'listening' ? 'Listening…' : 'Message Clara'}
+              aria-label="Message Clara"
               className="block max-h-[220px] w-full resize-none bg-transparent px-5 pt-3.5 pb-1 text-[15.5px] leading-[1.6] text-fg outline-none placeholder:text-muted/80"
             />
 

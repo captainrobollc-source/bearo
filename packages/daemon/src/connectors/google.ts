@@ -13,7 +13,7 @@ export const GOOGLE_SCOPES = [
   'email',
 ];
 
-/** Asked for only by a Google Drive connection's own sign-in: read any file, write only files Bearo creates. */
+/** Asked for only by a Google Drive connection's own sign-in: read any file, write only files Clara creates. */
 export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.readonly', 'https://www.googleapis.com/auth/drive.file'];
 
 /** Also asked for by the Drive sign-in: changing existing Sheets and Docs (each change still needs the user's approval). */
@@ -60,7 +60,7 @@ export function buildConsentUrl(accountId: string, nonce: string): string {
     scope: scopesFor(acct.type).join(' '),
     access_type: 'offline',
     prompt: 'consent',
-    // Keep what this address already granted Bearo (Gmail/Calendar or Drive) in the new token.
+    // Keep what this address already granted Clara (Gmail/Calendar or Drive) in the new token.
     include_granted_scopes: 'true',
     state,
     code_challenge: challenge,
@@ -81,7 +81,7 @@ function scopesFor(type: string): string[] {
 
 /**
  * Is the stored sign-in for this address missing a permission this connection needs? (A Drive-only sign-in doesn't
- * cover Gmail.) A token saved before Bearo recorded scopes says nothing, and counts as fine.
+ * cover Gmail.) A token saved before Clara recorded scopes says nothing, and counts as fine.
  */
 export async function missingScope(email: string, needed: string): Promise<boolean> {
   const scopes = await grantedScopes(email);
@@ -125,7 +125,7 @@ export async function handleCallback(code: string, state: string): Promise<{ ema
   }
   if (!j.refresh_token) {
     const prev = await loadToken(email);
-    if (!prev) throw new Error('Google did not return a refresh token. Remove Bearo from your Google account permissions and reconnect.');
+    if (!prev) throw new Error('Google did not return a refresh token. Remove Clara from your Google account permissions and reconnect.');
     j.refresh_token = prev.refresh_token;
   }
   const tok: StoredToken = {
@@ -226,7 +226,7 @@ export function friendlyGoogleError(status: number, body: string): string {
     const [lib, which] = hit ?? ['gmail.googleapis.com', 'API'];
     return `Turn on the ${which} in your Google Cloud project (console.cloud.google.com/apis/library/${lib}), wait a minute, then check again.`;
   }
-  if (status === 403 && /insufficient|scope/i.test(body)) return 'Google didn’t grant that permission — sign in with Google again from Connections and allow everything Bearo asks for.';
+  if (status === 403 && /insufficient|scope/i.test(body)) return 'Google didn’t grant that permission — sign in with Google again from Connections and allow everything Clara asks for.';
   if (status === 404) return 'Google couldn’t find that item (it may be deleted, or not shared with this account).';
   return `Google API ${status}: ${body.slice(0, 300)}`;
 }

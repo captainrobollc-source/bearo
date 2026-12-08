@@ -145,7 +145,7 @@ function GoogleSetup() {
 
   return (
     <div className="rounded-xl border border-line bg-elevated/40 p-4">
-      <div className="text-[14px] font-medium">One-time setup: give Bearo its own Google key</div>
+      <div className="text-[14px] font-medium">One-time setup: give Clara its own Google key</div>
       <p className="mt-1 text-[12.5px] leading-snug text-muted">
         Google makes every app that reads Gmail use its own key. It takes about five minutes, once — after that, adding Google accounts is one click.
       </p>
@@ -228,7 +228,7 @@ function MicrosoftSetup() {
 
   return (
     <div className="rounded-xl border border-line bg-elevated/40 p-4">
-      <div className="text-[14px] font-medium">One-time setup: register Bearo with Microsoft</div>
+      <div className="text-[14px] font-medium">One-time setup: register Clara with Microsoft</div>
       <p className="mt-1 text-[12.5px] leading-snug text-muted">
         Microsoft asks each app that reads Outlook to have its own registration. It takes about five minutes, once — after that, adding Outlook accounts is one click.
       </p>
@@ -385,7 +385,7 @@ export function EbaySetup({ onClose }: { onClose: () => void }) {
           <li>
             Give the app any name and create a <b>Production</b> keyset (not Sandbox).
           </li>
-          <li>If eBay asks about marketplace account deletion notifications, choose the exemption: Bearo doesn’t store anyone’s eBay data.</li>
+          <li>If eBay asks about marketplace account deletion notifications, choose the exemption: Clara doesn’t store anyone’s eBay data.</li>
           <li>
             Paste the Production <b>App ID (Client ID)</b> and <b>Cert ID (Client Secret)</b> below.
           </li>
@@ -414,7 +414,7 @@ export function EbaySetup({ onClose }: { onClose: () => void }) {
         />
       </div>
       <p className="text-[12.5px] leading-snug text-muted">
-        With these keys Bearo can only search eBay and read listings. It can’t buy, bid or message sellers. Keys stay in your computer’s keychain.
+        With these keys Clara can only search eBay and read listings. It can’t buy, bid or message sellers. Keys stay in your computer’s keychain.
       </p>
       {err && <ErrorNote message={err} />}
 
@@ -440,17 +440,29 @@ export function EbaySetup({ onClose }: { onClose: () => void }) {
 
 type Phase = 'form' | 'saving' | 'google' | 'done';
 
-function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
+/** What to fill in when a connection is started from a suggestion (an invite's list of accounts). */
+export interface ConnectStart {
+  email?: string | null;
+  profileId?: string | null;
+  services?: Service[];
+}
+
+function ConnectFlow({ p, onClose, start }: { p: Provider; onClose: () => void; start?: ConnectStart }) {
   const profiles = useDot((s) => s.profiles);
   const accounts = useDot((s) => s.workspace.accounts);
   const googleReady = useDot((s) => ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'].every((k) => s.credentials.find((c) => c.key === k)?.set));
   const msReady = useDot((s) => !!s.credentials.find((c) => c.key === 'MS_CLIENT_ID')?.set);
   const oauth = p.id === 'google' || p.id === 'microsoft';
-  const [profileId, setProfileId] = useState(() => profiles.find((x) => x.isDefault)?.id ?? profiles[0]?.id ?? '');
-  const [email, setEmail] = useState('');
+  const [profileId, setProfileId] = useState(
+    () => (start?.profileId && profiles.some((x) => x.id === start.profileId) ? start.profileId : null) ?? profiles.find((x) => x.isDefault)?.id ?? profiles[0]?.id ?? '',
+  );
+  const [email, setEmail] = useState(start?.email ?? '');
   const [mailAddress, setMailAddress] = useState('');
   const [secret, setSecret] = useState('');
-  const [services, setServices] = useState<Service[]>(p.services);
+  const [services, setServices] = useState<Service[]>(() => {
+    const wanted = (start?.services ?? []).filter((s) => p.services.includes(s));
+    return wanted.length ? wanted : p.services;
+  });
   const [imap, setImap] = useState<ServerEndpoint>(p.imap ?? { host: '', port: 993, secure: true });
   const [smtp, setSmtp] = useState<ServerEndpoint>(p.smtp ?? { host: '', port: 587, secure: false });
   const [hostsTouched, setHostsTouched] = useState(false);
@@ -612,12 +624,12 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
             </Check2>
           </div>
           <p className="text-[12.5px] leading-snug text-muted">
-            You’ll approve access on Google’s own page. Bearo never sees your Google password, and sending mail always asks you first.
-            {services.includes('drive') && ' Drive: Bearo can read your files, and only ever creates new ones in its own “Bearo drafts” folder.'}
+            You’ll approve access on Google’s own page. Clara never sees your Google password, and sending mail always asks you first.
+            {services.includes('drive') && ' Drive: Clara can read your files, and only ever creates new ones in its own “Clara drafts” folder.'}
           </p>
           {googleReady && services.includes('drive') && !alreadyConnected.includes('gdrive') && (
             <p className="text-[12.5px] leading-snug text-muted">
-              Set up your Google key before Drive existed in Bearo? Turn on the {ext('https://console.cloud.google.com/apis/library/drive.googleapis.com', 'Google Drive API')} in the same
+              Set up your Google key before Drive existed in Clara? Turn on the {ext('https://console.cloud.google.com/apis/library/drive.googleapis.com', 'Google Drive API')} in the same
               Cloud project first.
             </p>
           )}
@@ -639,7 +651,7 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
             </Check2>
           </div>
           <p className="text-[12.5px] leading-snug text-muted">
-            You’ll approve access on Microsoft’s own page. Bearo never sees your Microsoft password, and sending mail or changing your calendar always asks you first.
+            You’ll approve access on Microsoft’s own page. Clara never sees your Microsoft password, and sending mail or changing your calendar always asks you first.
           </p>
         </>
       )}
@@ -671,7 +683,7 @@ function ConnectFlow({ p, onClose }: { p: Provider; onClose: () => void }) {
             <Input type="email" autoFocus placeholder={p.id === 'icloud' ? 'you@icloud.com' : 'you@example.com'} value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" />
           </Field>
           {icloudNeedsMailAddress && (
-            <Field label="iCloud Mail address" hint="Your Apple ID isn’t an iCloud address, so tell Bearo which inbox to use.">
+            <Field label="iCloud Mail address" hint="Your Apple ID isn’t an iCloud address, so tell Clara which inbox to use.">
               <Input type="email" placeholder="you@icloud.com" value={mailAddress} onChange={(e) => setMailAddress(e.target.value)} />
             </Field>
           )}
@@ -755,7 +767,7 @@ function Done({ results, onClose }: { results: AccountSaveResult[]; onClose: () 
         </motion.span>
         <div className="mt-3 text-[16px] font-semibold">{broken ? 'Saved, but it isn’t working yet' : 'You’re connected'}</div>
         <p className="mt-1 text-[13px] text-muted">
-          {broken ? 'Open it from Your connections to fix the details.' : 'Bearo will start reading these on its next check-in.'}
+          {broken ? 'Open it from Your connections to fix the details.' : 'Clara will start reading these on its next check-in.'}
         </p>
       </div>
       <div className="mt-4 rounded-xl border border-line">
@@ -782,7 +794,7 @@ function Done({ results, onClose }: { results: AccountSaveResult[]; onClose: () 
   );
 }
 
-export function ConnectModal({ provider, onClose }: { provider: ProviderId | null; onClose: () => void }) {
+export function ConnectModal({ provider, onClose, start }: { provider: ProviderId | null; onClose: () => void; start?: ConnectStart }) {
   const p = provider ? providerById(provider) : null;
   return (
     <Modal open={!!p} onClose={onClose} title={p ? `Connect ${p.name}` : ''} width={540}>
@@ -794,7 +806,7 @@ export function ConnectModal({ provider, onClose }: { provider: ProviderId | nul
               {p.tagline} · about {p.minutes} minute{p.minutes === 1 ? '' : 's'}
             </div>
           </div>
-          {p.id === 'ebay' ? <EbaySetup onClose={onClose} /> : <ConnectFlow key={p.id} p={p} onClose={onClose} />}
+          {p.id === 'ebay' ? <EbaySetup onClose={onClose} /> : <ConnectFlow key={`${p.id}:${start?.email ?? ''}`} p={p} onClose={onClose} start={start} />}
         </>
       )}
     </Modal>
@@ -830,7 +842,7 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
     setError(null);
     const body: Partial<AccountInput> & { force?: boolean } = { label: label || null, profileId, enabled, force };
     if (isGoogle || isMicrosoft || a.type === 'imap' || a.type === 'caldav') body.email = email || null;
-    if (a.type === 'outlookcal') body.calendars = calendars.split(',').map((s) => s.trim()).filter(Boolean);
+    if (a.type === 'outlookcal' || a.type === 'gcal') body.calendars = calendars.split(',').map((s) => s.trim()).filter(Boolean);
     if (a.type === 'imap') Object.assign(body, { username: username || null, imap, smtp });
     if (a.type === 'caldav') Object.assign(body, { username, serverUrl, calendars: calendars.split(',').map((s) => s.trim()).filter(Boolean) });
     if (a.type === 'canvas') body.baseUrl = baseUrl;
@@ -850,9 +862,9 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
   const remove = async () => {
     const what = a.email ?? a.baseUrl ?? a.label ?? a.id;
     const extra = isGoogle
-      ? ' Bearo will also sign out of this Google account if nothing else uses it.'
+      ? ' Clara will also sign out of this Google account if nothing else uses it.'
       : isMicrosoft
-        ? ' Bearo will also forget this Microsoft sign-in if nothing else uses it.'
+        ? ' Clara will also forget this Microsoft sign-in if nothing else uses it.'
         : ' Its saved password is deleted too.';
     if (!window.confirm(`Remove ${TYPE_LABEL[a.type]} (${what})?${extra}`)) return;
     setBusy('remove');
@@ -880,7 +892,7 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
         </div>
         <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
       </div>
-      <Field label="Name" hint="Optional — shown in Bearo instead of the address.">
+      <Field label="Name" hint="Optional — shown in Clara instead of the address.">
         <Input value={label} placeholder={a.email ?? a.baseUrl ?? ''} onChange={(e) => setLabel(e.target.value)} />
       </Field>
       <ProfileSelect value={profileId} onChange={setProfileId} />
@@ -898,6 +910,14 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
       {a.type === 'outlookcal' && (
         <Field label="Only these calendars" hint="Comma-separated names. Leave blank for your main calendar.">
           <Input value={calendars} placeholder="Calendar, Work" onChange={(e) => setCalendars(e.target.value)} />
+        </Field>
+      )}
+      {a.type === 'gcal' && (
+        <Field
+          label="Calendars"
+          hint="Leave blank for your main calendar. To add one shared with you (like a business calendar), list primary and its Calendar ID (Google Calendar → the calendar’s settings → Integrate calendar), separated by commas."
+        >
+          <Input value={calendars} placeholder="primary, abc123@group.calendar.google.com" onChange={(e) => setCalendars(e.target.value)} />
         </Field>
       )}
       {a.type === 'imap' && (
@@ -939,7 +959,7 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
       )}
       {isMail && (
         <>
-          <Field label="Signature" hint="Added to emails Bearo drafts from this account.">
+          <Field label="Signature" hint="Added to emails Clara drafts from this account.">
             <Textarea rows={2} value={signature} onChange={(e) => setSignature(e.target.value)} />
           </Field>
           <Field label="Tone">

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import type {
+import type { InviteRequest,
   AccountInput,
   McpCatalogInstall,
   McpServerInput,
@@ -24,8 +24,12 @@ import type {
   ToolActivity,
 } from '@dot/shared';
 import { config, getProfile, paths } from '../core/config.js';
-import { clearCredential, listCredentials, saveCredential, telegramRecentChats, testCredential } from '../core/credentials.js';
-import { ftsQuery } from '../core/db.js';
+import { checkTelegramLink, clearCredential, listCredentials, saveCredential, startTelegramLink, telegramRecentChats, testCredential } from '../core/credentials.js';
+import { ftsQuery, kvGet, kvSet } from '../core/db.js';
+import { autoUpdates, checkForUpdates, installUpdate, setAutoUpdates, updateStatus } from '../core/updates.js';
+import { reportsStatus, saveReports, sendReportNow } from '../core/reports.js';
+import { exportShare, importShare, previewShare } from './share.js';
+import { applyInvite, deleteInviteFile, findInvite, inviteOptions, inviteSuggestions, makeInvite, previewInvite } from './invite.js';
 import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { getSettings, updateSettings } from '../core/settings.js';
@@ -132,7 +136,15 @@ export function bootstrap(): Bootstrap {
     workspace: workspace(),
     trackers: trackersSnapshot(),
     telegram: telegram.info(),
+    setupDone: setupShown(),
   };
+}
+
+/** Whether setup is finished; if not, the page shows it, and a restart before it's finished doesn't skip the rest. */
+function setupShown(): boolean {
+  const done = kvGet<boolean>('setup.done', false);
+  if (!done && !kvGet<boolean>('setup.started', false)) kvSet('setup.started', true);
+  return done;
 }
 
 function str(v: unknown, field: string, opts: { optional?: boolean; max?: number } = {}): string {
@@ -190,7 +202,7 @@ function memoryInput(b: Partial<MemoryNoteInput>, partial: boolean): Partial<Mem
 
 /** Serve stored files without letting active content run in the Control Center's origin. */
 
-const SIGNIN_CANCELLED = 'Sign-in was cancelled or not allowed, so nothing changed. To try again, open Connections in Bearo and reconnect the account.';
+const SIGNIN_CANCELLED = 'Sign-in was cancelled or not allowed, so nothing changed. To try again, open Connections in Clara and reconnect the account.';
 
 function htmlPage(title: string, body: string) {
   const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -210,7 +222,7 @@ export function createApp() {
   // Every request: loopback Host only (DNS-rebinding guard) + hardening headers.
   app.use((req, res, next) => {
     if (!isLoopbackHost(req.headers.host)) {
-      res.status(421).type('text/plain').send('Bearo only answers on localhost.');
+      res.status(421).type('text/plain').send('Clara only answers on localhost.');
       return;
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -238,7 +250,7 @@ export function createApp() {
     }
     try {
       const { email } = await handleCallback(String(req.query.code ?? ''), String(req.query.state ?? ''));
-      res.type('html').send(htmlPage('Connected', `${email} is connected to Bearo. You can close this tab.`));
+      res.type('html').send(htmlPage('Connected', `${email} is connected to Clara. You can close this tab.`));
     } catch (e) {
       log.warn('oauth callback failed', errMsg(e));
       res.status(400).type('html').send(htmlPage('Google sign-in failed', errMsg(e)));
@@ -261,7 +273,7 @@ export function createApp() {
     }
     try {
       const { email } = await handleMsCallback(String(req.query.code ?? ''), String(req.query.state ?? ''));
-      res.type('html').send(htmlPage('Connected', `${email} is connected to Bearo. You can close this tab.`));
+      res.type('html').send(htmlPage('Connected', `${email} is connected to Clara. You can close this tab.`));
     } catch (e) {
       log.warn('microsoft oauth callback failed', errMsg(e));
       res.status(400).type('html').send(htmlPage('Microsoft sign-in failed', errMsg(e)));
@@ -650,6 +662,101 @@ export function createApp() {
   api.post('/credentials/:key/test', async (req, res) => {
     res.json({ test: await testCredential(req.params.key!) });
   });
+
+  // ── First-run setup, updates, error reports ──
+  api.post('/setup/done', (_req, res) => {
+    kvSet('setup.done', true);
+    res.json({ ok: true });
+  });
+  api.get('/updates', (_req, res) => {
+    res.json(updateStatus());
+  });
+  api.patch('/updates', json, (req, res) => {
+    const auto = (req.body as { auto?: unknown }).auto;
+    if (typeof auto !== 'boolean') throw bad('auto must be true or false');
+    setAutoUpdates(auto);
+    res.json({ ...updateStatus(), auto: autoUpdates() });
+  });
+  api.post('/updates/check', async (_req, res) => {
+    res.json(await checkForUpdates().catch((e: Error) => { throw bad(`Couldn’t check GitHub: ${e.message}`); }));
+  });
+  api.post('/updates/install', async (_req, res) => {
+    res.json(await installUpdate().catch((e: Error) => { throw bad(e.message); }));
+  });
+  api.get('/reports', (_req, res) => {
+    res.json(reportsStatus());
+  });
+  api.put('/reports', json, async (req, res) => {
+    const b = req.body as Record<string, unknown>;
+    const opt = (k: string, max: number) => (b[k] === undefined ? undefined : str(b[k], k, { max, optional: true }));
+    res.json(
+      await saveReports({
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : undefined,
+        repo: opt('repo', 200),
+        name: opt('name', 60),
+        token: opt('token', 400),
+      }),
+    );
+  });
+  api.post('/reports/send', json, async (req, res) => {
+    const note = (req.body as { note?: unknown }).note;
+    const text = typeof note === 'string' && note.trim() ? truncate(note.trim(), 2000) : null;
+    // With a note: the last warnings and errors from the log go along (cleaned).
+    let lines: string[] = [];
+    if (text) {
+      try {
+        const all = fs.readFileSync(path.join(paths.logs, 'daemon.log'), 'utf8').split(/\r?\n/);
+        lines = all.filter((l) => / (WARN|ERROR) /.test(l)).slice(-40).map((l) => l.replace(/^\S+ /, ''));
+      } catch {
+        /* no log yet */
+      }
+    }
+    res.json(await sendReportNow(text, lines));
+  });
+  // sharing a plugin, skill or connector with someone else's Clara, as a file
+  // A file of up to 16 MB of text, sent as JSON: escaping and UTF-8 can make the request somewhat bigger.
+  const shareJson = express.json({ limit: '40mb' });
+  api.post('/share/export', json, (req, res) => {
+    const b = req.body as { kind?: unknown; name?: unknown; plugin?: unknown };
+    res.json(exportShare(String(b.kind ?? ''), str(b.name, 'name', { max: 120 })!, typeof b.plugin === 'string' ? b.plugin : undefined));
+  });
+  api.post('/share/preview', shareJson, (req, res) => {
+    res.json({ preview: previewShare((req.body as { text?: unknown }).text) });
+  });
+  api.post('/share/import', shareJson, async (req, res) => {
+    res.json(await importShare((req.body as { text?: unknown }).text));
+  });
+  // partner invites: made here, found and used in setup on the other computer
+  api.get('/invite/options', async (_req, res) => {
+    res.json(await inviteOptions());
+  });
+  api.post('/invite', json, async (req, res) => {
+    res.json(await makeInvite(req.body as InviteRequest));
+  });
+  api.get('/invite/found', (_req, res) => {
+    res.json({ preview: findInvite() });
+  });
+  api.post('/invite/preview', shareJson, (req, res) => {
+    res.json({ preview: previewInvite((req.body as { text?: unknown }).text) });
+  });
+  api.post('/invite/apply', shareJson, async (req, res) => {
+    const b = req.body as { text?: unknown; found?: unknown; expect?: { file?: unknown; createdAt?: unknown } | null; enablePlugins?: unknown };
+    const expect = b.expect && typeof b.expect === 'object' ? { file: typeof b.expect.file === 'string' ? b.expect.file : null, createdAt: Number(b.expect.createdAt) || 0 } : null;
+    res.json(await applyInvite({ text: b.text, found: b.found === true, expect, enablePlugins: b.enablePlugins === true }));
+  });
+  api.get('/invite/suggestions', (_req, res) => {
+    res.json(inviteSuggestions());
+  });
+  api.post('/invite/delete-file', (_req, res) => {
+    res.json(deleteInviteFile());
+  });
+  // linking your Telegram chat by sending the bot a code
+  api.post('/telegram/link', async (_req, res) => {
+    res.json(await startTelegramLink());
+  });
+  api.post('/telegram/link/check', async (_req, res) => {
+    res.json(await checkTelegramLink());
+  });
   api.get('/telegram/recent-chats', async (_req, res) => {
     if (telegram.info().connected) throw new HttpError(409, 'The bot is already connected to your chat.');
     res.json({ chats: await telegramRecentChats() });
@@ -741,7 +848,7 @@ export function createApp() {
   });
   api.post('/browser/:id/navigate', json, async (req, res) => {
     const s = session(req.params.id!);
-    if (s.controller === 'agent') throw new HttpError(409, 'Bearo is driving this browser — Take Over first.');
+    if (s.controller === 'agent') throw new HttpError(409, 'Clara is driving this browser — Take Over first.');
     await browser.goto(s, httpUrl((req.body as { url?: unknown }).url));
     res.json({ session: browser.publicSession(s) });
   });
@@ -787,14 +894,14 @@ export function createApp() {
   api.use((_req, _res, next) => next(notFound('Endpoint')));
   app.use('/api', api);
 
-  // ── Plugin tests for coding agents (bearo-dev.mjs) ───────────────────────
-  // Only when "Coding agents can run tests" is on, and only with the key Bearo wrote to .bearo-dev.json.
+  // ── Plugin tests for coding agents (clara-dev.mjs) ───────────────────────
+  // Only when "Coding agents can run tests" is on, and only with the key Clara wrote to .clara-dev.json.
   // These routes can run tests and read their results; nothing else.
   const dev = express.Router();
   dev.use((req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (req.headers.origin || !devKeyMatches(req.headers['x-bearo-dev-key'])) {
-      res.status(401).json({ error: 'Turn on “Coding agents can run tests” on the Plugins page in Bearo, then try again.' });
+    if (req.headers.origin || !devKeyMatches(req.headers['x-clara-dev-key'])) {
+      res.status(401).json({ error: 'Turn on “Coding agents can run tests” on the Plugins page in Clara, then try again.' });
       return;
     }
     next();
@@ -821,7 +928,7 @@ export function createApp() {
     } else {
       res
         .type('html')
-        .send(htmlPage('Bearo daemon is running', 'The Control Center isn’t built yet. Run “npm run build” in the project folder, or “npm run dev” and open http://localhost:5173.'));
+        .send(htmlPage('Clara daemon is running', 'The Control Center isn’t built yet. Run “npm run build” in the project folder, or “npm run dev” and open http://localhost:5173.'));
     }
   });
 
@@ -835,7 +942,7 @@ export function createApp() {
           : typeof (err as { status?: unknown })?.status === 'number'
             ? (err as { status: number }).status
             : 500;
-    if (status >= 500) log.error(`${req.method} ${req.path}`, errMsg(err));
+    if (status >= 500) log.error(`${req.method} ${req.path}`, err instanceof Error ? err : errMsg(err));
     if (res.headersSent) return;
     const test = (err as { test?: unknown })?.test;
     res.status(status).json({ error: redact(errMsg(err)), ...(test ? { test } : {}) });

@@ -35,11 +35,14 @@ function Mark({ id, size = 34 }: { id: string; size?: number }) {
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong');
 
-function InstallModal({ entry, onClose }: { entry: McpCatalogEntry; onClose: () => void }) {
+export function InstallModal({ entry, onClose }: { entry: McpCatalogEntry; onClose: () => void }) {
   const profiles = useDot((s) => s.profiles);
   const keyed = entry.fields.some((f) => f.secret);
-  // A server holding one of your keys starts in your main profile only; keyless ones are everyone's.
-  const [scope, setScope] = useState<string[]>(() => (keyed ? [profiles.find((p) => p.isDefault)?.id ?? profiles[0]?.id ?? ''].filter(Boolean) : []));
+  // A server holding one of your keys starts in one profile only (the one it belongs in, e.g. Business, else your main
+  // one); keyless ones are everyone's.
+  const hint = entry.profileHint?.toLowerCase();
+  const hinted = hint ? profiles.find((p) => p.id.toLowerCase() === hint || p.name.toLowerCase() === hint) : undefined;
+  const [scope, setScope] = useState<string[]>(() => (keyed ? [hinted?.id ?? profiles.find((p) => p.isDefault)?.id ?? profiles[0]?.id ?? ''].filter(Boolean) : []));
   const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(entry.fields.map((f) => [f.key, f.defaultValue ?? ''])));
   const [readOnly, setReadOnly] = useState(false);
   const [busy, setBusy] = useState(false);

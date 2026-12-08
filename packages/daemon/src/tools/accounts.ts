@@ -1,5 +1,5 @@
 import type { CalendarPayload, EmailPayload } from '@dot/shared';
-import { profileName } from '../core/config.js';
+import { findAccountByName, profileName, type AccountConfig } from '../core/config.js';
 import { fmtDateTime, fmtWhen, parseWhen, safeFileName, truncate } from '../core/util.js';
 import { redact } from '../core/vault.js';
 import { sensitiveFlags } from '../agent/permissions.js';
@@ -39,10 +39,10 @@ function checkedRecipients(...lists: string[][]): string[] {
   return out;
 }
 
-function pick<T extends { cfg: { id: string; profileId: string } }>(list: T[], account: string | undefined, ctx: ToolContext, what: string): T {
+function pick<T extends { cfg: AccountConfig & { profileId: string } }>(list: T[], account: string | undefined, ctx: ToolContext, what: string): T {
   const inScope = list.filter((x) => ctx.profiles.includes(x.cfg.profileId));
   if (account) {
-    const a = inScope.find((x) => x.cfg.id === account);
+    const a = findAccountByName(inScope, account);
     if (!a) throw new Error(`No ${what} account "${account}" in scope. Available: ${inScope.map((x) => x.cfg.id).join(', ') || 'none'}`);
     return a;
   }
@@ -185,8 +185,8 @@ function emailGate(a: Args, ctx: ToolContext): Gate {
     editable: ['to', 'cc', 'bcc', 'subject', 'body'],
     whitelistable: sensitive.length === 0,
     profileId: acct.cfg.profileId,
-    // What was approved is what's sent: the signed body, with nothing appended afterwards.
-    args: { ...a, body: payload.body, signed: true },
+    // What was approved is what's sent: from the account on the card, the signed body, with nothing appended afterwards.
+    args: { ...a, account: acct.cfg.id, body: payload.body, signed: true },
   };
 }
 
@@ -226,7 +226,7 @@ const emailSend: ToolDef = {
     let waiting = '';
     try {
       const f = trackSent(acct, { id, to: [...toList(a.to), ...toList(a.cc)].join(', '), subject: a.subject, body: a.body });
-      if (f) waiting = ` Bearo will nudge if there's no reply by ${new Date(f.remindAt).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}.`;
+      if (f) waiting = ` Clara will nudge if there's no reply by ${new Date(f.remindAt).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}.`;
     } catch {
       /* follow-up tracking is best effort */
     }
@@ -349,7 +349,8 @@ function calGate(a: Args, ctx: ToolContext, action: 'create' | 'update' | 'delet
   const attendees = toList(a.attendees);
   const payload: CalendarPayload = {
     account: acct.cfg.id,
-    calendar: a.calendar ?? 'default',
+    // Left out, it goes on the account's own main calendar (see the connectors' create).
+    calendar: a.calendar ?? 'main calendar',
     action,
     title: a.title ?? (action === 'delete' ? `Event ${a.event_id}` : ''),
     start: a.start ?? '',
@@ -368,6 +369,8 @@ function calGate(a: Args, ctx: ToolContext, action: 'create' | 'update' | 'delet
     editable: action === 'delete' ? [] : ['title', 'start', 'end', 'location', 'description', 'attendees'],
     whitelistable: action !== 'delete',
     profileId: acct.cfg.profileId,
+    // The account on the card is the one used, even if accounts are added or renamed before it's approved.
+    args: { ...a, account: acct.cfg.id },
   };
 }
 
@@ -437,7 +440,7 @@ function endOf(s: string): Date {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(s).trim()) ? new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1) : d;
 }
 
-/** Work the user started themself (a chat message, Telegram, a schedule they set up), not Bearo's own background reviews. */
+/** Work the user started themself (a chat message, Telegram, a schedule they set up), not Clara's own background reviews. */
 const USER_STARTED = new Set(['chat', 'telegram', 'schedule']);
 
 /**
@@ -447,7 +450,7 @@ const USER_STARTED = new Set(['chat', 'telegram', 'schedule']);
  */
 export function ownBlock(a: Args, ctx: Pick<ToolContext, 'task'>): boolean {
   const cal = String(a.calendar ?? '').trim().toLowerCase();
-  return toList(a.attendees).length === 0 && (!cal || cal === 'default' || cal === 'primary') && USER_STARTED.has(ctx.task.origin);
+  return toList(a.attendees).length === 0 && (!cal || /^(default|primary|main( calendar)?)$/.test(cal)) && USER_STARTED.has(ctx.task.origin);
 }
 
 const calEditFields = (args: Args, p: Record<string, unknown>): Args => ({
@@ -658,7 +661,7 @@ const canvasGrades: ToolDef = {
   },
 };
 
-/** A draft Bearo saved (save_draft) for the Canvas account's own profile — never another profile's document. */
+/** A draft Clara saved (save_draft) for the Canvas account's own profile — never another profile's document. */
 function draftDoc(id: unknown, ctx: ToolContext, profileId: string) {
   const d = id ? docs.get(String(id)) : null;
   if (!d || !ctx.profiles.includes(d.profileId) || !d.text) throw new Error(`No saved draft "${id}" in scope (use the document id save_draft returned).`);

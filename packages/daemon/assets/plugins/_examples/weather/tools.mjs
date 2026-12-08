@@ -1,4 +1,4 @@
-// Weather tools for Bearo, using the free Open-Meteo APIs (https://open-meteo.com). No key needed.
+// Weather tools for Clara, using the free Open-Meteo APIs (https://open-meteo.com). No key needed.
 
 const WEATHER = {
   0: 'clear', 1: 'mostly clear', 2: 'partly cloudy', 3: 'overcast', 45: 'fog', 48: 'freezing fog',
@@ -27,15 +27,15 @@ async function findPlace(query, signal) {
   return (hint && places.find(fits)) || places[0];
 }
 
-export async function get_forecast(args, bearo) {
+export async function get_forecast(args, clara) {
   const days = Math.min(7, Math.max(1, Math.round(Number(args.days) || 3)));
   const units = args.units === 'celsius' ? 'celsius' : 'fahrenheit';
   const deg = units === 'celsius' ? '°C' : '°F';
-  bearo.progress(`Finding ${args.city}`);
-  const place = await findPlace(args.city, bearo.signal);
+  clara.progress(`Finding ${args.city}`);
+  const place = await findPlace(args.city, clara.signal);
   const where = [place.name, place.admin1, place.country].filter(Boolean).join(', ');
 
-  bearo.progress(`Getting the forecast for ${place.name}`);
+  clara.progress(`Getting the forecast for ${place.name}`);
   const q = new URLSearchParams({
     latitude: String(place.latitude),
     longitude: String(place.longitude),
@@ -46,7 +46,7 @@ export async function get_forecast(args, bearo) {
     timezone: 'auto',
     forecast_days: String(days),
   });
-  const w = await getJson(`https://api.open-meteo.com/v1/forecast?${q}`, bearo.signal);
+  const w = await getJson(`https://api.open-meteo.com/v1/forecast?${q}`, clara.signal);
 
   const c = w.current;
   const now = `Now in ${where}: ${Math.round(c.temperature_2m)}${deg} (feels like ${Math.round(c.apparent_temperature)}${deg}), ${WEATHER[c.weather_code] ?? 'unknown'}, wind ${Math.round(c.wind_speed_10m)} mph, humidity ${c.relative_humidity_2m}%.`;
@@ -62,8 +62,8 @@ export async function get_forecast(args, bearo) {
   };
 }
 
-/** The Test button in Bearo → Plugins. */
-export async function check(args, bearo) {
-  const r = await get_forecast({ city: 'London, United Kingdom', days: 1 }, bearo);
+/** The Test button in Clara → Plugins. */
+export async function check(args, clara) {
+  const r = await get_forecast({ city: 'London, United Kingdom', days: 1 }, clara);
   return `Open-Meteo is reachable. ${r.summary}.`;
 }

@@ -9,7 +9,7 @@ import { hub } from '../core/hub.js';
 import { logger } from '../core/log.js';
 import { errMsg, truncate } from '../core/util.js';
 import { keychainDelete, keychainGet, keychainSet, registerSecret } from '../core/vault.js';
-import { documentsDir } from '../docs/drafts.js';
+import { namedFolder } from '../docs/drafts.js';
 import { register, unregisterPrefix, ok, fail, S, type ToolDef } from '../agent/tools.js';
 import { checkManifest, MAX_MANIFEST_BYTES, parseSkill, type PluginManifest, type SkillFile } from './manifest.js';
 import { PluginError, PluginProcess, type HostServices } from './host.js';
@@ -17,10 +17,18 @@ import { writeGuide } from './guide.js';
 
 const log = logger('plugins');
 
-/** Where plugins live: Documents\Bearo Plugins (DOT_PLUGINS_DIR overrides). */
-export const pluginsDir = () => (process.env.DOT_PLUGINS_DIR ? path.resolve(process.env.DOT_PLUGINS_DIR) : path.join(documentsDir(), 'Bearo Plugins'));
+/** Where plugins live: Documents\Clara Plugins (DOT_PLUGINS_DIR overrides). */
+export const pluginsDir = () => (process.env.DOT_PLUGINS_DIR ? path.resolve(process.env.DOT_PLUGINS_DIR) : namedFolder('Plugins'));
 
-export const MANIFEST = 'bearo-plugin.json';
+export const MANIFEST = 'clara-plugin.json';
+/** Its name from when Clara was called Bearo: still read, so plugins made then work unchanged (and keep their approval). */
+export const OLD_MANIFEST = 'bearo-plugin.json';
+/** A plugin folder's manifest: clara-plugin.json, or bearo-plugin.json when only that one is there. */
+export function manifestPath(folder: string): string {
+  const now = path.join(folder, MANIFEST);
+  const old = path.join(folder, OLD_MANIFEST);
+  return !fs.existsSync(now) && fs.existsSync(old) ? old : now;
+}
 /** The plugin "New skill" in the app writes to. */
 export const MY_SKILLS = 'my-skills';
 
@@ -40,7 +48,7 @@ interface Loaded {
   warnings: string[];
   skills: Array<SkillFile & { file: string }>;
   hash: string | null;
-  /** The fingerprint with the tests folder in it, as Bearo used to take it (to carry over earlier reviews). */
+  /** The fingerprint with the tests folder in it, as Clara used to take it (to carry over earlier reviews). */
   legacyHash: string | null;
 }
 
@@ -133,14 +141,15 @@ function countTests(folder: string): number {
 function load(folder: string): Loaded {
   const dirName = path.basename(folder);
   const base: Loaded = { folder, dirName, manifest: null, name: dirName, title: dirName, description: '', errors: [], warnings: [], skills: [], hash: null, legacyHash: null };
-  const mPath = path.join(folder, MANIFEST);
+  const mPath = manifestPath(folder);
+  const mName = path.basename(mPath);
   if (!fs.existsSync(mPath)) return { ...base, errors: [`No ${MANIFEST} in this folder.`] };
-  if (fs.statSync(mPath).size > MAX_MANIFEST_BYTES) return { ...base, errors: [`${MANIFEST} is larger than ${MAX_MANIFEST_BYTES / 1024} KB.`] };
+  if (fs.statSync(mPath).size > MAX_MANIFEST_BYTES) return { ...base, errors: [`${mName} is larger than ${MAX_MANIFEST_BYTES / 1024} KB.`] };
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(mPath, 'utf8').replace(/^﻿/, ''));
   } catch (e) {
-    return { ...base, errors: [`${MANIFEST} isn't valid JSON: ${errMsg(e)}`] };
+    return { ...base, errors: [`${mName} isn't valid JSON: ${errMsg(e)}`] };
   }
   const r = raw as Record<string, unknown>;
   if (typeof r?.name === 'string') base.name = r.name;
@@ -210,7 +219,7 @@ class PluginRegistry {
       ignoreInitial: true,
       depth: 4,
       ignored: (p: string) =>
-        /[\\/](node_modules|\.git)([\\/]|$)/.test(p) || /[\\/]_examples[^\\/]*([\\/]|$)/.test(p) || /[\\/](_test-results|\.bearo-dev\.json)([\\/]|$)/.test(p),
+        /[\\/](node_modules|\.git)([\\/]|$)/.test(p) || /[\\/]_examples[^\\/]*([\\/]|$)/.test(p) || /[\\/](_test-results|\.clara-dev\.json)([\\/]|$)/.test(p),
       awaitWriteFinish: { stabilityThreshold: 400, pollInterval: 100 },
     });
     this.watcher.on('all', () => this.scheduleRescan());
@@ -453,7 +462,7 @@ class PluginRegistry {
 
   /**
    * A separate process for one test: the test's fake secrets and storage, and fetch() answered by the test. Same rule
-   * as outside tests: Bearo only runs code the user turned on, unchanged since.
+   * as outside tests: Clara only runs code the user turned on, unchanged since.
    */
   testProcess(name: string, services: HostServices): PluginProcess {
     const l = this.loaded.get(name);
@@ -461,7 +470,7 @@ class PluginRegistry {
     if (!l.manifest.main) throw new PluginError(`${l.title} has no code to run ("main" in plugin.json), so "realTools" can't run anything.`);
     const status = this.status(l);
     if (status === 'off')
-      throw new PluginError(`Bearo only runs a plugin's code after you turn the plugin on. Turn on ${l.title} in Plugins & skills, then run this test again.`);
+      throw new PluginError(`Clara only runs a plugin's code after you turn the plugin on. Turn on ${l.title} in Plugins & skills, then run this test again.`);
     if (status !== 'on')
       throw new PluginError(`${l.title}'s files changed since you turned it on. Review it and turn it on again in Plugins & skills, then run this test again.`);
     const reviewed = enabledState()[name]?.hash;
@@ -552,6 +561,19 @@ class PluginRegistry {
     return this.info(l);
   }
 
+  /** Stop the processes of the plugins in these folders and wait for them to exit: Windows won't move a folder a process runs in. */
+  async release(folders: string[]): Promise<void> {
+    const want = new Set(folders.map((f) => path.resolve(f).toLowerCase()));
+    const waits: Promise<void>[] = [];
+    for (const [name, l] of this.loaded) {
+      if (!want.has(path.resolve(l.folder).toLowerCase())) continue;
+      const p = this.processes.get(name);
+      this.processes.delete(name);
+      if (p) waits.push(p.stopped());
+    }
+    await Promise.all(waits);
+  }
+
   async setSecret(name: string, key: string, value: string | null): Promise<PluginInfo> {
     const l = this.loaded.get(name);
     if (!l?.manifest) throw Object.assign(new Error('Plugin not found'), { status: 404 });
@@ -629,11 +651,11 @@ class PluginRegistry {
     if (existing && existing.folder !== folder) throw Object.assign(new Error(`Another folder already has a plugin named "${MY_SKILLS}".`), { status: 409 });
     const skillsDir = path.join(folder, 'skills');
     fs.mkdirSync(skillsDir, { recursive: true });
-    const mPath = path.join(folder, MANIFEST);
+    const mPath = manifestPath(folder);
     if (!fs.existsSync(mPath))
       fs.writeFileSync(
         mPath,
-        `${JSON.stringify({ name: MY_SKILLS, title: 'My skills', version: '1.0.0', description: 'Skills you wrote in Bearo. Edit them in the app or as Markdown files in the skills folder.' }, null, 2)}\n`,
+        `${JSON.stringify({ name: MY_SKILLS, title: 'My skills', version: '1.0.0', description: 'Skills you wrote in Clara. Edit them in the app or as Markdown files in the skills folder.' }, null, 2)}\n`,
       );
     const fileFor = (n: string) => {
       const l = this.loaded.get(MY_SKILLS);

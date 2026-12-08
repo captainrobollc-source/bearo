@@ -42,6 +42,7 @@ import { api, del, post } from '../lib/api';
 import { copyText } from '../lib/hooks';
 import { localNotice, useDot } from '../store';
 import { Button, Chip, Collapse, EmptyState, Input, Label, Modal, Skeleton, Textarea, Toggle, ViewHeader, quick } from '../components/ui';
+import { ImportShareButton, ShareButton } from '../components/Share';
 
 const setPlugins = (p: PluginsSnapshot) => useDot.setState({ plugins: p });
 const upsertPlugin = (p: PluginInfo) =>
@@ -107,7 +108,7 @@ function ReviewModal({ plugin, onClose }: { plugin: PluginInfo | null; onClose: 
           </p>
           {p.tools.length > 0 && (
             <div>
-              <div className="mb-1.5 text-[13px] font-medium">What Bearo can do with it</div>
+              <div className="mb-1.5 text-[13px] font-medium">What Clara can do with it</div>
               <ul className="space-y-1.5">
                 {p.tools.map((t) => (
                   <li key={t.name} className="flex items-start gap-2">
@@ -242,7 +243,7 @@ function SkillEditor({ open, initial, onClose }: { open: boolean; initial: (Skil
       const s = useDot.getState().plugins;
       if (s && !s.plugins.some((x) => x.name === res.plugin.name)) setPlugins({ ...s, plugins: [res.plugin, ...s.plugins] });
       else upsertPlugin(res.plugin);
-      localNotice('success', initial?.previous ? 'Skill saved' : 'Skill added', 'Bearo will use it when a request matches.');
+      localNotice('success', initial?.previous ? 'Skill saved' : 'Skill added', 'Clara will use it when a request matches.');
       onClose();
     } catch (e) {
       localNotice('warning', 'Couldn’t save the skill', errText(e));
@@ -266,13 +267,13 @@ function SkillEditor({ open, initial, onClose }: { open: boolean; initial: (Skil
       }
     >
       <div className="space-y-4">
-        <p className="text-[13.5px] text-muted">A skill is a set of steps Bearo follows for one kind of request, like how you want a weekly review done.</p>
+        <p className="text-[13.5px] text-muted">A skill is a set of steps Clara follows for one kind of request, like how you want a weekly review done.</p>
         <div>
           <Label hint="Short, with dashes, e.g. weekly-review">Name</Label>
           <Input value={d.name} maxLength={41} onChange={(e) => setD({ ...d, name: e.target.value })} placeholder="weekly-review" className="h-10" />
         </div>
         <div>
-          <Label hint="Bearo reads this to decide when to use the skill">When should Bearo use it?</Label>
+          <Label hint="Clara reads this to decide when to use the skill">When should Clara use it?</Label>
           <Input
             value={d.description}
             maxLength={300}
@@ -314,12 +315,12 @@ function AgentPromptModal({ open, onClose, dir, devTests }: { open: boolean; onC
   const [what, setWhat] = useState('');
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
-  const prompt = `Make me a Bearo plugin that ${what.trim() || '<describe what it should do>'}.
+  const prompt = `Make me a Clara plugin that ${what.trim() || '<describe what it should do>'}.
 
 Everything you need is in this folder: ${dir}
-Read README.md there first and follow it. Put the plugin in its own new folder inside that folder, and run \`node bearo-dev.mjs check <plugin-folder>\` there until it passes. Try each tool with \`node bearo-dev.mjs run\`. ${
+Read README.md there first and follow it. Put the plugin in its own new folder inside that folder, and run \`node clara-dev.mjs check <plugin-folder>\` there until it passes. Try each tool with \`node clara-dev.mjs run\`. ${
     devTests
-      ? 'Write tests for its skills in the plugin\'s tests folder (see "Testing skills" in README.md) and run them with `node bearo-dev.mjs test <plugin-folder>` until they pass. Each test run uses my AI provider, so run one test at a time while you fix things.'
+      ? 'Write tests for its skills in the plugin\'s tests folder (see "Testing skills" in README.md) and run them with `node clara-dev.mjs test <plugin-folder>` until they pass. Each test run uses my AI provider, so run one test at a time while you fix things.'
       : 'Write tests for its skills in the plugin\'s tests folder (see "Testing skills" in README.md); I\'ll run them from the Plugins page.'
   } Don't change anything else in that folder, and don't write any API keys into files.`;
   const setDev = async (on: boolean) => {
@@ -347,7 +348,7 @@ Read README.md there first and follow it. Put the plugin in its own new folder i
           <div className="min-w-0 flex-1">
             <div className="text-[13.5px] font-medium">Let coding agents run tests</div>
             <p className="text-[12.5px] text-muted">
-              The agent can start simulated test runs with <span className="font-mono text-[12px]">bearo-dev.mjs test</span>. Bearo puts a key in the plugins folder while
+              The agent can start simulated test runs with <span className="font-mono text-[12px]">clara-dev.mjs test</span>. Clara puts a key in the plugins folder while
               this is on. Tests can’t send, buy or change anything, but each run uses your AI provider.
             </p>
           </div>
@@ -451,7 +452,7 @@ function TestResultView({ r }: { r: PluginTestResult }) {
       </ul>
       {r.reply && (
         <div>
-          <div className="mb-1 text-[12px] font-medium tracking-wide text-muted uppercase">Bearo’s reply</div>
+          <div className="mb-1 text-[12px] font-medium tracking-wide text-muted uppercase">Clara’s reply</div>
           <p className="max-h-48 overflow-auto rounded-lg bg-elevated px-3 py-2 text-[13px] whitespace-pre-wrap">{r.reply}</p>
         </div>
       )}
@@ -580,7 +581,7 @@ function TestsModal({ plugin, onClose }: { plugin: PluginInfo | null; onClose: (
     >
       <div className="space-y-4 text-[14px]">
         <p className="text-[13px] text-muted">
-          Each test is a request Bearo handles with its real model, prompt and skills. The browser is a private one that only loads the test’s own pages, saved logins are
+          Each test is a request Clara handles with its real model, prompt and skills. The browser is a private one that only loads the test’s own pages, saved logins are
           the test’s fake ones, and every other tool answers from the test file, so nothing is sent, bought or changed. Runs use your AI provider.
         </p>
         {loadError && <p className="rounded-xl bg-danger/10 px-3 py-2 text-[13px] text-danger">{loadError}</p>}
@@ -730,6 +731,7 @@ function PluginCard({
               Test
             </Button>
           )}
+          {!p.editable && p.status !== 'invalid' && <ShareButton kind="plugin" name={p.name} />}
           {p.status === 'on' ? (
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => void turnOff()}>
               Turn off
@@ -803,6 +805,7 @@ function PluginCard({
                 </button>
                 {p.editable && (
                   <span className="flex shrink-0 gap-0.5 opacity-60 group-hover:opacity-100">
+                    <ShareButton small kind="skill" name={s.name} plugin={p.name} />
                     <button type="button" aria-label={`Edit ${s.name}`} title="Edit" onClick={() => onEditSkill(s.name)} className="rounded-md p-1 text-muted hover:bg-hover hover:text-fg">
                       <Pencil size={13} />
                     </button>
@@ -881,7 +884,7 @@ export function PluginsView() {
       <div className="mx-auto max-w-[860px] px-6 py-8">
         <ViewHeader
           title="Plugins & skills"
-          subtitle="Teach Bearo new skills, or connect apps it doesn’t support yet."
+          subtitle="Teach Clara new skills, or connect apps it doesn’t support yet."
           actions={
             <>
               <Button variant="primary" icon={<Plus size={15} />} onClick={() => setEditor({ open: true, initial: null })}>
@@ -890,6 +893,7 @@ export function PluginsView() {
               <Button icon={<Bot size={15} />} onClick={() => setAgent(true)}>
                 Make one with AI
               </Button>
+              <ImportShareButton />
               <Button variant="ghost" icon={<FolderOpen size={15} />} onClick={() => void post('/api/plugins/open-folder').catch((e) => localNotice('warning', 'Couldn’t open the folder', errText(e)))}>
                 Open folder
               </Button>

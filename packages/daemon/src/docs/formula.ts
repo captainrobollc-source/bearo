@@ -290,7 +290,7 @@ export function renameSheets(formula: string, to: (name: string) => string | und
 /**
  * A formula with `f` applied to the text of its quoted strings ("Done" in =COUNTIF(C:C,"Done")), everything else
  * kept as written: a find and replace changes what a formula looks for, never its references or functions.
- * A formula Bearo can't read has `f` applied to all of it, as plain text.
+ * A formula Clara can't read has `f` applied to all of it, as plain text.
  */
 export function mapFormulaStrings(formula: string, f: (text: string) => string): string {
   let toks: Tok[];
@@ -362,7 +362,7 @@ export function parseFormula(formula: string): Node {
   const peek = () => toks[i];
   const take = (t: Tok['t'], v?: string) => {
     const k = toks[i];
-    if (!k || k.t !== t || (v !== undefined && k.v !== v)) throw new Unsupported('a formula Bearo can’t read');
+    if (!k || k.t !== t || (v !== undefined && k.v !== v)) throw new Unsupported('a formula Clara can’t read');
     i++;
     return k;
   };
@@ -424,7 +424,7 @@ export function parseFormula(formula: string): Node {
             continue;
           }
           if (k?.t === '}') break;
-          throw new Unsupported('an array Bearo can’t read');
+          throw new Unsupported('an array Clara can’t read');
         }
         return { k: 'arr', rows };
       }
@@ -440,16 +440,16 @@ export function parseFormula(formula: string): Node {
           const sep = toks[i++];
           if (sep?.t === ',') continue;
           if (sep?.t === ')') break;
-          throw new Unsupported('a formula Bearo can’t read');
+          throw new Unsupported('a formula Clara can’t read');
         }
         return { k: 'fn', name: String(t.v), args };
       }
       default:
-        throw new Unsupported('a formula Bearo can’t read');
+        throw new Unsupported('a formula Clara can’t read');
     }
   };
   const n = expr();
-  if (i < toks.length) throw new Unsupported('a formula Bearo can’t read');
+  if (i < toks.length) throw new Unsupported('a formula Clara can’t read');
   return n;
 }
 
@@ -962,7 +962,7 @@ export class Engine {
         try {
           node = parseFormula(cell.f);
         } catch (e) {
-          node = e instanceof Unsupported ? e : new Unsupported('a formula Bearo can’t read');
+          node = e instanceof Unsupported ? e : new Unsupported('a formula Clara can’t read');
         }
         this.parsed.set(cell.f, node);
       }

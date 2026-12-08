@@ -227,7 +227,7 @@ llm.chat = async (p) => {
     seen.judge.push(lastText);
     return reply(JSON.stringify(scenario.judge(seen.judge.length, lastText)));
   }
-  if (/^\[Bearo\] (Stop here|Time to report)/.test(lastText)) {
+  if (/^\[Clara\] (Stop here|Time to report)/.test(lastText)) {
     seen.reports.push(lastText);
     return reply(`REPORT (${lastText.slice(8, 20)})`);
   }
@@ -264,7 +264,7 @@ async function runTask({ foreground = false, agent, judge }) {
   });
   ok(r.task.status === 'done', 'a productive task finishes as done', r.task.status);
   ok(r.task.state.iterations === 130 + 3, 'checks at 30, 55, 80, 105, 130; then 3 steps to wrap up', `${r.task.state.iterations} steps, ${seen.judge.length} checks`);
-  ok(r.task.state.messages.some((m) => m.role === 'user' && /\[Bearo progress check\] You're on track\. Skip marketing pages/.test(m.content)), 'a check’s advice reaches the agent');
+  ok(r.task.state.messages.some((m) => m.role === 'user' && /\[Clara progress check\] You're on track\. Skip marketing pages/.test(m.content)), 'a check’s advice reaches the agent');
   ok(r.task.state.messages.some((m) => m.role === 'user' && /You have what the user asked for/.test(m.content)), 'it is told to wrap up');
   ok(r.posted.some((t) => /^REPORT \(Time to rep/.test(t)), 'then reports the result', r.posted.join(' / '));
 }

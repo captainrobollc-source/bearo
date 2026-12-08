@@ -84,7 +84,7 @@ export interface FocusInfo {
   password: boolean;
 }
 
-/** An address that reaches Bearo's own server: a loopback host on its port, however it's spelled. */
+/** An address that reaches Clara's own server: a loopback host on its port, however it's spelled. */
 export function isControlCenter(u: URL): boolean {
   const port = Number(u.port || (u.protocol === 'https:' ? 443 : u.protocol === 'http:' ? 80 : 0));
   if (port !== env.port) return false;
@@ -101,7 +101,7 @@ export function isControlCenter(u: URL): boolean {
   );
 }
 
-/** The browser Bearo's Chrome runs on (the configured one, else the installed Chrome or Edge), or null. */
+/** The browser Clara's Chrome runs on (the configured one, else the installed Chrome or Edge), or null. */
 export function chromeExecutable(): string | null {
   if (config.browser.executablePath) return fs.existsSync(config.browser.executablePath) ? config.browser.executablePath : null;
   const ch = config.browser.channel;
@@ -156,9 +156,9 @@ class BrowserManager {
   }
 
   /**
-   * Open the profile's own Chrome folder in an ordinary Chrome window that Bearo doesn't drive, so the user can sign
+   * Open the profile's own Chrome folder in an ordinary Chrome window that Clara doesn't drive, so the user can sign
    * in where a site refuses automated browsers (Google: "This browser or app may not be secure"). Nothing is hidden
-   * from the site: it simply isn't automated. Bearo's Chrome for the profile closes first (a folder can't be open
+   * from the site: it simply isn't automated. Clara's Chrome for the profile closes first (a folder can't be open
    * twice), and can't start again until the user closes the window; the sign-in then carries over.
    * `inUse(taskId)`: a task still working in the profile's browser, which this would interrupt.
    */
@@ -173,10 +173,10 @@ class BrowserManager {
     }
     if (!/^https?:$/.test(u.protocol) || isControlCenter(u)) throw new Error('Only ordinary web pages can be opened this way.');
     const busy = [...this.sessions.values()].find((s) => s.profileId === profileId && !s.sandbox && s.taskId && inUse(s.taskId));
-    if (busy) throw new Error(`Bearo is using this profile's browser for another task right now (${hostOf(busy.page.url()) || 'a tab'}). Let it finish or stop it, then try again.`);
+    if (busy) throw new Error(`Clara is using this profile's browser for another task right now (${hostOf(busy.page.url()) || 'a tab'}). Let it finish or stop it, then try again.`);
     const exe = chromeExecutable();
     if (!exe) throw new Error('Couldn’t find Chrome on this computer. Set browser.executablePath in the config.');
-    // Held from here on, so no task starts Bearo's Chrome on the folder while it closes.
+    // Held from here on, so no task starts Clara's Chrome on the folder while it closes.
     this.byHand.set(profileId, null);
     let child: ChildProcess;
     try {
@@ -200,7 +200,7 @@ class BrowserManager {
       if (this.byHand.get(profileId) !== child) return;
       this.byHand.delete(profileId);
       log.info(`hand sign-in window for ${profileId} ${why}`);
-      hub.notice({ level: 'info', title: 'Chrome window closed', body: 'Bearo can use this profile’s browser again, with whatever you signed in to.', profileId });
+      hub.notice({ level: 'info', title: 'Chrome window closed', body: 'Clara can use this profile’s browser again, with whatever you signed in to.', profileId });
       hub.emit('status.dirty');
     };
     child.once('exit', () => done('closed'));
@@ -366,7 +366,7 @@ class BrowserManager {
 
   /**
    * Close tabs no one will use again: their task ended (`ended` says when that's long enough ago), nobody has taken
-   * over or is watching, and nothing has happened in them for a while. Without this an always-on Bearo piles up a
+   * over or is watching, and nothing has happened in them for a while. Without this an always-on Clara piles up a
    * tab for every background check.
    */
   sweep(ended: (taskId: string) => boolean, idleMs = 30 * 60_000) {
@@ -501,7 +501,7 @@ class BrowserManager {
   async goto(s: Session, url: string) {
     const u = /^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `https://${url}`;
     // Web pages only: file:// would read local files into the chat, chrome:// is the browser's own settings.
-    if (!/^https?:\/\//i.test(u)) throw new Error('Bearo’s browser only opens web pages (addresses starting with http:// or https://).');
+    if (!/^https?:\/\//i.test(u)) throw new Error('Clara’s browser only opens web pages (addresses starting with http:// or https://).');
     let parsed: URL;
     try {
       parsed = new URL(u);
@@ -510,7 +510,7 @@ class BrowserManager {
     }
     // "https://bank.com@evil.com" reads as bank.com but opens evil.com; a name or password in the address is never needed.
     if (parsed.username || parsed.password) throw new Error('That address has a user name or password before the “@”, which hides where it really goes. Use the plain address.');
-    if (isControlCenter(parsed)) throw new Error('Bearo’s browser can’t open its own Control Center.');
+    if (isControlCenter(parsed)) throw new Error('Clara’s browser can’t open its own Control Center.');
     const before = s.page.url();
     let download: string | null = null;
     let downloaded = false;
@@ -549,7 +549,7 @@ class BrowserManager {
 
   /**
    * A file the page downloaded (a Download button, an export, a link to a file). The browser parks it in a temporary
-   * folder it deletes later, so keep it where the user and the agent can find it: Documents\Bearo Drafts\Downloads and
+   * folder it deletes later, so keep it where the user and the agent can find it: Documents\Clara Drafts\Downloads and
    * the library of the tab's profile. A test tab's downloads are reported but not kept.
    */
   private keepDownload(s: Session, page: Page, d: Download) {
@@ -567,7 +567,7 @@ class BrowserManager {
           return;
         }
         if (size > MAX_DOWNLOAD_BYTES) {
-          entry.line = `“${name}” downloaded from ${from}, but at ${sizeLabel(size)} it is more than Bearo keeps (${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB), so it wasn't saved. Ask the user to download it themselves if it's needed.`;
+          entry.line = `“${name}” downloaded from ${from}, but at ${sizeLabel(size)} it is more than Clara keeps (${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB), so it wasn't saved. Ask the user to download it themselves if it's needed.`;
           return;
         }
         const data = await fs.promises.readFile(tmp);
@@ -591,7 +591,7 @@ class BrowserManager {
         const why = (await d.failure().catch(() => null)) || errMsg(e);
         entry.line = `The download of “${name}” from ${from} failed: ${truncate(why, 160)}.`;
       } finally {
-        // The browser keeps its copy until the tab's Chrome closes, which for Bearo may be never.
+        // The browser keeps its copy until the tab's Chrome closes, which for Clara may be never.
         await d.delete().catch(() => undefined);
       }
     })();
@@ -1148,7 +1148,7 @@ class BrowserManager {
       const tag = h.tagName.toLowerCase();
       const clean = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
       // Everything a person or a screen reader would take this element to say, so a button can't hide "Pay $500" behind
-      // aria-label="Continue". A field's typed value never counts (it could be a password Bearo filled).
+      // aria-label="Continue". A field's typed value never counts (it could be a password Clara filled).
       const parts: string[] = [clean(h.getAttribute('aria-label')), clean(h.innerText)];
       if (tag === 'input' && /^(submit|button|reset|image)$/.test(type)) parts.push(clean((h as HTMLInputElement).value));
       // A checkbox or radio is named by its label: "I agree to the Terms and a $49/month charge".
@@ -1329,7 +1329,7 @@ class BrowserManager {
     const { tag, textbox, secret } = await loc
       .evaluate((el) => {
         const tag = el.tagName.toLowerCase();
-        const secret = (tag === 'input' && (el as HTMLInputElement).type.toLowerCase() === 'password') || el.hasAttribute('data-bearo-cred');
+        const secret = (tag === 'input' && (el as HTMLInputElement).type.toLowerCase() === 'password') || el.hasAttribute('data-clara-cred');
         // A plain text box: no list role, no suggestions it says it shows.
         const listy =
           /combobox|listbox|searchbox/.test(el.getAttribute('role') || '') ||
@@ -1678,7 +1678,7 @@ class BrowserManager {
   }
 
   /**
-   * A screenshot the model will see. A field Bearo filled from a saved login is drawn as dots for the shot even if the
+   * A screenshot the model will see. A field Clara filled from a saved login is drawn as dots for the shot even if the
    * site's "show password" toggle turned it into plain text.
    */
   async screenshotForModel(s: Session, quality = 60): Promise<string> {
@@ -1689,15 +1689,15 @@ class BrowserManager {
           f
             .evaluate((hide) => {
               if (hide) {
-                for (const el of Array.from(document.querySelectorAll('input[data-bearo-cred]')) as HTMLInputElement[]) {
+                for (const el of Array.from(document.querySelectorAll('input[data-clara-cred]')) as HTMLInputElement[]) {
                   if (el.type === 'password') continue;
-                  el.setAttribute('data-bearo-type', el.type);
+                  el.setAttribute('data-clara-type', el.type);
                   el.type = 'password';
                 }
               } else {
-                for (const el of Array.from(document.querySelectorAll('input[data-bearo-type]')) as HTMLInputElement[]) {
-                  el.type = el.getAttribute('data-bearo-type') || 'text';
-                  el.removeAttribute('data-bearo-type');
+                for (const el of Array.from(document.querySelectorAll('input[data-clara-type]')) as HTMLInputElement[]) {
+                  el.type = el.getAttribute('data-clara-type') || 'text';
+                  el.removeAttribute('data-clara-type');
                 }
               }
             }, on)
@@ -1991,7 +1991,7 @@ const GRID_FN = (q: GridQuery): GridAnswer => {
     'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=file]),textarea,select,[contenteditable=""],[contenteditable="true"],[role=textbox],[role=combobox],[role=spinbutton]';
   const boxOf = (cell: Element): Element | null => (cell.matches(BOX) ? cell : (Array.from(cell.querySelectorAll(BOX)).find(visible) ?? null));
   // A password (or a box a saved login went into) never shows its value: it would reach the AI.
-  const secret = (b: Element) => (b.tagName === 'INPUT' && (b as HTMLInputElement).type.toLowerCase() === 'password') || b.hasAttribute('data-bearo-cred');
+  const secret = (b: Element) => (b.tagName === 'INPUT' && (b as HTMLInputElement).type.toLowerCase() === 'password') || b.hasAttribute('data-clara-cred');
   const valueOf = (b: Element) =>
     secret(b)
       ? (b as HTMLInputElement).value
@@ -2444,7 +2444,7 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
       if (rowName || c === cell) break;
       const ctl = c.querySelector('select, input, textarea') as HTMLInputElement | HTMLSelectElement | null;
       // (Never a password, or a box a saved login went into: the label would carry it to the AI.)
-      const hidden = !!ctl && ((ctl.tagName === 'INPUT' && (ctl as HTMLInputElement).type.toLowerCase() === 'password') || ctl.hasAttribute('data-bearo-cred'));
+      const hidden = !!ctl && ((ctl.tagName === 'INPUT' && (ctl as HTMLInputElement).type.toLowerCase() === 'password') || ctl.hasAttribute('data-clara-cred'));
       const t = !ctl ? clean((c as HTMLElement).innerText) : hidden ? '' : ctl.tagName === 'SELECT' ? clean((ctl as HTMLSelectElement).selectedOptions[0]?.text) : clean(ctl.value);
       if (says(t)) rowName = t;
     }
@@ -2546,8 +2546,8 @@ const SNAPSHOT_FN = ([prefix, start]: [string, number]) => {
     let val = '';
     if (tag === 'input' || tag === 'textarea') {
       const v = (h as HTMLInputElement).value || '';
-      // A field Bearo filled from a saved login stays hidden even after a "show password" toggle turns it into text.
-      val = type === 'password' || h.hasAttribute('data-bearo-cred') ? (v ? '••••' : '') : v.slice(0, 60);
+      // A field Clara filled from a saved login stays hidden even after a "show password" toggle turns it into text.
+      val = type === 'password' || h.hasAttribute('data-clara-cred') ? (v ? '••••' : '') : v.slice(0, 60);
     }
     let options = '';
     if (tag === 'select') {

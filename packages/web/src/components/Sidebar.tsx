@@ -86,7 +86,7 @@ export function Sidebar({
               className="flex items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-hover"
             >
               <Orb state={status?.orb ?? 'idle'} paused={status?.paused} offline={connection !== 'open'} size={11} />
-              <span className="text-[15px] font-semibold tracking-[-0.01em]">Bearo</span>
+              <span className="text-[15px] font-semibold tracking-[-0.01em]">Clara</span>
             </motion.button>
           )}
         </AnimatePresence>

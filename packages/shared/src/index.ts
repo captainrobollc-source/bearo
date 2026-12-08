@@ -1,5 +1,5 @@
 /**
- * @dot/shared — the wire contract between the Bearo daemon and the Control Center.
+ * @dot/shared — the wire contract between the Clara daemon and the Control Center.
  *
  * TYPES ONLY. Always import with `import type { ... } from '@dot/shared'`.
  *
@@ -24,7 +24,7 @@
  *   PATCH  /api/chats/:id                    body { title?, mode? } -> { chat: Chat }   (sub-chats only)
  *   DELETE /api/chats/:id                    -> { ok: true }   (sub-chats only)
  *   POST   /api/chats/:id/rewind             body { messageId } -> RewindResult
- *   POST   /api/chats/:id/fresh              -> { message: ChatMessage }   (a "fresh start" line: Bearo ignores everything above it)
+ *   POST   /api/chats/:id/fresh              -> { message: ChatMessage }   (a "fresh start" line: Clara ignores everything above it)
  *   POST   /api/chat/stop                    body { chatId? } -> { ok: true }   (aborts the chat turn in that chat; no chatId: in every chat)
  *   GET    /api/tasks/:id/steps              -> { steps: TaskStep[] }
  *   POST   /api/tasks/:id/(pause|resume|cancel) -> { task: Task }
@@ -61,7 +61,7 @@
  *   POST   /api/plugins/:name/tests/run      body { test?: string } -> { run: PluginTestRun } (runs in the background)
  *   POST   /api/plugins/:name/tests/stop     -> { ok: true }
  *   PUT    /api/plugins/dev-tests            body { on: boolean } -> PluginsSnapshot
- *   (bearo-dev.mjs, with the key from .bearo-dev.json in the plugins folder, header x-bearo-dev-key:)
+ *   (clara-dev.mjs, with the key from .clara-dev.json in the plugins folder, header x-clara-dev-key:)
  *   GET    /dev/plugins/:name/tests  ·  POST /dev/plugins/:name/tests/run
  *   GET    /api/plugins/:name/skills/:skill  -> { skill: SkillSource }
  *   POST   /api/skills                       body SkillInput -> { plugin: PluginInfo }   (a new skill in "my-skills")
@@ -72,7 +72,7 @@
  *   GET    /api/settings                     -> { settings: Settings }
  *   GET    /api/credentials                  -> { credentials: CredentialStatus[] }
  *   PUT    /api/credentials/:key             body { value: string } -> CredentialSaveResult
- *   DELETE /api/credentials/:key             -> CredentialSaveResult   (forget the value saved in Bearo)
+ *   DELETE /api/credentials/:key             -> CredentialSaveResult   (forget the value saved in Clara)
  *   POST   /api/credentials/:key/test        -> { test: CredentialTest }
  *   POST   /api/profiles                     body ProfileInput -> { profile: Profile }
  *   PATCH  /api/profiles/:id                 body Partial<ProfileInput> -> { profile: Profile }
@@ -261,7 +261,7 @@ export interface McpCatalogEntry {
   id: string;
   name: string;
   tagline: string;
-  category: 'productivity' | 'search' | 'dev' | 'home' | 'notes' | 'media' | 'utilities' | 'automation';
+  category: 'productivity' | 'search' | 'dev' | 'home' | 'notes' | 'media' | 'utilities' | 'automation' | 'business';
   transport: 'stdio' | 'http';
   fields: McpCatalogField[];
   /** The server's read-only mode, when it has one. */
@@ -269,6 +269,8 @@ export interface McpCatalogEntry {
   risk: string | null;
   cost: string | null;
   docsUrl: string | null;
+  /** A word naming the profile it belongs in ("business"): the dialog starts with a profile of that id or name picked. */
+  profileHint: string | null;
   /** Names of servers already added from this entry. */
   installed: string[];
 }
@@ -333,7 +335,7 @@ export interface DaemonStatus {
   pendingApprovals: number;
   waitingOnHuman: number;
   takeoverActive: boolean;
-  /** Profiles whose browser is open in a plain Chrome window for the user to sign in (Bearo's own is closed meanwhile). */
+  /** Profiles whose browser is open in a plain Chrome window for the user to sign in (Clara's own is closed meanwhile). */
   signingInByHand: string[];
   /** A foreground chat turn is in flight (drives the composer's Stop button). */
   foregroundBusy: boolean;
@@ -350,7 +352,7 @@ export type MessageSource = 'app' | 'telegram' | 'voice' | 'heartbeat' | 'task' 
 
 /**
  * A chat's "fresh start" line is a system message whose text is exactly
- * 'Fresh start — Bearo won’t use anything above this line.' (FRESH_START in the daemon and the web app):
+ * 'Fresh start — Clara won’t use anything above this line.' (FRESH_START in the daemon and the web app):
  * a chat's context begins after the latest one. (This package holds types only.)
  */
 
@@ -400,12 +402,12 @@ export interface Chat {
   updatedAt: number;
   /** Start of the last user message, for the chat list. */
   preview: string | null;
-  /** How much Bearo asks before acting in this chat (and in tasks it starts). The main chat is always 'normal'. */
+  /** How much Clara asks before acting in this chat (and in tasks it starts). The main chat is always 'normal'. */
   mode: ChatMode;
 }
 
 /**
- * A chat's permission mode. Only the user sets it (in the app); Bearo can't change it.
+ * A chat's permission mode. Only the user sets it (in the app); Clara can't change it.
  *   readonly  reads, searches and browses; anything that would need approval is refused, and nothing is saved
  *   ask       asks before every change, including clicks, typing, notes, files and drafts; Custom Rules don't apply
  *   normal    the usual tiers: reads run, Custom Rules pre-approve, everything else asks
@@ -739,7 +741,7 @@ export type RuleOp =
   | 'domain_in';
 
 export interface RuleCondition {
-  /** Bearo path into the tool arguments, e.g. "attendees", "to", "url". */
+  /** Clara path into the tool arguments, e.g. "attendees", "to", "url". */
   field: string;
   op: RuleOp;
   value?: string | number | string[];
@@ -809,7 +811,7 @@ export interface OllamaModel {
   embeddingOnly: boolean;
   /** Runs on ollama.com, not this computer. */
   cloud: boolean;
-  /** Runs entirely on this computer's graphics card with the context Bearo needs; null when that can't be told. */
+  /** Runs entirely on this computer's graphics card with the context Clara needs; null when that can't be told. */
   fits: boolean | null;
 }
 
@@ -824,20 +826,20 @@ export interface OllamaPull {
   error: string | null;
 }
 
-/** GET /api/ollama: Ollama on this computer, and whether Bearo uses it. */
+/** GET /api/ollama: Ollama on this computer, and whether Clara uses it. */
 export interface OllamaStatus {
   /** http://127.0.0.1:11434 */
   url: string;
-  /** The server is on this computer, so Bearo can offer to install or start it. */
+  /** The server is on this computer, so Clara can offer to install or start it. */
   local: boolean;
   installed: boolean;
   running: boolean;
   version: string | null;
-  /** Bearo's local model server is this Ollama. */
+  /** Clara's local model server is this Ollama. */
   connected: boolean;
-  /** Bearo's local model server is something else (LM Studio, vLLM…). */
+  /** Clara's local model server is something else (LM Studio, vLLM…). */
   otherServer: boolean;
-  /** The model Bearo uses from it by default, when connected. */
+  /** The model Clara uses from it by default, when connected. */
   model: string | null;
   /** The model to start with: can use tools, runs here, fits on the graphics card. */
   suggested: string | null;
@@ -942,6 +944,8 @@ export interface CredentialStatus {
 export interface CredentialTest {
   ok: boolean;
   message: string;
+  /** The service said the key itself is wrong (not offline, busy or rate-limited): safe to throw away. */
+  rejected?: boolean;
 }
 
 export interface CredentialSaveResult {
@@ -1013,6 +1017,74 @@ export interface Bootstrap {
   workspace: Workspace;
   trackers: Trackers;
   telegram: { configured: boolean; connected: boolean; botUsername: string | null };
+  /** First-run setup was finished (or this install already worked before it existed). */
+  setupDone: boolean;
+}
+
+// ─── Updates, error reports, sharing ─────────────────────────────────────────
+
+/**
+ * GET /api/updates. Clara installed with git updates herself from GitHub's main branch: she checks every few hours
+ * and installs when idle, going back to the old version if the new one doesn't start.
+ */
+export interface UpdateStatus {
+  /** Installed with git from a repo she can check. */
+  available: boolean;
+  /** Install updates on her own when idle. */
+  auto: boolean;
+  /** This copy's commit, e.g. "85ae1ad · 2026-12-07". */
+  version: string | null;
+  branch: string | null;
+  checkedAt: number | null;
+  /** New commits on GitHub not installed yet. */
+  behind: number;
+  /** Why she won't install now (local changes, not on main, a task is running…), or null. */
+  blocked: string | null;
+  state: 'idle' | 'checking' | 'installing';
+  lastError: string | null;
+  lastUpdate: { from: string; to: string; at: number; ok: boolean; changes: string[]; error: string | null } | null;
+}
+
+/** GET /api/reports: error reports filed as issues in a private GitHub repo you share. */
+export interface ReportsStatus {
+  enabled: boolean;
+  /** "owner/name" of the private repo. */
+  repo: string | null;
+  /** Who the reports say they're from. */
+  name: string | null;
+  tokenSet: boolean;
+  recent: { at: number; title: string; url: string | null }[];
+  lastError: string | null;
+}
+
+/** PUT /api/reports */
+export interface ReportsInput {
+  enabled?: boolean;
+  repo?: string;
+  name?: string;
+  /** Sent only when changed; never sent back. */
+  token?: string;
+}
+
+/** What a shared file (.clara-share) holds, as shown before importing it. */
+export interface SharePreview {
+  kind: 'plugin' | 'skill' | 'connector';
+  name: string;
+  title: string;
+  description: string;
+  from: string | null;
+  createdAt: number;
+  /** Files it would add (plugins and skills), with sizes. */
+  files: { path: string; size: number }[];
+  /** A plugin's tools, and whether each asks before running. */
+  tools: { name: string; description: string; asks: boolean }[];
+  /** A connector: what it runs or connects to, and the keys you'll need to fill in (values are never shared). */
+  connector: { transport: 'stdio' | 'http'; command: string | null; url: string | null; catalog: string | null; keys: string[] } | null;
+  /** A skill's instructions, to read before adding it. */
+  text: string | null;
+  /** Something with this name is already installed (importing replaces it). */
+  replaces: boolean;
+  warnings: string[];
 }
 
 // ─── Trackers: web watches, bills & subscriptions, packages, follow-ups ──────
@@ -1020,7 +1092,7 @@ export interface Bootstrap {
 export type TrackerKind = 'watch' | 'bill' | 'shipment' | 'followup';
 
 /**
- * A page Bearo checks on a schedule.
+ * A page Clara checks on a schedule.
  *   change   — anything in the (focused) text changed
  *   appears  — `target` text shows up (e.g. "In stock", "Seats available")
  *   vanishes — `target` text disappears (e.g. "Sold out")
@@ -1039,7 +1111,7 @@ export interface Watch {
   /** price: alert at or below this amount. */
   threshold: number | null;
   intervalMinutes: number;
-  /** Load in Bearo's Chrome (JavaScript-heavy or signed-in pages) instead of a plain fetch. */
+  /** Load in Clara's Chrome (JavaScript-heavy or signed-in pages) instead of a plain fetch. */
   useBrowser: boolean;
   enabled: boolean;
   /** Last reading: a short excerpt, or the price as text. */
@@ -1149,7 +1221,7 @@ export interface FollowUp {
   sentAt: number;
   remindAt: number;
   status: 'waiting' | 'replied' | 'nudged' | 'dismissed';
-  /** Draft id of the prepared follow-up, if Bearo wrote one. */
+  /** Draft id of the prepared follow-up, if Clara wrote one. */
   draftId: string | null;
   createdAt: number;
   updatedAt: number;
@@ -1256,7 +1328,7 @@ export interface PluginInfo {
   hasCode: boolean;
   /** The "my-skills" plugin, edited in the app. */
   editable: boolean;
-  /** Required secrets still empty: its tools stay hidden from Bearo until they're set. */
+  /** Required secrets still empty: its tools stay hidden from Clara until they're set. */
   missingSecrets: string[];
   lastError: string | null;
   /** Test files in its tests folder (run them from the Plugins page). */
@@ -1269,7 +1341,7 @@ export interface PluginsSnapshot {
   /** Its README.md: the guide for people and coding agents. */
   guide: string;
   plugins: PluginInfo[];
-  /** "Coding agents can run tests" is on: bearo-dev.mjs may start test runs. */
+  /** "Coding agents can run tests" is on: clara-dev.mjs may start test runs. */
   devTests: boolean;
 }
 
@@ -1324,7 +1396,7 @@ export interface PluginTestResult {
   error: string | null;
   checks: PluginTestCheck[];
   steps: PluginTestStep[];
-  /** Bearo's final reply. */
+  /** Clara's final reply. */
   reply: string;
   /** Where the sandbox tab ended up. */
   url: string | null;
@@ -1369,4 +1441,68 @@ export interface SkillInput {
 
 export interface SkillSource extends SkillInput {
   plugin: string;
+}
+
+/** What you can put in an invite for your partner (only what this Clara has). */
+export interface InviteOptions {
+  from: string | null;
+  /** AI keys set here, by key name, with the provider's name. */
+  ai: { key: 'ANTHROPIC_API_KEY' | 'OPENAI_API_KEY' | 'GEMINI_API_KEY'; label: string; set: boolean }[];
+  google: boolean;
+  microsoft: boolean;
+  /** Error reports: the repo, or why they can't go in the invite. */
+  reports: { repo: string | null; usable: boolean; why: string | null };
+  profiles: { id: string; name: string; description: string | null }[];
+  items: { kind: 'plugin' | 'skill' | 'connector'; name: string; title: string; plugin?: string }[];
+  accounts: { id: string; type: string; email: string | null; profile: string }[];
+  /** The line your partner pastes to install Clara. */
+  installLine: string;
+}
+
+export interface InviteRequest {
+  to: string;
+  from: string;
+  /** "mine": a copy of the key set here; "new": a key made for them (`key`); "none". */
+  ai: { mode: 'mine' | 'new' | 'none'; key?: string; which?: string };
+  google: boolean;
+  microsoft: boolean;
+  reports: boolean;
+  profiles: string[];
+  notes: string | null;
+  notesProfile: string | null;
+  items: { kind: 'plugin' | 'skill' | 'connector'; name: string; plugin?: string }[];
+  accounts: string[];
+}
+
+/** What an invite will set up, shown before it's used. */
+export interface InvitePreview {
+  from: string;
+  to: string;
+  createdAt: number;
+  /** The AI provider whose key it brings, and whether you already have one (yours is kept). */
+  ai: string | null;
+  aiKept: boolean;
+  google: boolean;
+  microsoft: boolean;
+  reports: string | null;
+  profiles: string[];
+  notes: boolean;
+  items: SharePreview[];
+  accounts: { type: string; email: string | null; profile: string }[];
+  /** The file's name, when Clara found it in Downloads, Desktop or Documents. */
+  file: string | null;
+}
+
+export interface InviteResult {
+  done: string[];
+  warnings: string[];
+}
+
+/** After an invite: the accounts and catalog connectors your partner uses, to suggest in setup. */
+export interface InviteSuggestions {
+  from: string | null;
+  accounts: { type: string; email: string | null; profile: string }[];
+  catalog: string[];
+  /** The invite file was found on disk and is still there (it has keys in it). */
+  fileLeft: boolean;
 }

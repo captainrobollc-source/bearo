@@ -73,6 +73,8 @@ export interface DotState {
   trackers: TrackerState;
   dropzonePath: string;
   telegram: Bootstrap['telegram'];
+  /** First-run setup finished (true until the bootstrap says otherwise, so it never flashes up). */
+  setupDone: boolean;
   /** The main chat and any sub-chats. */
   chats: Dict<Chat>;
   mainChatId: string;
@@ -89,7 +91,7 @@ export interface DotState {
 /** Route id of a sub-chat that doesn't exist until its first message is sent. */
 export const NEW_CHAT = 'new';
 /** Must match FRESH_START in the daemon (store/chats.ts). */
-export const FRESH_START = 'Fresh start — Bearo won’t use anything above this line.';
+export const FRESH_START = 'Fresh start — Clara won’t use anything above this line.';
 
 export const useDot = create<DotState>(() => ({
   ready: false,
@@ -117,6 +119,7 @@ export const useDot = create<DotState>(() => ({
   trackers: emptyTrackers(),
   dropzonePath: '',
   telegram: { configured: false, connected: false, botUsername: null },
+  setupDone: true,
   chats: {},
   mainChatId: 'main',
   moreHistory: {},
@@ -169,6 +172,7 @@ export function hydrate(b: Bootstrap) {
     trackers: trackersFrom(b.trackers),
     dropzonePath: b.dropzonePath,
     telegram: b.telegram,
+    setupDone: b.setupDone ?? true,
     chats,
     plugins: b.plugins ?? null,
     mainChatId: b.mainChatId ?? 'main',
@@ -482,6 +486,7 @@ export const store = {
   upsertConnector: (c: ConnectorStatus) => upsert('connectors', c),
   setSettings: (st: Settings) => set({ settings: st }),
   setStatus: (st: DaemonStatus) => set({ status: st }),
+  setSetupDone: (done: boolean) => set({ setupDone: done }),
   upsertTracker,
   removeTracker,
   setTrackers: (t: Trackers) => set({ trackers: trackersFrom(t) }),

@@ -15,6 +15,7 @@ export function supervisorPipe(): string {
     .update(process.platform === 'win32' ? dir.toLowerCase() : dir)
     .digest('hex')
     .slice(0, 16);
+  // Named when Clara was called Bearo; kept so a new version can still reach (and stop) one already running.
   if (process.platform === 'win32') return `\\\\.\\pipe\\bearo-supervisor-${id}`;
   return path.join(process.env.XDG_RUNTIME_DIR || os.tmpdir(), `bearo-supervisor-${id}.sock`);
 }

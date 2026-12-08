@@ -71,7 +71,7 @@ export class Runner {
     for (const t of liveTasks()) {
       if (t.status === 'running' && t.foreground && now() - t.updatedAt > RESUME_REPLY_WITHIN_MS) {
         // Resuming it now would act on a request the user may have moved on from.
-        const text = 'Bearo restarted in the middle of this reply, so I stopped there. Send the message again if you still want it.';
+        const text = 'Clara restarted in the middle of this reply, so I stopped there. Send the message again if you still want it.';
         addMessage({ role: 'assistant', text, profileIds: t.profileIds, source: t.replyChannel === 'telegram' ? 'telegram' : 'app', chatId: t.chatId });
         this.finish(t, 'failed', text);
         continue;
@@ -117,10 +117,10 @@ export class Runner {
         this.abortReason.set(id, 'global');
         ac.abort(new AbortError('Paused'));
       }
-      hub.notice({ level: 'warning', title: 'Bearo is paused', body: 'All background work is halted until you resume.' });
+      hub.notice({ level: 'warning', title: 'Clara is paused', body: 'All background work is halted until you resume.' });
     } else {
       for (const t of liveTasks()) if (t.status === 'queued') this.enqueue(t.id);
-      hub.notice({ level: 'success', title: 'Bearo resumed' });
+      hub.notice({ level: 'success', title: 'Clara resumed' });
     }
     hub.emit('status.dirty');
   }
@@ -501,7 +501,7 @@ export class Runner {
         .replace(/[.\s]+$/, '') || signals.join('; ') || 'there was no clear progress';
     checks.last = `${verdict}: ${reason}`;
     addStep(task.id, 'info', `Progress check after ${n} steps: ${verdict === 'continue' ? 'on track' : verdict === 'finish' ? 'has enough, wrapping up' : 'stuck or off track'} — ${truncate(reason, 160)}`);
-    const note = (text: string) => task.state.messages.push({ role: 'user', content: `[Bearo progress check] ${text}` });
+    const note = (text: string) => task.state.messages.push({ role: 'user', content: `[Clara progress check] ${text}` });
     if (verdict === 'continue') {
       checks.nextAt = n + every;
       const advice = String(v?.advice ?? '').trim();
@@ -530,8 +530,8 @@ export class Runner {
   private async closingReport(task: TaskRecord, w: NonNullable<TaskRecord['state']['wrapUp']>, signal: AbortSignal, ceiling = false) {
     const instruction =
       w.verdict === 'finish'
-        ? `[Bearo] Time to report. Do not call any tools. Give the user the result of their request now: what you found (the numbers, names and links that matter), and anything still pending.`
-        : `[Bearo] Stop here: ${ceiling ? w.reason : `a progress check found that ${w.reason}`}. Do not call any tools. Tell the user briefly what you got done (with the numbers, names and links that matter), what stopped you, and what they could do next. They can say "keep going" to have you try again.`;
+        ? `[Clara] Time to report. Do not call any tools. Give the user the result of their request now: what you found (the numbers, names and links that matter), and anything still pending.`
+        : `[Clara] Stop here: ${ceiling ? w.reason : `a progress check found that ${w.reason}`}. Do not call any tools. Tell the user briefly what you got done (with the numbers, names and links that matter), what stopped you, and what they could do next. They can say "keep going" to have you try again.`;
     const fallback =
       w.verdict === 'finish'
         ? "I've got what I could; ask me for the details and I'll pull them together."
@@ -592,7 +592,7 @@ export class Runner {
       if (this.globalPaused) throw new PausedError();
       const call = p.calls[p.index]!;
       if (task.state.inFlight === call.id) {
-        // An approved action was running when Bearo stopped or the task was paused: it may already have happened.
+        // An approved action was running when Clara stopped or the task was paused: it may already have happened.
         task.state.inFlight = undefined;
         task.state.messages.push({
           role: 'tool',
@@ -1021,7 +1021,7 @@ export function workLog(msgs: LlmMessage[], goal = '', maxChars = 7000): string 
     if (m.role === 'user') {
       const t = textOf(m.content);
       if (t.startsWith('[Summary of earlier progress]')) lines.push(`(earlier work) ${flat(t, 1500)}`);
-      else if (t.startsWith('[Bearo')) lines.push(`(note to the agent) ${flat(t, 240)}`);
+      else if (t.startsWith('[Clara') || t.startsWith('[Bearo')) lines.push(`(note to the agent) ${flat(t, 240)}`);
       continue;
     }
     if (m.role !== 'assistant') continue;

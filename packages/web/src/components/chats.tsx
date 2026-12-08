@@ -362,7 +362,7 @@ export function ChatActions({ chatId }: { chatId: string }) {
           <Dropdown open={open} align="right">
             <MenuItem icon={<RotateCcw size={15} />} onClick={go(() => void freshStart(chat))}>
               Fresh start
-              <span className="block text-[12px] leading-snug text-muted">Bearo ignores this chat above a divider. Memory and rules stay.</span>
+              <span className="block text-[12px] leading-snug text-muted">Clara ignores this chat above a divider. Memory and rules stay.</span>
             </MenuItem>
             {!chat.main && (
               <>

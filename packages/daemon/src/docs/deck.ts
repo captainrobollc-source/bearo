@@ -23,7 +23,7 @@ export interface SlideSpec {
   text?: string;
   bullets?: string[];
   notes?: string;
-  /** An image file (already checked to be one Bearo may read). */
+  /** An image file (already checked to be one Clara may read). */
   image?: string;
   caption?: string;
   chart?: ChartSpec;
@@ -485,7 +485,7 @@ export async function buildPptx(title: string, slides: SlideSpec[], look: DeckLo
   const pres = new PptxGenJS();
   pres.layout = 'LAYOUT_WIDE'; // 13.33 x 7.5 in
   pres.title = title;
-  pres.company = 'Bearo';
+  pres.company = 'Clara';
   const th = themeFor(look);
   slides.forEach((sl, index) => {
     const s = pres.addSlide();

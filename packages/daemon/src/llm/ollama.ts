@@ -12,7 +12,7 @@ import { LlmHttpError, type ChatParams, type ChatResult, type LlmMessage, type P
  * Ollama: find it on this computer, start it, list and download its models, and chat through its own API.
  *
  * Chats go to /api/chat rather than the OpenAI-compatible /v1: only the native API takes a context size, and Ollama's
- * default (4096 tokens on an 8 GB graphics card) is far smaller than Bearo's instructions and tools, which it would cut
+ * default (4096 tokens on an 8 GB graphics card) is far smaller than Clara's instructions and tools, which it would cut
  * without saying so. Any other local server keeps using /v1 as before.
  */
 
@@ -37,7 +37,7 @@ export function serverRoot(u: string): string {
   return s.replace(/\/v1$/, '');
 }
 
-/** Where Ollama listens when Bearo isn't pointed at it: OLLAMA_HOST (as Ollama reads it) or its default. */
+/** Where Ollama listens when Clara isn't pointed at it: OLLAMA_HOST (as Ollama reads it) or its default. */
 function defaultRoot(): string {
   const h = process.env.OLLAMA_HOST?.trim();
   if (!h) return OLLAMA_DEFAULT_URL;
@@ -246,7 +246,7 @@ export function gpuMemory(): number | null {
 }
 
 /**
- * Whether a model of this download size runs entirely on the graphics card with the context Bearo needs (16-32K),
+ * Whether a model of this download size runs entirely on the graphics card with the context Clara needs (16-32K),
  * leaving room for what else is on screen. Measured on an 8 GB card: qwen3.5:4b (3.3 GB) fits with 32K; qwen3.5:9b
  * (6.6 GB) doesn't, even with 16K. Null when the card's memory isn't known.
  */
@@ -271,7 +271,7 @@ async function recommended(root: string): Promise<Set<string>> {
 }
 
 /**
- * The model to start with. It must use tools (Bearo's agent needs them) and run on this computer; then one that fits on
+ * The model to start with. It must use tools (Clara's agent needs them) and run on this computer; then one that fits on
  * the graphics card, since one that doesn't runs several times slower; among those, one Ollama recommends, else the
  * biggest. With the card's memory unknown, the biggest up to 10 GB.
  */
@@ -309,7 +309,7 @@ export async function runningModels(root: string): Promise<Array<{ name: string;
 
 let pull: OllamaPull | null = null;
 
-/** The Ollama Bearo uses (when its local server is Ollama), else the one on this computer. */
+/** The Ollama Clara uses (when its local server is Ollama), else the one on this computer. */
 async function activeRoot(): Promise<{ root: string; version: string | null; configured: string | null }> {
   const configured = env.localBaseUrl ? serverRoot(env.localBaseUrl) : null;
   const configuredVersion = configured ? await versionAt(configured, true) : null;

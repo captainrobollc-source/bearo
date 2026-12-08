@@ -70,7 +70,7 @@ export function defaultGate(tool: ToolDef, args: Args, ctx: ToolContext): Gate {
     kind: 'generic',
     title: tool.title(args),
     summary: tool.description.split('\n')[0]!,
-    reason: 'This action changes something outside Bearo.',
+    reason: 'This action changes something outside Clara.',
     payload: { ...args },
     editable: [],
     whitelistable: tool.whitelistable !== false,
@@ -118,7 +118,7 @@ export function planCovers(task: TaskRecord | undefined, gate: Gate): boolean {
   return !!host && hostMatches(host, plan.hosts);
 }
 
-export const ASK_FIRST_REASON = 'This chat is set to Ask first, so Bearo checks with you before changing anything.';
+export const ASK_FIRST_REASON = 'This chat is set to Ask first, so Clara checks with you before changing anything.';
 
 function toolMatches(pattern: string, name: string) {
   return pattern.endsWith('*') ? name.startsWith(pattern.slice(0, -1)) : pattern === name;

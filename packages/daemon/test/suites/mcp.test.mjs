@@ -59,8 +59,17 @@ expectThrow(() => planInstall('home-assistant', { values: { url: 'ftp://ha.local
   report(Object.keys(p.env).length === 2 && p.transport === 'stdio', 'Trello: both keys become env vars');
   report(CATALOG.filter((d) => d.npx).every((d) => d.npx.some((a) => /@\d+\.\d+\.\d+$/.test(a))), 'every npx package is pinned to a version');
 }
+{
+  expectThrow(() => planInstall('vapi', { values: {} }), /required/, 'Vapi without a key refused');
+  const p = planInstall('vapi', { values: { VAPI_TOKEN: ' vapi-private-key ' } });
+  report(p.transport === 'stdio' && p.env.VAPI_TOKEN === 'vapi-private-key' && Object.keys(p.env).length === 1, 'Vapi: the private key becomes VAPI_TOKEN, and nothing else is set');
+  report(p.toolTiers.list_calls === 1 && p.toolTiers.get_call === 1 && p.toolTiers.list_assistants === 1, 'Vapi: reading calls and transcripts runs on its own');
+  report(['create_call', 'update_assistant', 'update_phone_number', 'create_phone_number', 'create_tool', 'update_tool', 'run_simulations'].every((t) => p.toolTiers[t] === 3 && p.alwaysAsk.includes(t)), 'Vapi: calls, the assistant, its tools, numbers and test runs always ask and can’t be pre-approved');
+  const v = catalogEntries([]).find((e) => e.id === 'vapi');
+  report(v.profileHint === 'business' && /callers/.test(v.risk) && /bills/.test(v.cost), 'Vapi: suggested for the business profile, with its risk and cost shown');
+}
 
-// ── Bearo's own keys stay out of server programs ──
+// ── Clara's own keys stay out of server programs ──
 {
   process.env.ANTHROPIC_API_KEY = 'sk-ant-LEAK';
   process.env.TELEGRAM_BOT_TOKEN = '123:LEAK';
@@ -117,6 +126,21 @@ const before = config.mcp.servers.length;
   await settle(info.name, 30_000);
   await wsp.deleteMcpServer(info.name);
   report((await keychainGet(stored.slice(9))) == null, 'removing the server deletes its token');
+}
+// ── Vapi's own server, started with a made-up key: every tool it offers is one the catalog has judged ──
+{
+  const info = await wsp.installCatalogServer('vapi', { values: { VAPI_TOKEN: 'not-a-real-vapi-key' }, profiles: [] });
+  const st = await settle(info.name);
+  report(st?.state === 'connected' && st.tools.length > 20, 'Vapi’s server starts through npx', `${st?.state}: ${st?.detail}`);
+  const def = CATALOG.find((d) => d.id === 'vapi');
+  const unjudged = (st?.tools ?? []).filter((t) => !def.readTools.includes(t) && !def.writeTools.includes(t));
+  report(st?.tools.length > 0 && unjudged.length === 0, 'every Vapi tool is listed as reading or changing things', unjudged.join(', '));
+  const tool = (t) => getTool(`mcp__${info.name.replace(/[^a-zA-Z0-9_-]/g, '_')}__${t}`);
+  const call = tool('create_call');
+  report(!!call && call.tier === 3 && !!call.gate && call.whitelistable === false, 'placing a call asks first, every time');
+  const list = tool('list_calls');
+  report(!!list && list.tier === 1 && !list.gate, 'listing calls runs without asking');
+  await wsp.deleteMcpServer(info.name);
 }
 report(config.mcp.servers.length === before, 'cleanup left no servers behind');
 

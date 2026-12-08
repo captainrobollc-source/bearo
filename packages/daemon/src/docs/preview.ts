@@ -1,5 +1,5 @@
 /**
- * A picture of a file Bearo made, for the model to look at before telling the user it's done: its pages (or slides)
+ * A picture of a file Clara made, for the model to look at before telling the user it's done: its pages (or slides)
  * side by side in one image. PDFs are drawn with pdf.js in the headless browser; Word, PowerPoint and Excel files are
  * first turned into a PDF by LibreOffice when it's installed (without it they get no preview). A workbook is shown
  * as it would print: each sheet fitted to the page width.
@@ -35,7 +35,7 @@ export async function pdfSheet(pdf: Buffer, opts: { max?: number; cols?: number;
   const b = await chromium.launch({ headless: true, channel: config.browser.executablePath ? undefined : config.browser.channel, executablePath: config.browser.executablePath });
   try {
     const page = await b.newPage({ viewport: { width: cols * (cell + 10) + 10, height: 800 } });
-    await page.route('http://preview.bearo/**', (r) => {
+    await page.route('http://preview.clara/**', (r) => {
       const p = decodeURIComponent(new URL(r.request().url()).pathname);
       if (p === '/') {
         return r.fulfill({
@@ -47,7 +47,7 @@ export async function pdfSheet(pdf: Buffer, opts: { max?: number; cols?: number;
       const f = path.join(dist, path.basename(p));
       return /\.mjs$/.test(f) && fs.existsSync(f) ? r.fulfill({ contentType: 'text/javascript', body: fs.readFileSync(f) }) : r.fulfill({ status: 404, body: '' });
     });
-    await page.goto('http://preview.bearo/');
+    await page.goto('http://preview.clara/');
     const pages = await page.evaluate(
       async ({ max, cell, cols }) => {
         const { getDocumentProxy } = await import('/index.mjs' as string);

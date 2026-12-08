@@ -752,7 +752,7 @@ export function friendlyMailError(e: unknown, side: 'incoming' | 'outgoing', hos
   if (err?.code === 'ENOTFOUND' || err?.code === 'EDNS' || /ENOTFOUND|getaddrinfo/i.test(msg)) return `${where} server “${host}” wasn’t found — check the spelling.`;
   if (/ECONNREFUSED|ETIMEDOUT|ETIMEOUT|timed? ?out|ECONNRESET/i.test(`${err?.code} ${msg}`)) return `Couldn’t reach the ${side} server ${host ?? ''} — check the server and port.`;
   if (/STARTTLS|requireTLS|doesn.t support (TLS|STARTTLS)/i.test(msg))
-    return `${where}: the server doesn’t offer an encrypted connection on this port, so Bearo won’t send your password over it. Use the SSL port (993 for IMAP, 465 for SMTP) with SSL on.`;
+    return `${where}: the server doesn’t offer an encrypted connection on this port, so Clara won’t send your password over it. Use the SSL port (993 for IMAP, 465 for SMTP) with SSL on.`;
   if (/certificate|SSL|TLS|wrong version number/i.test(msg))
     return `${where}: secure connection failed — check the SSL switch matches the port (993 and 465 use SSL from the start; 143 and 587 switch to it with STARTTLS).`;
   return `${where}: ${(err?.message ?? String(e)).slice(0, 200)}`;

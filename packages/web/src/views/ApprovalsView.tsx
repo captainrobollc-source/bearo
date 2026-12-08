@@ -648,7 +648,7 @@ function ApprovalCard({ approval, focused }: { approval: Approval; focused: bool
             <div className="mt-3">
               <Input
                 autoFocus
-                placeholder="Optional note for Bearo (why, or what to do instead)"
+                placeholder="Optional note for Clara (why, or what to do instead)"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 onKeyDown={(e) => {
@@ -718,7 +718,7 @@ export function ApprovalsView({ route }: { route: Route }) {
         />
         {ready && pending.length === 0 && (
           <div className="mb-8 rounded-2xl border border-line">
-            <EmptyState icon={<Inbox size={26} />} title="You're all caught up" body="When Bearo needs a yes before sending, booking, submitting or sharing, it'll show up here." />
+            <EmptyState icon={<Inbox size={26} />} title="You're all caught up" body="When Clara needs a yes before sending, booking, submitting or sharing, it'll show up here." />
           </div>
         )}
         <div className="flex flex-col gap-4">

@@ -1,7 +1,7 @@
 // Runs one Python job inside Deno with no permissions beyond reading Python itself and its libraries: no network,
-// no writing to disk, no environment, no programs, no native code. Bearo starts it with those flags; this file only
+// no writing to disk, no environment, no programs, no native code. Clara starts it with those flags; this file only
 // does the work. Input: one JSON job on stdin. Output: one JSON result line on stdout, after MARK.
-const MARK = '\u0000BEARO_RESULT\u0000';
+const MARK = '\u0000CLARA_RESULT\u0000';
 const MAX_STREAM = 100_000;
 const MAX_FILES = 20;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;

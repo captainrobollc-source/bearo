@@ -73,7 +73,7 @@ const isParseError = (e: unknown) => e instanceof TelegramError && e.code === 40
 /** Messages that couldn't be sent because Telegram was unreachable: sent when it answers again, if still recent. */
 const OUTBOX_MAX = 30;
 const OUTBOX_KEEP_MS = 6 * 60 * 60_000;
-/** Swipe-replies to Bearo's messages are routed by message id; kept across restarts. */
+/** Swipe-replies to Clara's messages are routed by message id; kept across restarts. */
 const QUESTIONS_KEY = 'telegram.questions';
 const QUESTIONS_MAX = 300;
 interface TgUpdate {
@@ -341,7 +341,7 @@ class TelegramBridge {
       this.botUsername = me.username;
       await this.call('setMyCommands', {
         commands: [
-          { command: 'status', description: 'What Bearo is doing' },
+          { command: 'status', description: 'What Clara is doing' },
           { command: 'new', description: 'Fresh start: forget the conversation so far' },
           { command: 'tasks', description: 'Live tasks' },
           { command: 'approvals', description: 'Pending approvals' },
@@ -485,7 +485,7 @@ class TelegramBridge {
       case 'start':
       case 'help':
         await this.send(
-          `Hi — I'm Bearo. Message me tasks, forward receipts/screenshots/PDFs, or send voice notes.\n\nPrefix with <code>#${config.profiles[0]?.id}</code> (or use /profile) to pick an account context.\n/new starts the conversation fresh (memory and rules stay).\n/status · /tasks · /approvals · /pause · /resume · /heartbeat`,
+          `Hi — I'm Clara. Message me tasks, forward receipts/screenshots/PDFs, or send voice notes.\n\nPrefix with <code>#${config.profiles[0]?.id}</code> (or use /profile) to pick an account context.\n/new starts the conversation fresh (memory and rules stay).\n/status · /tasks · /approvals · /pause · /resume · /heartbeat`,
           {},
           true,
         );
@@ -632,7 +632,7 @@ class TelegramBridge {
       // drawn as dots in it), so the phone shows what the app shows.
       const shot = (a.payload as Record<string, unknown>).screenshot;
       if (a.kind === 'browser_action' && typeof shot === 'string' && shot) {
-        await this.sendPhoto(shot, `What Bearo sees: ${truncate(String((a.payload as Record<string, unknown>).url ?? ''), 200)}`).catch((e) =>
+        await this.sendPhoto(shot, `What Clara sees: ${truncate(String((a.payload as Record<string, unknown>).url ?? ''), 200)}`).catch((e) =>
           log.warn(`approval screenshot not sent: ${(e as Error).message}`),
         );
       }

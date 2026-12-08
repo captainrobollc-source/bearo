@@ -6,7 +6,7 @@ import { paths } from './config.js';
 export let dbRecovered: string | null = null;
 
 /**
- * Open the database. One that is damaged (not a database, or corrupt) would stop Bearo from starting at all, and
+ * Open the database. One that is damaged (not a database, or corrupt) would stop Clara from starting at all, and
  * the supervisor would restart it forever: it is moved aside (kept, with its journal files) and a fresh one made.
  */
 function open(): Database.Database {
@@ -26,7 +26,7 @@ function open(): Database.Database {
         /* leave it */
       }
     }
-    dbRecovered = `The database couldn't be read (${code}), so Bearo started with a fresh one: tasks, chat history and trackers are empty. The damaged file is ${aside}.`;
+    dbRecovered = `The database couldn't be read (${code}), so Clara started with a fresh one: tasks, chat history and trackers are empty. The damaged file is ${aside}.`;
     return new Database(paths.db);
   }
 }

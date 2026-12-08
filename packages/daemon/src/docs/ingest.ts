@@ -222,7 +222,7 @@ async function process(rec: DocFull, classifyProfile: boolean) {
     });
     hub.emit('document.ready', docs.get(rec.id));
   } catch (e) {
-    log.warn(`ingest ${rec.name} failed`, errMsg(e));
+    log.warn(`ingest “${rec.name}” failed`, errMsg(e));
     docs.update(rec.id, { status: 'error', error: errMsg(e) });
     updateActivity(act.id, { status: 'error', summary: truncate(errMsg(e), 100) });
   }
@@ -269,7 +269,7 @@ export function startDropzone() {
         log.warn(`dropzone ${rel}: ${Math.round(size / 1048576)} MB is over the ${MAX_DROP / 1048576} MB limit; moved to .processed/_too-big`);
         hub.notice({
           level: 'warning',
-          title: 'File too big for Bearo',
+          title: 'File too big for Clara',
           body: `${path.basename(file)} is over ${MAX_DROP / 1048576} MB, so it wasn't read. It was moved to the dropzone's .processed/_too-big folder.`,
         });
         return;

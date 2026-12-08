@@ -225,7 +225,7 @@ export async function readXlsx(buf: Buffer): Promise<string> {
     total += block.length;
     if (total > MAX_TEXT) break;
   }
-  const note = worked ? `(The file was saved without its formula results; Bearo worked out ${worked}. Excel works them out again when it opens the file.)\n\n` : '';
+  const note = worked ? `(The file was saved without its formula results; Clara worked out ${worked}. Excel works them out again when it opens the file.)\n\n` : '';
   const text = note + parts.join('\n\n');
   return text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}\n… (workbook cut off here)` : text;
 }

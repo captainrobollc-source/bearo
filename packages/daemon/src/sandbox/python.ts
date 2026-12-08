@@ -3,7 +3,7 @@
  * internet, read or write this computer's files, read environment variables, start programs or load native code;
  * Deno refuses all of that even if the Python code reaches into JavaScript. Files go in and out as data.
  *
- * Libraries are downloaded once by Bearo itself (never by the sandbox) and checked against the hashes Pyodide and
+ * Libraries are downloaded once by Clara itself (never by the sandbox) and checked against the hashes Pyodide and
  * PyPI publish before they're kept.
  */
 import { spawn } from 'node:child_process';
@@ -215,7 +215,7 @@ export interface PythonRun {
   timedOut: boolean;
 }
 
-const MARK = '\u0000BEARO_RESULT\u0000';
+const MARK = '\u0000CLARA_RESULT\u0000';
 export const MAX_TIMEOUT_S = 300;
 let running = 0;
 const waiting: Array<() => void> = [];
@@ -305,7 +305,7 @@ async function runOnce(code: string, files: PythonFile[], opts: { timeoutMs?: nu
   const started = Date.now();
   const timeoutMs = Math.min(MAX_TIMEOUT_S * 1000, Math.max(5_000, opts.timeoutMs ?? 60_000));
   return new Promise<PythonRun>((resolve, reject) => {
-    // Nothing of Bearo's environment (API keys, tokens) goes in: only what Windows needs to start a process.
+    // Nothing of Clara's environment (API keys, tokens) goes in: only what Windows needs to start a process.
     const env: Record<string, string> = { DENO_DIR: denoDir, DENO_NO_UPDATE_CHECK: '1', NO_COLOR: '1' };
     for (const k of ['SystemRoot', 'SYSTEMROOT', 'windir']) if (process.env[k]) env[k] = process.env[k]!;
     const child = spawn(denoPath(), args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });

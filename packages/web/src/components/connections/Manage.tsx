@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronRight, KeyRound, Loader2, Pencil, Plus, RefreshCw, Star, Trash2, X } from 'lucide-react';
+import { ChevronRight, KeyRound, Loader2, Pencil, Plus, RefreshCw, Share2, Star, Trash2, X } from 'lucide-react';
 import { motion } from 'framer-motion';
 import type { ConnectorStatus, McpServerInfo, McpServerInput, Profile, SavedLogin, Settings } from '@dot/shared';
 import clsx from 'clsx';
@@ -9,6 +9,7 @@ import { ProfileDot } from '../pills';
 import { Button, Chip, Collapse, IconButton, Input, Modal, Segmented, Textarea, Toggle, spring } from '../ui';
 import { ErrorNote, Field, ProfileSelect } from './ConnectFlow';
 import { McpCatalog } from './McpCatalog';
+import { ImportShareButton, shareItem } from '../Share';
 import { ProviderMark } from './providers';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong');
@@ -51,11 +52,11 @@ function LoginModal({ open, onClose, editing }: { open: boolean; onClose: () => 
         }}
       >
         <p className="-mt-1 text-[13px] leading-snug text-muted">
-          Bearo can type these into a website’s sign-in form for you. The AI only sees the login’s name: your password goes straight from your keychain into the page.
+          Clara can type these into a website’s sign-in form for you. The AI only sees the login’s name: your password goes straight from your keychain into the page.
         </p>
         {!editing && <ProfileSelect value={profileId} onChange={setProfileId} />}
         {!editing && (
-          <Field label="Name" hint="What Bearo calls it, e.g. amazon or school-portal">
+          <Field label="Name" hint="What Clara calls it, e.g. amazon or school-portal">
             <Input autoFocus value={name} placeholder="amazon" onChange={(e) => setName(e.target.value)} spellCheck={false} />
           </Field>
         )}
@@ -65,7 +66,7 @@ function LoginModal({ open, onClose, editing }: { open: boolean; onClose: () => 
         <Field label="Password" hint={editing ? 'Leave blank to keep the saved password.' : 'Or a 1Password reference like op://Private/Amazon/password'}>
           <Input type="password" value={value} placeholder={editing ? '••••••••••' : ''} onChange={(e) => setValue(e.target.value)} autoComplete="off" className="font-mono text-[13px]" />
         </Field>
-        <Field label="Only on these sites" hint="Bearo fills it here without asking; anywhere else it asks you first.">
+        <Field label="Only on these sites" hint="Clara fills it here without asking; anywhere else it asks you first.">
           <Input value={sites} placeholder="amazon.com, *.amazon.com" onChange={(e) => setSites(e.target.value)} spellCheck={false} />
         </Field>
         {err && <ErrorNote message={err} />}
@@ -104,7 +105,7 @@ export function SavedLogins() {
         {rows.length === 0 ? (
           <div className="flex items-center gap-3 px-4 py-3.5 text-[13.5px] text-muted">
             <KeyRound size={16} className="shrink-0" />
-            <span className="flex-1">No saved logins yet. Add one so Bearo can sign in to sites like your school portal or Amazon.</span>
+            <span className="flex-1">No saved logins yet. Add one so Clara can sign in to sites like your school portal or Amazon.</span>
           </div>
         ) : (
           rows.map(({ p, l }) => (
@@ -238,7 +239,7 @@ function McpModal({ open, onClose, server }: { open: boolean; onClose: () => voi
         }}
       >
         <p className="-mt-1 text-[13px] leading-snug text-muted">
-          MCP servers give Bearo extra tools (Notion, Linear, files, databases…). Tools that might change things ask for your approval unless the server marks them read-only.
+          MCP servers give Clara extra tools (Notion, Linear, files, databases…). Tools that might change things ask for your approval unless the server marks them read-only.
         </p>
         <Field label="Name">
           <Input autoFocus={!server} value={name} placeholder="notion" onChange={(e) => setName(e.target.value)} />
@@ -395,6 +396,9 @@ function McpRow({ s, onEdit }: { s: McpServerInfo; onEdit: () => void }) {
             <RefreshCw size={14} className={busy ? 'animate-spin' : undefined} />
           </IconButton>
         )}
+        <IconButton size="sm" label="Share as a file" onClick={() => void shareItem('connector', s.name)}>
+          <Share2 size={14} />
+        </IconButton>
         <IconButton size="sm" label="Edit" onClick={onEdit}>
           <Pencil size={14} />
         </IconButton>
@@ -429,10 +433,11 @@ export function McpServers() {
           servers.map((s) => <McpRow key={s.name} s={s} onEdit={() => open(s)} />)
         )}
       </div>
-      <div className="mt-2.5 px-1">
+      <div className="mt-2.5 flex flex-wrap gap-1 px-1">
         <Button size="sm" variant="ghost" icon={<Plus size={14} />} onClick={() => open(null)}>
           Add another server by hand
         </Button>
+        <ImportShareButton size="sm" />
       </div>
       <McpModal key={modal.key} open={modal.open} server={modal.server} onClose={() => setModal((m) => ({ ...m, open: false }))} />
     </>
@@ -482,7 +487,7 @@ function ProfileModal({ open, onClose, profile }: { open: boolean; onClose: () =
         <Field label="Name">
           <Input autoFocus value={name} placeholder="School" onChange={(e) => setName(e.target.value)} />
         </Field>
-        <Field label="What it’s for" hint="Helps Bearo pick the right profile for a request.">
+        <Field label="What it’s for" hint="Helps Clara pick the right profile for a request.">
           <Input value={description} placeholder="Classes at State U, Canvas, my .edu email" onChange={(e) => setDescription(e.target.value)} />
         </Field>
         <div>

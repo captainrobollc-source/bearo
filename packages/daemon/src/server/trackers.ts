@@ -26,7 +26,7 @@ const guard = <T>(fn: () => T): T => {
   }
 };
 
-const BILL_SCAN = `Find the user's bills and subscriptions in their email so Bearo can remind them before each one is due.
+const BILL_SCAN = `Find the user's bills and subscriptions in their email so Clara can remind them before each one is due.
 1. Search every email account in scope over the last 90 days. For Gmail use queries like: newer_than:90d (subscription OR renewal OR "renews on" OR invoice OR receipt OR "payment due" OR "amount due" OR statement OR autopay OR "auto-pay" OR billing). For other accounts try single words: invoice, subscription, renewal, receipt, statement.
 2. Open the promising messages (email_read). For each distinct payee or service, call bill_track ONCE with: name, kind (subscription if it charges automatically, otherwise bill), the latest amount, the next due or renewal date (if not stated, the last charge date plus one cycle), cadence, autopay, and where to manage it.
 3. Skip one-off purchases, refunds, and anything with no recurring or upcoming payment. Never record full card or account numbers (last 4 digits at most).

@@ -82,7 +82,7 @@ async function saveAsRule(title: string, body: string, profileId: string | null)
       body,
     });
     store.upsertMemory(res.note);
-    localNotice('success', 'Saved as a standing rule', 'Bearo will follow it from now on.');
+    localNotice('success', 'Saved as a standing rule', 'Clara will follow it from now on.');
     return true;
   } catch (err) {
     localNotice('warning', 'Could not save rule', err instanceof Error ? err.message : null);
@@ -239,7 +239,7 @@ function EmptyChat({ onPick, sub }: { onPick: (t: string) => void; sub: boolean 
       <h2 className="mt-5 text-[26px] font-semibold tracking-[-0.015em]">{sub ? 'New chat' : 'What should I keep an eye on?'}</h2>
       <p className="mt-2 max-w-md text-[15px] text-muted">
         {sub
-          ? 'This chat starts with fresh context: Bearo won’t see your other chats here. Your memory notes, standing rules and connections still apply.'
+          ? 'This chat starts with fresh context: Clara won’t see your other chats here. Your memory notes, standing rules and connections still apply.'
           : 'I check your accounts on a heartbeat, work in the background, and ask before anything that leaves your machine.'}
       </p>
       {!llmReady && (
@@ -537,11 +537,11 @@ export function ChatView({ chatId }: { chatId: string }) {
               {rewind.m.role === 'user' ? 'This message' : 'Everything after this reply'}
               {rewind.m.role === 'user' && rewind.after > 0 ? ` and the ${rewind.after === 1 ? 'message' : `${rewind.after} messages`} after it` : ''}
               {rewind.m.role !== 'user' && rewind.after > 0 ? ` (${rewind.after === 1 ? '1 message' : `${rewind.after} messages`})` : ''} will be
-              removed from the chat, and Bearo forgets {rewind.after + (rewind.m.role === 'user' ? 1 : 0) === 1 ? 'it' : 'them'}.
+              removed from the chat, and Clara forgets {rewind.after + (rewind.m.role === 'user' ? 1 : 0) === 1 ? 'it' : 'them'}.
               {rewind.m.role === 'user' ? ' Your message goes back in the box so you can change it and send it again.' : ''}
               {rewind.busy ? ' The reply in progress stops.' : ''}
             </p>
-            <p>Anything Bearo already did, like sending an email or saving a note, stays done.</p>
+            <p>Anything Clara already did, like sending an email or saving a note, stays done.</p>
           </div>
         )}
       </Modal>

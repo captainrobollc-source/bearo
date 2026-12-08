@@ -8,7 +8,7 @@ import { Button, Chip, Collapse, Input, Select } from './ui';
 /** Ollama's own size notation: 6.6 GB. */
 const gb = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`);
 
-/** Good first models when Ollama has none Bearo can use. */
+/** Good first models when Ollama has none Clara can use. */
 const STARTERS = [
   { name: 'qwen3.5:9b', size: '6.6 GB', why: 'Best results' },
   { name: 'qwen3.5:4b', size: '3.3 GB', why: 'Faster, for smaller graphics cards' },
@@ -177,7 +177,7 @@ export function OllamaCard({ localRows }: { localRows: (rows: CredentialStatus[]
     });
   const makeMain = () => run('main', () => saveSettings({ llmProvider: 'local', llmModel: '', fastModel: '' }));
   const disconnect = () => {
-    if (!window.confirm('Stop using Ollama in Bearo? Ollama and its models stay on this computer.')) return;
+    if (!window.confirm('Stop using Ollama in Clara? Ollama and its models stay on this computer.')) return;
     void run('disconnect', async () => {
       for (const key of ['LOCAL_LLM_MODEL', 'LOCAL_LLM_BASE_URL']) {
         if (credentials.find((c) => c.key === key)?.source !== 'app') continue;
@@ -224,7 +224,7 @@ export function OllamaCard({ localRows }: { localRows: (rows: CredentialStatus[]
         <Button size="sm" variant="primary" disabled={!!busy} icon={busy === 'start' ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} onClick={() => void start()}>
           {busy === 'start' ? 'Starting…' : 'Start Ollama'}
         </Button>
-        <span className="text-[12.5px] text-muted">{st.connected ? 'Bearo is set to use it, but it isn’t running.' : 'It’s installed on this computer.'}</span>
+        <span className="text-[12.5px] text-muted">{st.connected ? 'Clara is set to use it, but it isn’t running.' : 'It’s installed on this computer.'}</span>
       </div>
     );
   } else {
@@ -244,7 +244,7 @@ export function OllamaCard({ localRows }: { localRows: (rows: CredentialStatus[]
       <>
         {!usable.length ? (
           <>
-            <Line>Ollama is running but has no model Bearo can use yet (one that can use tools). Download one:</Line>
+            <Line>Ollama is running but has no model Clara can use yet (one that can use tools). Download one:</Line>
             {!pulling && <DownloadModels busy={!!busy} onPull={(n) => void pull(n)} starters />}
           </>
         ) : st.connected ? (
@@ -267,7 +267,7 @@ export function OllamaCard({ localRows }: { localRows: (rows: CredentialStatus[]
             {st.model && <FitWarning st={st} model={st.model} busy={!!busy} onSwitch={(m) => void changeModel(m)} />}
             <Line>
               {isMain
-                ? 'Bearo chats and works with this model. Local models are private and free, but weaker than cloud ones at long, many-step tasks like filling in websites.'
+                ? 'Clara chats and works with this model. Local models are private and free, but weaker than cloud ones at long, many-step tasks like filling in websites.'
                 : 'A backup when the cloud models fail. “Use for chat” makes it the main model (change it back under Models).'}
             </Line>
           </>
@@ -286,8 +286,8 @@ export function OllamaCard({ localRows }: { localRows: (rows: CredentialStatus[]
               </Button>
             </div>
             <Line>
-              {usable.length} of Ollama’s {st.models.length} models can use tools, which Bearo needs.
-              {st.otherServer ? ' Connecting replaces the other local server Bearo is set to.' : ''}
+              {usable.length} of Ollama’s {st.models.length} models can use tools, which Clara needs.
+              {st.otherServer ? ' Connecting replaces the other local server Clara is set to.' : ''}
             </Line>
           </>
         )}

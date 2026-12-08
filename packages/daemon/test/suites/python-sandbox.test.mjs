@@ -13,7 +13,7 @@ const text = (r) => `${r.stdout ?? ''}${r.stderr ?? ''}${r.error ?? ''}${r.resul
 const first = await runPython(
   `import js
 try:
-    js.localStorage.setItem('bearo-test', 'left behind')
+    js.localStorage.setItem('clara-test', 'left behind')
     print('SET')
 except Exception as e:
     print('NO-STORAGE', type(e).__name__)`,
@@ -23,7 +23,7 @@ report(/NO-STORAGE/.test(text(first)), 'localStorage is gone inside the sandbox'
 const second = await runPython(
   `import js
 try:
-    print('GOT', js.localStorage.getItem('bearo-test'))
+    print('GOT', js.localStorage.getItem('clara-test'))
 except Exception as e:
     print('NO-STORAGE', type(e).__name__)`,
   [],

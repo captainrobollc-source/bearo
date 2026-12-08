@@ -3,7 +3,7 @@ import { kvGet, kvSet } from '../core/db.js';
 import { now } from '../core/util.js';
 
 /**
- * What Bearo put on the user's phone outside the Telegram conversation itself: approval cards and what became of
+ * What Clara put on the user's phone outside the Telegram conversation itself: approval cards and what became of
  * them, alerts, and the results of tasks approved from the phone. A Telegram message like "well what did you get?" or
  * "no, on the test" is usually about the newest of these, which the main chat's history doesn't hold.
  */

@@ -42,10 +42,10 @@ export function resolveAllowed(p: string): string {
   const t = norm(real);
   const ok = config.machine.allowedRoots.some((root) => inside(t, norm(realPath(path.resolve(root)))));
   if (!ok) throw new Error(`"${abs}" is outside the allowed folders (${config.machine.allowedRoots.join(', ')}). Ask the user to add it to machine.allowedRoots.`);
-  // Bearo's own install (its code, dot.config.yaml, .env, git), its data (session token, workspace, keychain fallback)
+  // Clara's own install (its code, dot.config.yaml, .env, git), its data (session token, workspace, keychain fallback)
   // and its config file are never reachable by the agent: it could read secrets or rewrite its own rules.
   const denied = [ROOT, paths.data, configPath].map((d) => norm(realPath(path.resolve(d))));
-  if (denied.some((d) => inside(t, d))) throw new Error(`"${abs}" is Bearo's private data and can't be accessed.`);
+  if (denied.some((d) => inside(t, d))) throw new Error(`"${abs}" is Clara's private data and can't be accessed.`);
   return real;
 }
 

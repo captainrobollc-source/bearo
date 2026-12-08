@@ -1,5 +1,5 @@
 /**
- * Google Sheets and Docs through their own APIs: reading tabs and ranges, and the edits Bearo makes to existing files
+ * Google Sheets and Docs through their own APIs: reading tabs and ranges, and the edits Clara makes to existing files
  * (each one approved by the user first). Reading works with the Drive connection's read-only access; editing needs the
  * Sheets/Docs access its sign-in asks for.
  */
@@ -75,7 +75,7 @@ const a1 = (col: number, row: number) => `${colName(col)}${row}`;
 async function requireScope(d: DriveAccount, scope: string, what: string) {
   if (!(await grantedScopes(d.address)).includes(scope)) {
     throw new Error(
-      `Bearo can't change ${what} for ${d.address} yet: open Connections and use “Sign in with Google” on the Google Drive connection to reconnect it with editing access. Reading still works.`,
+      `Clara can't change ${what} for ${d.address} yet: open Connections and use “Sign in with Google” on the Google Drive connection to reconnect it with editing access. Reading still works.`,
     );
   }
 }

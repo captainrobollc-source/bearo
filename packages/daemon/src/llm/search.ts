@@ -4,7 +4,7 @@ import { LlmHttpError } from './types.js';
 /**
  * Web search through the language model provider's own search tool (OpenAI's web_search, Anthropic's web_search,
  * Gemini's Google Search grounding). Free search pages like DuckDuckGo's answer automated requests with a bot check,
- * and Bearo never tries to get past one; the providers' search is a supported API on the key the user already set up.
+ * and Clara never tries to get past one; the providers' search is a supported API on the key the user already set up.
  */
 
 export interface SearchSource {

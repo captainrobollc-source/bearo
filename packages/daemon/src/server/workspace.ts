@@ -571,7 +571,7 @@ export async function setLogin(profileId: string, name: string, input: SavedLogi
   const value = secretValue(input?.value, 'Password');
   if (!prevCfg && !value) throw bad('Enter the password or value to save');
   const ds = domains(input?.domains);
-  if (!ds.length) throw bad('Add at least one site where Bearo may use it (e.g. amazon.com)');
+  if (!ds.length) throw bad('Add at least one site where Clara may use it (e.g. amazon.com)');
   let username = prevCfg?.username;
   if (input?.username !== undefined) {
     const u = input.username ?? '';

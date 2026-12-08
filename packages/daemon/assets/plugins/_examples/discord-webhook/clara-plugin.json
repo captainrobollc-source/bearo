@@ -3,7 +3,7 @@
   "title": "Discord webhook",
   "version": "1.0.0",
   "description": "Post messages to one Discord channel through a webhook you create in that server.",
-  "author": "Bearo example",
+  "author": "Clara example",
   "main": "tools.mjs",
   "network": ["discord.com"],
   "secrets": [

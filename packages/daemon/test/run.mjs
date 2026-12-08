@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// npm test: Bearo's own tests. None calls an AI provider or touches a real account: browser tests drive Chrome against
+// npm test: Clara's own tests. None calls an AI provider or touches a real account: browser tests drive Chrome against
 // made-up pages, and Telegram, Google and Microsoft are stubbed. Two need the internet: mcp installs a small package
 // with npx, and the Python sandbox downloads its libraries once (kept in the system temp folder, hash-checked).
 //
 // The daemon is compiled into packages/daemon/.test-build, and each suite in test/suites runs with its own empty data
-// and drafts folders, an empty .env and no API keys or tokens in its environment, so nothing touches Bearo's real data.
+// and drafts folders, an empty .env and no API keys or tokens in its environment, so nothing touches Clara's real data.
 //
 //   npm test                         every suite
 //   npm test -- clicks downloads     only these (file names without .test.mjs)
@@ -21,7 +21,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON = path.resolve(HERE, '..');
 const BUILD = path.join(DAEMON, '.test-build');
 const SUITES = path.join(HERE, 'suites');
-const SANDBOX_CACHE = path.join(os.tmpdir(), 'bearo-test-sandbox');
+const SANDBOX_CACHE = path.join(os.tmpdir(), 'clara-test-sandbox');
 const TIMEOUT_MS = 10 * 60_000;
 
 const args = process.argv.slice(2);
@@ -56,13 +56,13 @@ if (build || !fs.existsSync(BUILD)) {
   }
 }
 
-const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'bearo-test-'));
+const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'clara-test-'));
 const EMPTY_ENV = path.join(WORK, 'empty.env');
 fs.writeFileSync(EMPTY_ENV, '');
 fs.mkdirSync(SANDBOX_CACHE, { recursive: true });
 
 // Keys, tokens and passwords never reach a suite, wherever they come from.
-const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASS|CHAT_ID|CLIENT_ID|BEARO_SECRET_)/i;
+const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASS|CHAT_ID|CLIENT_ID|CLARA_SECRET_|BEARO_SECRET_)/i;
 const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !SECRET_NAME.test(k)));
 
 function runSuite(name) {
@@ -77,6 +77,8 @@ function runSuite(name) {
     DOT_ENV_FILE: EMPTY_ENV,
     DOT_CONFIG: path.join(dir, 'no-config.yaml'),
     DOT_LOG_LEVEL: 'error',
+    // Keys a suite saves go to a keychain area of their own, never next to the real ones.
+    DOT_KEYCHAIN_SERVICE: 'dot-clone-test',
   };
   const t0 = Date.now();
   return new Promise((resolve) => {

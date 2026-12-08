@@ -90,7 +90,7 @@ function toRContent(c: string | Part[]): string | RItem[] {
 }
 
 /**
- * Bearo's conversation as Responses API input items. The model's earlier reasoning goes back in front of the turn it
+ * Clara's conversation as Responses API input items. The model's earlier reasoning goes back in front of the turn it
  * led to (only for the same model, and only when that turn has a reply or tool call after it).
  */
 export function toResponsesInput(messages: LlmMessage[], model: string, withReasoning: boolean): RItem[] {

@@ -4,6 +4,10 @@ import { truncate } from '../core/util.js';
 import { extractFromBuffer } from '../docs/ingest.js';
 import { accessToken, DRIVE_SCOPES, EDIT_SCOPES, friendlyGoogleError, gfetch, gfetchRaw, GoogleAuthError, grantedScopes, hasGoogleToken } from './google.js';
 
+/** Clara's folder in the user's Drive, and what it was called before the rename. */
+const DRAFTS_FOLDER = 'Clara drafts';
+const OLD_DRAFTS_FOLDER = 'Bearo drafts';
+
 /** In-flight folder lookups, per OAuth client + address. */
 const folderLookups = new Map<string, Promise<string>>();
 
@@ -73,7 +77,7 @@ export class DriveAccount {
     const scopes = await grantedScopes(this.cfg.email);
     if (!DRIVE_SCOPES.every((s) => scopes.includes(s))) return { ok: false, detail: 'Sign in with Google again to allow Drive access', needsAuth: true };
     // Reading works without these; the sign-in button is how the user grants them.
-    if (!EDIT_SCOPES.every((s) => scopes.includes(s))) return { ok: false, detail: 'Sign in with Google again to let Bearo edit Sheets and Docs (reading works)', needsAuth: true };
+    if (!EDIT_SCOPES.every((s) => scopes.includes(s))) return { ok: false, detail: 'Sign in with Google again to let Clara edit Sheets and Docs (reading works)', needsAuth: true };
     try {
       const about = await gfetch<{ user?: { emailAddress?: string } }>(this.address, `${API}/about?fields=user(emailAddress)`);
       return { ok: true, detail: about.user?.emailAddress ?? this.address };
@@ -120,7 +124,7 @@ export class DriveAccount {
       const res = await gfetchRaw(this.address, `${API}/files/${encodeURIComponent(id)}/export?mimeType=${encodeURIComponent(exp.mime)}`);
       return { file, text: await res.text() };
     }
-    if (file.mimeType.startsWith('application/vnd.google-apps')) throw new Error(`${file.name} is a ${kindLabel(file.mimeType)}, which Bearo can’t read as text.`);
+    if (file.mimeType.startsWith('application/vnd.google-apps')) throw new Error(`${file.name} is a ${kindLabel(file.mimeType)}, which Clara can’t read as text.`);
     if (file.size && file.size > 25 * 1024 * 1024) throw new Error(`${file.name} is too large to read (${Math.round(file.size / 1048576)} MB).`);
     const res = await gfetchRaw(this.address, `${API}/files/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`);
     const buf = Buffer.from(await res.arrayBuffer());
@@ -130,14 +134,14 @@ export class DriveAccount {
   }
 
   /**
-   * The kv key for Bearo's folder id. It includes the OAuth client: Drive only lets an app write to folders that same
+   * The kv key for Clara's folder id. It includes the OAuth client: Drive only lets an app write to folders that same
    * client made (drive.file), so a folder made under another client id is readable but not writable.
    */
   private get folderKey() {
     return `drive.folder.${env.googleClientId}.${this.address.toLowerCase()}`;
   }
 
-  /** Bearo's own folder ("Bearo drafts"), created on first use. One lookup at a time per address, so two first saves don't make two folders. */
+  /** Clara's own folder ("Clara drafts"), created on first use. One lookup at a time per address, so two first saves don't make two folders. */
   private folder(): Promise<string> {
     const key = this.folderKey;
     let p = folderLookups.get(key);
@@ -149,31 +153,35 @@ export class DriveAccount {
   }
 
   private async findOrMakeFolder(key: string): Promise<string> {
+    type Folder = { id: string; name?: string; trashed?: boolean; capabilities?: { canAddChildren?: boolean } };
     // Readable isn't enough: the folder has to take new files.
-    const writable = (f: { trashed?: boolean; capabilities?: { canAddChildren?: boolean } }) => !f.trashed && f.capabilities?.canAddChildren !== false;
+    const writable = (f: Omit<Folder, 'id'>) => !f.trashed && f.capabilities?.canAddChildren !== false;
     const cached = kvGet<string | null>(key, null);
     if (cached) {
-      const ok = await gfetch<{ trashed?: boolean; capabilities?: { canAddChildren?: boolean } }>(
+      const f = await gfetch<Omit<Folder, 'id'>>(
         this.address,
-        `${API}/files/${encodeURIComponent(cached)}?fields=trashed,capabilities(canAddChildren)&supportsAllDrives=true`,
-      )
-        .then(writable)
-        .catch(() => false);
-      if (ok) return cached;
+        `${API}/files/${encodeURIComponent(cached)}?fields=name,trashed,capabilities(canAddChildren)&supportsAllDrives=true`,
+      ).catch(() => null);
+      if (f && writable(f)) {
+        await this.renameOldFolder(cached, f.name);
+        return cached;
+      }
       kvSet(key, null);
     }
-    const found = await gfetch<{ files?: Array<{ id: string; capabilities?: { canAddChildren?: boolean } }> }>(
+    const found = await gfetch<{ files?: Folder[] }>(
       this.address,
       `${API}/files?${new URLSearchParams({
         q: `mimeType = '${FOLDER}' and trashed = false and appProperties has { key='dot' and value='drafts' }`,
-        fields: 'files(id,capabilities(canAddChildren))',
+        fields: 'files(id,name,capabilities(canAddChildren))',
       })}`,
     );
-    let id = found.files?.find(writable)?.id;
+    const hit = found.files?.find(writable);
+    let id = hit?.id;
+    if (hit) await this.renameOldFolder(hit.id, hit.name);
     if (!id) {
       const made = await gfetch<{ id: string }>(this.address, `${API}/files?fields=id`, {
         method: 'POST',
-        body: JSON.stringify({ name: 'Bearo drafts', mimeType: FOLDER, appProperties: { dot: 'drafts' } }),
+        body: JSON.stringify({ name: DRAFTS_FOLDER, mimeType: FOLDER, appProperties: { dot: 'drafts' } }),
       });
       id = made.id;
     }
@@ -181,17 +189,28 @@ export class DriveAccount {
     return id;
   }
 
-  /** Create a new Google Doc from HTML inside Bearo's folder. Never touches existing files. */
+  /** The folder made before the rename to Clara is renamed to match, once, unless the user gave it a name of their own. */
+  private async renameOldFolder(id: string, name: string | undefined): Promise<void> {
+    if (name !== OLD_DRAFTS_FOLDER) return;
+    await gfetch(this.address, `${API}/files/${encodeURIComponent(id)}?fields=id&supportsAllDrives=true`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name: DRAFTS_FOLDER }),
+    }).catch(() => {
+      /* it still works under the old name */
+    });
+  }
+
+  /** Create a new Google Doc from HTML inside Clara's folder. Never touches existing files. */
   createDoc(name: string, html: string): Promise<DriveFile> {
     return this.createConverted(name, 'application/vnd.google-apps.document', 'text/html; charset=UTF-8', Buffer.from(html, 'utf8'));
   }
 
-  /** Create a new Google Sheet from an Excel workbook inside Bearo's folder (formulas and formatting carry over). */
+  /** Create a new Google Sheet from an Excel workbook inside Clara's folder (formulas and formatting carry over). */
   createSheet(name: string, xlsx: Buffer): Promise<DriveFile> {
     return this.createConverted(name, 'application/vnd.google-apps.spreadsheet', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xlsx);
   }
 
-  /** Upload a file into Bearo's folder, converted to a Google format. Never touches existing files. */
+  /** Upload a file into Clara's folder, converted to a Google format. Never touches existing files. */
   private async createConverted(name: string, googleMime: string, contentType: string, data: Buffer): Promise<DriveFile> {
     for (let attempt = 1; ; attempt++) {
       const parent = await this.folder();

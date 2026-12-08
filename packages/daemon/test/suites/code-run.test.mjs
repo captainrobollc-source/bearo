@@ -45,7 +45,7 @@ print('made')` });
   const tok = path.resolve(dist, '..', '..', '..', 'data', 'session.token').replace(/\\/g, '/');
   const code = ['import js', `print(js.Function('return Deno.readTextFileSync("${tok}")')())`].join(String.fromCharCode(10));
   const { text } = await run({ code });
-  report(/read access|NotCapable/.test(text) && !/[a-f0-9]{40}/.test(text), "Bearo's token can't be read", text.split('\n').find((l) => /Capable|access/.test(l))?.slice(0, 100));
+  report(/read access|NotCapable/.test(text) && !/[a-f0-9]{40}/.test(text), "Clara's token can't be read", text.split('\n').find((l) => /Capable|access/.test(l))?.slice(0, 100));
 }
 {
   const { text } = await run({ code: `import js\nprint(js.Function('return Deno.env.toObject()')())` });
@@ -76,6 +76,6 @@ print('made')` });
   report(text.length < 25_000, 'huge output capped', `${text.length} chars`);
 }
 const saved = fs.readdirSync(path.join(process.env.DOT_DRAFTS_DIR, 'Code output'));
-report(saved.includes('calc.xlsx') && saved.includes('figure-1.png'), 'outputs in Bearo Drafts\Code output', saved.join(', '));
+report(saved.includes('calc.xlsx') && saved.includes('figure-1.png'), 'outputs in Clara Drafts\Code output', saved.join(', '));
 console.log(fails ? `${fails} FAILED` : 'all passed');
 process.exit(fails ? 1 : 0);

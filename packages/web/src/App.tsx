@@ -22,18 +22,19 @@ import { MemoryView } from './views/MemoryView';
 import { PluginsView } from './views/PluginsView';
 import { SettingsView } from './views/SettingsView';
 import { OrbView } from './views/OrbView';
+import { Setup } from './components/Setup';
 
 const TITLES: Record<RouteName, string> = {
-  chat: 'Bearo',
-  activity: 'Activity · Bearo',
-  approvals: 'Approvals · Bearo',
-  documents: 'Documents · Bearo',
-  tracking: 'Tracking · Bearo',
-  connections: 'Connections · Bearo',
-  plugins: 'Plugins & skills · Bearo',
-  memory: 'Memory & Rules · Bearo',
-  settings: 'Settings · Bearo',
-  orb: 'Bearo',
+  chat: 'Clara',
+  activity: 'Activity · Clara',
+  approvals: 'Approvals · Clara',
+  documents: 'Documents · Clara',
+  tracking: 'Tracking · Clara',
+  connections: 'Connections · Clara',
+  plugins: 'Plugins & skills · Clara',
+  memory: 'Memory & Rules · Clara',
+  settings: 'Settings · Clara',
+  orb: 'Clara',
 };
 
 function Offline({ error, onRetry }: { error: string; onRetry: () => void }) {
@@ -41,7 +42,7 @@ function Offline({ error, onRetry }: { error: string; onRetry: () => void }) {
   return (
     <div className="flex h-full flex-col items-center justify-center px-6 text-center">
       <Orb state="idle" offline size={20} />
-      <h1 className="mt-6 text-[22px] font-semibold tracking-[-0.01em]">Can't reach the Bearo daemon</h1>
+      <h1 className="mt-6 text-[22px] font-semibold tracking-[-0.01em]">Can't reach the Clara daemon</h1>
       <p className="mt-2 max-w-md text-[14.5px] text-muted">
         The control center talks to a local daemon on <span className="font-mono text-[13px]">127.0.0.1</span>. Start it with{' '}
         <span className="font-mono text-[13px]">npm run dev</span> (or <span className="font-mono text-[13px]">npm start</span>), then retry.
@@ -72,6 +73,7 @@ export function App() {
   const ready = useDot((s) => s.ready);
   const bootError = useDot((s) => s.bootError);
   const theme = useDot((s) => s.settings?.theme);
+  const setupDone = useDot((s) => s.setupDone);
   const [collapsed, setCollapsed] = useLocalStorage('dot.sidebarCollapsed', false);
   const chatId = useCurrentChatId(route.name === 'chat' ? route.params.get('id') : null);
   useTheme(theme);
@@ -168,6 +170,7 @@ export function App() {
             </AnimatePresence>
           </div>
         </main>
+        {ready && !setupDone && <Setup />}
         <Toasts />
         <ChatDialogs />
       </div>

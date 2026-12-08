@@ -237,7 +237,7 @@ const sheetsCreate: ToolDef = {
   group: 'drive',
   tier: 1,
   inChat: true,
-  description: `Make a NEW Google Sheet in the "Bearo drafts" folder of the user's Drive (private; never overwrites anything). The first row of each tab is its header (bold, frozen). ${CELL_RULES}`,
+  description: `Make a NEW Google Sheet in the "Clara drafts" folder of the user's Drive (private; never overwrites anything). The first row of each tab is its header (bold, frozen). ${CELL_RULES}`,
   parameters: S.obj(
     {
       account: accountArg,
@@ -257,7 +257,7 @@ const sheetsCreate: ToolDef = {
     if (rows > MAX_ROWS) return fail(`That's ${rows} rows; the most in one spreadsheet is ${MAX_ROWS}.`);
     const title = String(a.title ?? '').trim() || 'Spreadsheet';
     const f = await tracked(ctx, a.account, async (d) => d.createSheet(title, await buildXlsx(sheets)));
-    return ok(`Created Google Sheet “${f.name}” in Bearo drafts: ${f.webViewLink ?? f.id} (id ${f.id})`, 'Saved to Drive', { id: f.id, link: f.webViewLink });
+    return ok(`Created Google Sheet “${f.name}” in Clara drafts: ${f.webViewLink ?? f.id} (id ${f.id})`, 'Saved to Drive', { id: f.id, link: f.webViewLink });
   },
 };
 

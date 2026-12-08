@@ -24,7 +24,7 @@ export interface RunnerState {
   deniedTools?: string[];
   /**
    * The id of an approved or rule-approved call that has started running. Saved before it runs, cleared after: if
-   * Bearo stops in between, the call is reported as uncertain instead of being run (and sent, paid…) a second time.
+   * Clara stops in between, the call is reported as uncertain instead of being run (and sent, paid…) a second time.
    */
   inFlight?: string;
   /** A heartbeat triage's observations, put back for the next triage if this one fails. */

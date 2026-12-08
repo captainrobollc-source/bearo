@@ -1,5 +1,5 @@
 /**
- * Run Bearo at login, always-on:
+ * Run Clara at login, always-on:
  *   Windows → Task Scheduler task (at logon, restart on failure) launching a hidden VBS wrapper
  *   macOS   → ~/Library/LaunchAgents LaunchAgent (RunAtLoad + KeepAlive)
  *   Linux   → systemd --user unit
@@ -41,14 +41,16 @@ function windowsFiles() {
   const vbs = path.join(dir, 'dot-hidden.vbs');
   // VBS wrapper so the console window never appears; 0 = hidden, True = wait (Task Scheduler tracks it).
   const q = (s: string) => s.replace(/"/g, '""');
+  // UTF-16 with a BOM: Windows Script Host reads anything else in the system code page (an accented user name breaks).
   fs.writeFileSync(
     vbs,
-    `Set sh = CreateObject("WScript.Shell")\r\nsh.CurrentDirectory = "${q(ROOT)}"\r\nWScript.Quit sh.Run("""${q(node)}"" ""${q(supervisor)}""", 0, True)\r\n`,
+    `\uFEFFSet sh = CreateObject("WScript.Shell")\r\nsh.CurrentDirectory = "${q(ROOT)}"\r\nWScript.Quit sh.Run("""${q(node)}"" ""${q(supervisor)}""", 0, True)\r\n`,
+    'utf16le',
   );
   const user = `${process.env.USERDOMAIN ?? os.hostname()}\\${os.userInfo().username}`;
   const xml = `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Bearo — always-on local agent daemon</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Clara — always-on local agent daemon</Description></RegistrationInfo>
   <Triggers>
     <LogonTrigger><Enabled>true</Enabled><UserId>${xmlEsc(user)}</UserId><Delay>PT20S</Delay></LogonTrigger>
   </Triggers>
@@ -87,7 +89,7 @@ const startupLauncher = () =>
   path.join(process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'DotClone.vbs');
 
 /**
- * Start the launcher through Explorer so Bearo gets your normal login environment
+ * Start the launcher through Explorer so Clara gets your normal login environment
  * (exactly what it gets at logon), not whatever the installing terminal had set.
  */
 function launchHidden(vbs: string) {
@@ -134,7 +136,7 @@ const sdArg = (s: string) => `"${sdPath(s).replace(/\\/g, '\\\\').replace(/"/g, 
 
 function linuxUnit() {
   return `[Unit]
-Description=Bearo always-on agent daemon
+Description=Clara always-on agent daemon
 After=graphical-session.target network-online.target
 
 [Service]
@@ -168,7 +170,7 @@ export function installService(): string {
       return [
         `Task Scheduler refused: ${why}`,
         `Installed a hidden launcher in your Startup folder instead (${startupLauncher()}).`,
-        'Bearo starts at every logon and the supervisor restarts it if it crashes. Started it now.',
+        'Clara starts at every logon and the supervisor restarts it if it crashes. Started it now.',
       ].join('\n');
     }
   }
@@ -195,7 +197,7 @@ export function uninstallService(): string {
     const hadStartup = fs.existsSync(startupLauncher());
     fs.rmSync(startupLauncher(), { force: true });
     stopByPidFile();
-    return [hadTask && `Removed Task Scheduler task "${TASK}".`, hadStartup && 'Removed the Startup-folder launcher.', 'Stopped Bearo.'].filter(Boolean).join(' ');
+    return [hadTask && `Removed Task Scheduler task "${TASK}".`, hadStartup && 'Removed the Startup-folder launcher.', 'Stopped Clara.'].filter(Boolean).join(' ');
   }
   if (process.platform === 'darwin') {
     sh('launchctl', ['bootout', `gui/${process.getuid?.() ?? 501}/${LABEL}`], { allowFail: true });

@@ -6,6 +6,9 @@ import { uid } from '../core/util.js';
 import { GOOGLE_SCOPES, gfetch, hasGoogleToken, missingScope } from './google.js';
 import { hasMicrosoftToken, MicrosoftAuthError, msfetch } from './microsoft.js';
 
+/** What "no calendar named" looks like: left out, or the word the model or the approval card uses for it. */
+const DEFAULT_CAL = /^\s*(default|primary|main( calendar)?)\s*$/i;
+
 export interface CalEvent {
   id: string;
   calendar: string;
@@ -162,8 +165,8 @@ class GoogleCalendar implements CalendarAccount {
   }
 
   async create(e: NewEvent) {
-    // "default" (what the approval card shows when none was named) is the account's first calendar.
-    const cal = e.calendar && e.calendar !== 'default' ? e.calendar : (await this.calendars())[0]!.id;
+    // None named: the account's own main calendar (what the approval card says), never a shared one listed first.
+    const cal = e.calendar && !DEFAULT_CAL.test(e.calendar) ? e.calendar : 'primary';
     const send = e.attendees?.length ? 'all' : 'none';
     const r = await gfetch<GEvent>(this.email, `${GC}/calendars/${encodeURIComponent(cal)}/events?sendUpdates=${send}`, {
       method: 'POST',
@@ -217,7 +220,7 @@ function buildIcs(id: string, e: NewEvent): string {
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//Bearo//EN',
+    'PRODID:-//Clara//EN',
     'BEGIN:VEVENT',
     `UID:${id}`,
     `DTSTAMP:${icsUtc(new Date().toISOString())}`,
@@ -482,7 +485,7 @@ class CalDavCalendar implements CalendarAccount {
   }
 
   private calFor(name?: string): DAVCalendar {
-    if (name === 'default') name = undefined;
+    if (name && DEFAULT_CAL.test(name)) name = undefined;
     const cal = name ? this.cals.find((c) => String(c.displayName ?? '').toLowerCase() === name.toLowerCase() || c.url === name) : this.cals[0];
     if (!cal) throw new Error(`Calendar "${name ?? '(default)'}" not found`);
     return cal;
@@ -654,8 +657,8 @@ class OutlookCalendar implements CalendarAccount {
   }
 
   async create(e: NewEvent) {
-    // "default" (what the approval card shows when none was named) is the account's first calendar.
-    const cal = e.calendar && e.calendar !== 'default' ? e.calendar : (await this.calendars())[0]!.id;
+    // None named: the account's own main calendar (what the approval card says), never a shared one listed first.
+    const cal = e.calendar && !DEFAULT_CAL.test(e.calendar) ? e.calendar : 'primary';
     // Outlook sends the invitations itself when there are attendees.
     const r = await msfetch<MsEvent>(this.email, `${this.calPath(cal)}/events`, { method: 'POST', body: JSON.stringify(this.body(e)), prefer: [UTC] });
     return this.toEvent(cal, r);

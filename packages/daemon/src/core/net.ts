@@ -39,7 +39,7 @@ export function isPrivate(ip: string): boolean {
   return true; // not an IP at all: refuse
 }
 
-/** Only public http(s) addresses: never this computer, the home network, or Bearo's own Control Center. */
+/** Only public http(s) addresses: never this computer, the home network, or Clara's own Control Center. */
 export async function assertPublic(url: string) {
   const u = new URL(url);
   if (!/^https?:$/.test(u.protocol)) throw new Error('Only http(s) URLs.');

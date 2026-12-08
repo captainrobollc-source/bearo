@@ -10,28 +10,28 @@ import { navigate } from '../lib/router';
 import { localNotice, NEW_CHAT, upsertChat, useDot } from '../store';
 import { quick } from './ui';
 
-/** Permission modes, from the most careful to the least. Only the user changes them; Bearo can't. */
+/** Permission modes, from the most careful to the least. Only the user changes them; Clara can't. */
 export const MODES: Array<{ id: ChatMode; label: string; icon: ReactNode; blurb: string; footer: string }> = [
   {
     id: 'readonly',
     label: 'Read-only',
     icon: <Eye size={14} />,
     blurb: 'Reads, searches and browses. Won’t send, save, click buttons or change anything.',
-    footer: 'Read-only: Bearo looks things up here but won’t send, save or change anything.',
+    footer: 'Read-only: Clara looks things up here but won’t send, save or change anything.',
   },
   {
     id: 'ask',
     label: 'Ask first',
     icon: <Hand size={14} />,
     blurb: 'Asks before every change, even notes, drafts and button clicks. Your rules are paused here.',
-    footer: 'Ask first: Bearo checks with you before every change in this chat.',
+    footer: 'Ask first: Clara checks with you before every change in this chat.',
   },
   {
     id: 'normal',
     label: 'Normal',
     icon: <Shield size={14} />,
     blurb: 'Reads freely, follows your rules, asks before Tier 3 actions.',
-    footer: 'Bearo reads freely, follows your rules, and always asks before Tier 3 actions.',
+    footer: 'Clara reads freely, follows your rules, and always asks before Tier 3 actions.',
   },
   {
     id: 'auto',
@@ -99,7 +99,7 @@ export function ModeSelector({ chatId }: { chatId: string }) {
           'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[13px] transition-colors hover:bg-hover disabled:opacity-60',
           mode === 'normal' ? 'border-line text-fg/85' : 'border-line-strong bg-active text-fg',
         )}
-        title="Permission mode: how much Bearo asks before acting in this chat"
+        title="Permission mode: how much Clara asks before acting in this chat"
       >
         <span className={clsx(mode === 'auto' ? 'text-danger/90' : 'text-muted')}>{current.icon}</span>
         <span className="hidden sm:inline">{current.label}</span>

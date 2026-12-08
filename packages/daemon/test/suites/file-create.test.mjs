@@ -37,9 +37,9 @@ report(ct.startsWith('\uFEFF') && ct.includes('Ann,http://evil') && !/(^|,)"?=/m
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGP4z8DwHwQYYQwAMcAH+Y7ltX8AAAAASUVORK5CYII=', 'base64');
 const imgPath = path.join(process.env.DOT_DRAFTS_DIR, 'chart.png');
 fs.writeFileSync(imgPath, png);
-const p = await make({ title: 'Pitch', format: 'pptx', slides: [{ title: 'Bearo', text: 'A quick deck' }, { title: 'Why', bullets: ['Fast', '  really fast', 'Cheap'], notes: 'Say it with feeling' }, { title: 'Chart', bullets: ['Up and to the right'], image: imgPath }] });
+const p = await make({ title: 'Pitch', format: 'pptx', slides: [{ title: 'Clara', text: 'A quick deck' }, { title: 'Why', bullets: ['Fast', '  really fast', 'Cheap'], notes: 'Say it with feeling' }, { title: 'Chart', bullets: ['Up and to the right'], image: imgPath }] });
 const pt = (await extractFromBuffer(fs.readFileSync(p), mimeFor(p))).text;
-report(pt.includes('## Slide 1\nBearo\nA quick deck') && pt.includes('really fast') && pt.includes('Notes: Say it with feeling') && pt.includes('## Slide 3'), 'pptx made and read back', pt.replace(/\n/g, ' | ').slice(0, 200));
+report(pt.includes('## Slide 1\nClara\nA quick deck') && pt.includes('really fast') && pt.includes('Notes: Say it with feeling') && pt.includes('## Slide 3'), 'pptx made and read back', pt.replace(/\n/g, ' | ').slice(0, 200));
 // image outside allowed places is refused
 let err = '';
 try { await make({ title: 'Bad', format: 'pptx', slides: [{ title: 'x', image: 'C:/Windows/win.ini' }] }); } catch (e) { err = e.message; }
@@ -58,6 +58,6 @@ report(/needs its content/.test(e2), 'empty docx refused');
 let e3 = '';
 try { await make({ title: 'x', format: 'xlsx', sheets: [{ name: '../../evil', rows: [['a']] }], folder: '../../outside' }); } catch (e) { e3 = e.message; }
 const files = fs.readdirSync(process.env.DOT_DRAFTS_DIR);
-report(!fs.existsSync(path.join(process.env.DOT_DRAFTS_DIR, '..', '..', 'outside')), 'folder can\'t escape Bearo Drafts', e3 || files.join(','));
+report(!fs.existsSync(path.join(process.env.DOT_DRAFTS_DIR, '..', '..', 'outside')), 'folder can\'t escape Clara Drafts', e3 || files.join(','));
 console.log(fails ? `${fails} FAILED` : 'all passed');
 process.exit(fails ? 1 : 0);

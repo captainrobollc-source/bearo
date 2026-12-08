@@ -1,6 +1,6 @@
 /**
  * Microsoft sign-in (Outlook mail and calendar) and Microsoft Graph requests. The user registers their own app in
- * Microsoft Entra (a "Mobile and desktop" public client, so no secret is needed) and pastes its client ID in Bearo.
+ * Microsoft Entra (a "Mobile and desktop" public client, so no secret is needed) and pastes its client ID in Clara.
  * Sign-in is the authorization-code flow with PKCE over a loopback redirect, like Google's; tokens live in the OS keychain.
  */
 import { createHash, randomBytes } from 'node:crypto';
@@ -52,7 +52,7 @@ export function buildMsConsentUrl(accountId: string, nonce: string): string {
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   const state = randomBytes(16).toString('base64url');
-  // Abandoned sign-ins would otherwise pile up for as long as Bearo runs.
+  // Abandoned sign-ins would otherwise pile up for as long as Clara runs.
   for (const [k, v] of pending) if (Date.now() - v.at > 15 * 60_000 || pending.size > 50) pending.delete(k);
   pending.set(state, { accountId, verifier, email: acct.email ?? '', at: Date.now() });
   const p = new URLSearchParams({
@@ -90,7 +90,7 @@ function friendlyTokenError(body: string): string {
   if (/AADSTS7000218|client_assertion.*client_secret/i.test(d)) return 'Your Microsoft app expects a client secret. Either turn on "Allow public client flows" in its Authentication settings, or paste a client secret in Connections → Outlook.';
   if (/AADSTS700016/.test(d)) return 'Microsoft doesn’t know that app (client) ID. Check it in Microsoft Entra → App registrations, then paste it again in Connections → Outlook.';
   if (/AADSTS50020|AADSTS50194|AADSTS90072/.test(d)) return 'This Microsoft app only accepts accounts from its own organization. Set "Supported account types" to include personal and work accounts, or sign in with an account from that organization.';
-  if (/AADSTS65001|consent/i.test(d)) return 'Bearo wasn’t given the permissions it asked for. Sign in again and accept them (a work account’s admin may need to approve the app).';
+  if (/AADSTS65001|consent/i.test(d)) return 'Clara wasn’t given the permissions it asked for. Sign in again and accept them (a work account’s admin may need to approve the app).';
   return `Microsoft sign-in failed: ${(j.error_description ?? body).split('\r\n')[0]!.slice(0, 300)}`;
 }
 
@@ -203,8 +203,8 @@ export function friendlyGraphError(status: number, body: string): string {
     /* not JSON */
   }
   if (status === 404 || code === 'ErrorItemNotFound') return 'Microsoft couldn’t find that item (it may have been deleted or moved).';
-  if (status === 403 || code === 'ErrorAccessDenied') return 'Microsoft didn’t allow that — sign in with Microsoft again from Connections and accept every permission Bearo asks for.';
-  if (code === 'MailboxNotEnabledForRESTAPI' || code === 'ErrorMailboxNotEnabled') return 'This Microsoft account has no Outlook mailbox Bearo can reach (on-premises Exchange or no mailbox).';
+  if (status === 403 || code === 'ErrorAccessDenied') return 'Microsoft didn’t allow that — sign in with Microsoft again from Connections and accept every permission Clara asks for.';
+  if (code === 'MailboxNotEnabledForRESTAPI' || code === 'ErrorMailboxNotEnabled') return 'This Microsoft account has no Outlook mailbox Clara can reach (on-premises Exchange or no mailbox).';
   return `Microsoft Graph ${status}${code ? ` ${code}` : ''}: ${message.slice(0, 300)}`;
 }
 

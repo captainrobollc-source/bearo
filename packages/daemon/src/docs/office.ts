@@ -1,6 +1,6 @@
 /**
  * LibreOffice, when it's installed: it turns Office files into PDFs (for previews) and old or other spreadsheet
- * formats (.xls, .ods) into .xlsx, which Bearo reads itself. Without it these simply aren't available.
+ * formats (.xls, .ods) into .xlsx, which Clara reads itself. Without it these simply aren't available.
  */
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -32,7 +32,7 @@ const FILTERS = { pdf: 'pdf', xlsx: 'xlsx:Calc MS Excel 2007 XML' } as const;
 
 /**
  * A file (a path, or bytes and their extension) converted by LibreOffice, or null when it isn't installed or the
- * conversion fails. One conversion at a time, with Bearo's own LibreOffice profile, so a LibreOffice the user has
+ * conversion fails. One conversion at a time, with Clara's own LibreOffice profile, so a LibreOffice the user has
  * open is neither used nor disturbed.
  */
 export async function officeConvert(input: string | { data: Buffer; ext: string }, to: keyof typeof FILTERS): Promise<Buffer | null> {

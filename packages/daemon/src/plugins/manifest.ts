@@ -1,8 +1,8 @@
 /**
- * Plugin manifest (bearo-plugin.json) and skill file (skills/*.md) checks.
+ * Plugin manifest (clara-plugin.json) and skill file (skills/*.md) checks.
  *
  * Both functions are self-contained on purpose (no imports, no outside variables): their source is also embedded in
- * bearo-dev.mjs, the checker Bearo writes into the plugins folder for people and coding agents to run on their own.
+ * clara-dev.mjs, the checker Clara writes into the plugins folder for people and coding agents to run on their own.
  */
 
 export type PluginApproval = 'never' | 'ask' | 'always';
@@ -48,16 +48,16 @@ export interface SkillFile {
   instructions: string;
 }
 
-/** The biggest bearo-plugin.json Bearo reads (checked before parsing it). */
+/** The biggest clara-plugin.json Clara reads (checked before parsing it). */
 export const MAX_MANIFEST_BYTES = 256 * 1024;
 
 /**
- * Validate a parsed bearo-plugin.json. `fileExists(rel)` says whether a path inside the plugin folder exists.
+ * Validate a parsed clara-plugin.json. `fileExists(rel)` says whether a path inside the plugin folder exists.
  * Returns the normalized manifest when there are no errors.
  */
 export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean): ManifestCheck {
   // Limits that keep a manifest from stalling the daemon (every tool's schema goes into every model call). They live
-  // in here, not beside the function: its source is copied into bearo-dev.mjs, and anything outside it isn't.
+  // in here, not beside the function: its source is copied into clara-dev.mjs, and anything outside it isn't.
   const MAX_TOOLS = 64;
   const MAX_SCHEMA = 16_000;
   const MAX_SECRETS = 20;
@@ -65,7 +65,7 @@ export function checkManifest(raw: unknown, fileExists: (rel: string) => boolean
   const warnings: string[] = [];
   const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
   const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
-  if (!isObj(raw)) return { manifest: null, errors: ['bearo-plugin.json must be a JSON object.'], warnings };
+  if (!isObj(raw)) return { manifest: null, errors: ['clara-plugin.json must be a JSON object.'], warnings };
 
   const known = ['name', 'title', 'version', 'description', 'author', 'main', 'tools', 'secrets', 'network', 'timeoutSeconds', '$schema'];
   for (const k of Object.keys(raw)) if (!known.includes(k)) warnings.push(`Unknown field "${k}" is ignored.`);
@@ -183,7 +183,7 @@ export function parseSkill(fileName: string, text: string): { skill: SkillFile |
   const description = (meta.description ?? '').trim();
   const instructions = m[2]!.trim();
   if (!/^[a-z][a-z0-9-]{1,40}$/.test(name)) errors.push(`${fileName}: "name" must be 2–41 characters: lowercase letters, digits and dashes (e.g. "weekly-review").`);
-  if (description.length < 10) errors.push(`${fileName}: "description" is required: say when Bearo should use this skill (at least 10 characters).`);
+  if (description.length < 10) errors.push(`${fileName}: "description" is required: say when Clara should use this skill (at least 10 characters).`);
   if (description.length > 300) errors.push(`${fileName}: "description" must be at most 300 characters.`);
   if (instructions.length < 20) errors.push(`${fileName}: write the instructions below the front matter.`);
   if (instructions.length > 20000) errors.push(`${fileName}: instructions must be at most 20,000 characters.`);
@@ -286,7 +286,7 @@ export interface PluginTest {
 
 /**
  * Validate a parsed tests/<name>.json. `fileExists(rel)` says whether a path inside the plugin folder exists.
- * Self-contained like checkManifest: bearo-dev.mjs embeds it.
+ * Self-contained like checkManifest: clara-dev.mjs embeds it.
  */
 export function checkTest(name: string, raw: unknown, fileExists: (rel: string) => boolean): { test: PluginTest | null; errors: string[]; warnings: string[] } {
   const errors: string[] = [];
@@ -310,7 +310,7 @@ export function checkTest(name: string, raw: unknown, fileExists: (rel: string) 
   const request = str(raw.request);
   // A test with "steps" makes those tool calls itself, without the AI, so it has no request.
   if (!request && raw.steps === undefined)
-    errors.push('"request" is required: what the user asks Bearo, e.g. "What should I pack for Chicago this weekend?" (or give "steps" to run tool calls without the AI).');
+    errors.push('"request" is required: what the user asks Clara, e.g. "What should I pack for Chicago this weekend?" (or give "steps" to run tool calls without the AI).');
   if (request.length > 4000) errors.push('"request" must be at most 4,000 characters.');
   const description = str(raw.description).slice(0, 300);
 
@@ -572,7 +572,7 @@ export function checkTest(name: string, raw: unknown, fileExists: (rel: string) 
     warnings.push(
       steps.length
         ? '"expect" checks nothing yet, so this test only checks that every step runs. Add "cells", "requests", "approvals" or "url".'
-        : '"expect" checks nothing yet, so this test only shows what Bearo did. Add "skill", "tools", "approvals", "requests", "reply", "url" or "cells".',
+        : '"expect" checks nothing yet, so this test only shows what Clara did. Add "skill", "tools", "approvals", "requests", "reply", "url" or "cells".',
     );
 
   let maxSteps = 20;

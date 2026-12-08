@@ -14,7 +14,14 @@ import { now, truncate, uid } from '../core/util.js';
 export const MAIN_CHAT = 'main';
 export const NEW_CHAT_TITLE = 'New chat';
 /** A system message with exactly this text starts a chat's context over (it must match the web app's copy). */
-export const FRESH_START = 'Fresh start — Bearo won’t use anything above this line.';
+export const FRESH_START = 'Fresh start — Clara won’t use anything above this line.';
+/** The same line from when Clara was called Bearo: renameOldFreshStarts gives saved ones the new text. */
+const OLD_FRESH_START = 'Fresh start — Bearo won’t use anything above this line.';
+
+/** At startup: fresh-start lines saved before the rename still start a chat over (both sides match the exact text). */
+export function renameOldFreshStarts(): number {
+  return db.prepare("UPDATE messages SET text = ? WHERE role = 'system' AND text = ?").run(FRESH_START, OLD_FRESH_START).changes;
+}
 
 interface ChatRow {
   id: string;

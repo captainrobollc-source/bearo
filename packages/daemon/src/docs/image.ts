@@ -29,7 +29,7 @@ export function imageSize(buf: Buffer): { w: number; h: number } | null {
   return null;
 }
 
-/** Read an image file (already checked to be one Bearo may read). Null when it isn't a PNG, JPEG or GIF it can size. */
+/** Read an image file (already checked to be one Clara may read). Null when it isn't a PNG, JPEG or GIF it can size. */
 export function loadImage(file: string): LoadedImage | null {
   const ext = TYPES[path.extname(file).toLowerCase()];
   if (!ext) return null;

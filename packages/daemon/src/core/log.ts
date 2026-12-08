@@ -22,6 +22,14 @@ export function initLogFile(dir: string) {
   stream = fs.createWriteStream(file, { flags: 'a' });
 }
 
+type Listener = (level: Level, scope: string, text: string) => void;
+const listeners: Listener[] = [];
+
+/** Called with each line written (its message and error, secrets already masked). Error reports use it. */
+export function onLogLine(fn: Listener) {
+  listeners.push(fn);
+}
+
 /** Registered by the vault so resolved secrets never reach a log line. */
 export function addLogRedactor(fn: (s: string) => string) {
   redactors.push(fn);
@@ -40,8 +48,16 @@ function write(level: Level, scope: string, msg: string, extra?: unknown) {
       }
     }
   }
-  let line = `${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} [${scope}] ${msg}${tail}`;
+  const head = `${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} [${scope}] `;
+  let line = `${head}${msg}${tail}`;
   for (const r of redactors) line = r(line);
+  for (const l of listeners) {
+    try {
+      l(level, scope, line.slice(head.length));
+    } catch {
+      /* a listener never breaks logging */
+    }
+  }
   (level === 'error' || level === 'warn' ? console.error : console.log)(line);
   stream?.write(`${line}\n`);
 }

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import type { Locator } from 'playwright-core';
 import type { BrowserActionPayload, SupportChatPayload } from '@dot/shared';
-import { profileName } from '../core/config.js';
+import { findAccountByName, profileName } from '../core/config.js';
 import { hub } from '../core/hub.js';
 import { resolveProfileSecret, resolveProfileUsername, secretConfig, secretNames } from '../core/vault.js';
 import { hostMatches, hostOf, sleep, truncate, uid } from '../core/util.js';
@@ -113,7 +113,7 @@ async function pageSummary(s: Session, withText = true): Promise<string> {
   const files = await browser.takeDownloads(s);
   const snap = await browser.snapshot(s);
   const blocked = SIGN_IN_BLOCKED.test(snap.text)
-    ? '\n\nNOTE: this site refuses to sign in inside Bearo’s browser. Don’t retry or try another way: call browser_sign_in_by_hand so the user signs in once in a normal Chrome window.'
+    ? '\n\nNOTE: this site refuses to sign in inside Clara’s browser. Don’t retry or try another way: call browser_sign_in_by_hand so the user signs in once in a normal Chrome window.'
     : '';
   return `${files.length ? `${files.join('\n')}\n\n` : ''}URL: ${snap.url}\nTitle: ${snap.title}\n${snap.scroll}\n\nInteractive elements (use the [ref] number):\n${snap.elements.join('\n') || '(none)'}${
     withText ? `\n\nVisible text:\n${snap.text}` : ''
@@ -264,8 +264,8 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
     // (Ticking "Send me the newsletter" sends nothing: the form's own button does, and that asks.)
     reason = 'Submits a form or sends something on your behalf.';
   } else if (!label && !d.href && /^(button|input)$/.test(d.tag) && !/^(navigate|expand|select)$/.test(intent)) {
-    // A button with no words at all (an icon): Bearo can't tell what it does.
-    reason = 'A button with no label: Bearo can’t tell what it does.';
+    // A button with no words at all (an icon): Clara can't tell what it does.
+    reason = 'A button with no label: Clara can’t tell what it does.';
   } else if (
     (ctx.chatMode === 'ask' || ctx.chatMode === 'readonly') &&
     !opensPage(d.href, s.page.url()) &&
@@ -281,7 +281,7 @@ async function clickGate(a: Args, ctx: ToolContext): Promise<Gate | null> {
     url: s.page.url(),
     action: 'click',
     target: `${d.tag}${d.type ? `[${d.type}]` : ''} “${truncate(text || a.intent || 'no label', 80)}”`,
-    reason: a.why ? `${reason} (Bearo: ${truncate(String(a.why), 120)})` : reason,
+    reason: a.why ? `${reason} (Clara: ${truncate(String(a.why), 120)})` : reason,
     screenshot: await browser.screenshotForModel(s, 45).catch(() => null),
   };
   return {
@@ -338,7 +338,7 @@ const browserOpen: ToolDef = {
       return null; // goto explains a bad address
     }
     if (!(await isLocalHost(host))) return null;
-    const reason = 'This address is on this computer or your local network (a router, printer or local app). Bearo’s browser is signed in to your accounts, so it asks first.';
+    const reason = 'This address is on this computer or your local network (a router, printer or local app). Clara’s browser is signed in to your accounts, so it asks first.';
     const payload: BrowserActionPayload = { url, action: 'open', target: host, reason, screenshot: null };
     return {
       kind: 'browser_action',
@@ -1017,7 +1017,7 @@ const browserFillCredential: ToolDef = {
     const loc = browser.locator(t.s, a.ref);
     await loc.fill(value, { timeout: 10_000 });
     // Marked, so snapshots and screenshots keep it hidden even if a "show password" toggle reveals it.
-    await loc.evaluate((el) => el.setAttribute('data-bearo-cred', '1')).catch(() => undefined);
+    await loc.evaluate((el) => el.setAttribute('data-clara-cred', '1')).catch(() => undefined);
     return ok(`Filled ${a.secret} (value hidden).`, 'Filled (hidden)');
   },
 };
@@ -1099,7 +1099,7 @@ const browserSignInByHand: ToolDef = {
   tier: 1,
   inChat: true,
   description:
-    'When a site refuses to sign in inside Bearo’s browser (Google: "Couldn’t sign you in. This browser or app may not be secure"), open the profile’s browser as an ordinary Chrome window Bearo doesn’t control, so the user signs in there themselves. The sign-in then carries over to Bearo’s browser once they close the window. Bearo’s own tab for the profile closes meanwhile. Never try to get past such a block any other way.',
+    'When a site refuses to sign in inside Clara’s browser (Google: "Couldn’t sign you in. This browser or app may not be secure"), open the profile’s browser as an ordinary Chrome window Clara doesn’t control, so the user signs in there themselves. The sign-in then carries over to Clara’s browser once they close the window. Clara’s own tab for the profile closes meanwhile. Never try to get past such a block any other way.',
   parameters: S.obj(
     { url: S.str('Where the user should sign in (default https://accounts.google.com/)'), reason: S.str('One line for the user, e.g. "Google blocks sign-in in my browser"') },
     [],
@@ -1326,8 +1326,9 @@ const canvasBrowser: ToolDef = {
   available: (p) => connectors.canvasFor(p).length > 0,
   title: () => 'Checked Canvas in the browser',
   async run(a, ctx) {
-    const acct = connectors.canvasFor(ctx.profiles).find((c) => !a.account || c.cfg.id === a.account);
-    if (!acct) return fail('No Canvas account in scope.');
+    const list = connectors.canvasFor(ctx.profiles);
+    const acct = a.account ? findAccountByName(list, a.account) : list[0];
+    if (!acct) return fail(a.account ? `No Canvas account "${a.account}" in scope. Available: ${list.map((c) => c.cfg.id).join(', ') || 'none'}` : 'No Canvas account in scope.');
     const s = await session(ctx);
     await browser.goto(s, `${acct.base}/`);
     if (/login|sso|saml|signin/i.test(s.page.url())) {

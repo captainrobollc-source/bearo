@@ -1,4 +1,4 @@
-// bearo-dev.mjs, the plugin checker Bearo writes into the plugins folder: generate it the way Bearo does, then run its
+// clara-dev.mjs, the plugin checker Clara writes into the plugins folder: generate it the way Clara does, then run its
 // "check" on every bundled example and its "run" on one, offline. A check function that leans on something outside
 // itself (a constant beside it in manifest.ts) only fails here, when the copy runs on its own.
 // Usage: node test/suites/plugin-cli.test.mjs <daemon build dir> <scratch dir>
@@ -21,11 +21,11 @@ const clip = (s) => s.replace(/\s+/g, ' ').trim().slice(-220);
 const dir = path.join(scratch, 'plugins');
 fs.mkdirSync(dir, { recursive: true });
 writeGuide(dir);
-const cli = path.join(dir, 'bearo-dev.mjs');
+const cli = path.join(dir, 'clara-dev.mjs');
 ok(fs.existsSync(cli) && !fs.readFileSync(cli, 'utf8').includes('/*__CHECKS__*/'), 'the checker is written with the checks filled in');
 
-// Its secrets come from BEARO_SECRET_*: none may leak in from whoever runs the tests.
-const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('BEARO_SECRET_')));
+// Its secrets come from CLARA_SECRET_*: none may leak in from whoever runs the tests.
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLARA|BEARO)_SECRET_/.test(k)));
 const cliRun = (...args) => {
   const r = spawnSync(process.execPath, [cli, ...args], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
   return { code: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
@@ -43,13 +43,13 @@ for (const name of examples) {
 const broken = path.join(dir, 'broken');
 fs.mkdirSync(broken, { recursive: true });
 fs.writeFileSync(
-  path.join(broken, 'bearo-plugin.json'),
+  path.join(broken, 'clara-plugin.json'),
   JSON.stringify({ name: 'Broken Plugin', version: 'x', tools: Array.from({ length: 70 }, (_, i) => ({ name: `t${i}`, description: 'd' })), secrets: Array.from({ length: 25 }, (_, i) => ({ key: `K${i}` })) }),
 );
 let r = cliRun('check', 'broken');
 ok(r.code === 1 && /at most 64 tools/.test(r.out) && /at most 20 secrets/.test(r.out) && !crashed(r.out), 'a plugin over the limits is told so', clip(r.out));
 
-// "run": the tool loads under Bearo's limits and runs until it needs what it doesn't have (here, the webhook secret).
+// "run": the tool loads under Clara's limits and runs until it needs what it doesn't have (here, the webhook secret).
 r = cliRun('run', path.join('_examples', 'discord-webhook'), 'post_message', '{"message":"hi"}');
 ok(r.code === 1 && /Add the Discord webhook URL/.test(r.out) && !crashed(r.out), 'run loads a tool and reports its own error', clip(r.out));
 r = cliRun('run', path.join('_examples', 'discord-webhook'), 'no_such_tool');

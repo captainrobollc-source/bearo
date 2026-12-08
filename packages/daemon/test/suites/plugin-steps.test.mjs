@@ -1,6 +1,6 @@
 // Plugin tests that run their own tool calls ("steps") without the AI, and check what landed in a grid ("expect.cells"),
 // on a made-up journal page. No AI provider is configured here: steps tests must run anyway, and a test that asks
-// Bearo something must be refused with a clear reason.
+// Clara something must be refused with a clear reason.
 // Usage: node test/suites/plugin-steps.test.mjs <daemon build dir>   (with DOT_PLUGINS_DIR set to an empty folder)
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,7 +22,7 @@ const folder = path.join(process.env.DOT_PLUGINS_DIR, PLUGIN);
 fs.mkdirSync(path.join(folder, 'skills'), { recursive: true });
 fs.mkdirSync(path.join(folder, 'tests', 'pages'), { recursive: true });
 const write = (rel, data) => fs.writeFileSync(path.join(folder, rel), typeof data === 'string' ? data : `${JSON.stringify(data, null, 2)}\n`);
-write('bearo-plugin.json', { name: PLUGIN, title: 'Journal helper', version: '1.0.0', description: 'Enters journal entries into an example bookkeeping site.', author: 'Bearo test' });
+write('clara-plugin.json', { name: PLUGIN, title: 'Journal helper', version: '1.0.0', description: 'Enters journal entries into an example bookkeeping site.', author: 'Clara test' });
 write('skills/enter-journal.md', '---\nname: enter-journal\ndescription: Use when the user asks to enter a journal entry on the example bookkeeping site.\n---\n\nFill each row with browser_fill_cell, then read it back with browser_read_table.\n');
 
 // Accounts must come from the chart of accounts; amounts are shown as "1,200.00"; a negative amount is refused.
@@ -103,8 +103,8 @@ write('tests/step-breaks.json', {
   expect: { cells: [{ row: '1', column: 'Debit', value: '' }] },
 });
 // Needs the AI, which isn't set up here.
-write('tests/asks-bearo.json', {
-  description: 'Asks Bearo to enter the entry itself.',
+write('tests/asks-clara.json', {
+  description: 'Asks Clara to enter the entry itself.',
   request: 'Enter the opening journal entry: debit Cash 1200, credit Common Stock 1200.',
   ...base,
   expect: { skill: 'enter-journal' },
@@ -171,13 +171,13 @@ ok(broke?.passed === false, 'step-breaks fails', checkText(broke));
 ok(broke?.steps?.length === 1, 'it stopped at the step that failed', `${broke?.steps?.length} steps ran`);
 ok(ran && !ran.passed && /Step 1 \(browser_fill_cell\) failed/.test(ran.detail ?? ''), 'the result names the step that failed', ran?.detail);
 
-// The plugin checker Bearo writes for coding agents reads steps tests too (its copy of the checks runs on its own).
+// The plugin checker Clara writes for coding agents reads steps tests too (its copy of the checks runs on its own).
 const { writeGuide } = await imp('plugins/guide.js');
 writeGuide(process.env.DOT_PLUGINS_DIR);
 const { spawnSync } = await import('node:child_process');
-const cli = spawnSync(process.execPath, [path.join(process.env.DOT_PLUGINS_DIR, 'bearo-dev.mjs'), 'check', PLUGIN], { cwd: process.env.DOT_PLUGINS_DIR, encoding: 'utf8', timeout: 60_000 });
+const cli = spawnSync(process.execPath, [path.join(process.env.DOT_PLUGINS_DIR, 'clara-dev.mjs'), 'check', PLUGIN], { cwd: process.env.DOT_PLUGINS_DIR, encoding: 'utf8', timeout: 60_000 });
 const cliOut = `${cli.stdout ?? ''}${cli.stderr ?? ''}`;
-ok(cli.status === 0 && /All good/.test(cliOut) && !/ReferenceError|TypeError|is not defined/.test(cliOut), 'bearo-dev.mjs check passes on a plugin with steps tests', cliOut.replace(/\s+/g, ' ').slice(-300));
+ok(cli.status === 0 && /All good/.test(cliOut) && !/ReferenceError|TypeError|is not defined/.test(cliOut), 'clara-dev.mjs check passes on a plugin with steps tests', cliOut.replace(/\s+/g, ' ').slice(-300));
 
 // The test file checker.
 const exists = () => true;

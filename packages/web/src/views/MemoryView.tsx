@@ -21,7 +21,7 @@ const KIND_HINT: Record<MemoryKind, string> = {
   preference: 'Tone, contact info, working style',
   scratchpad: 'Ongoing state across tasks',
   document: 'Facts extracted from files',
-  feedback: 'Corrections Bearo always follows',
+  feedback: 'Corrections Clara always follows',
 };
 
 // ─── Memory ─────────────────────────────────────────────────────────────────
@@ -70,7 +70,7 @@ function NoteEditor({
   return (
     <div className="space-y-3 rounded-2xl border border-line-strong p-4">
       <Input autoFocus placeholder="Title" value={d.title} onChange={(e) => setD({ ...d, title: e.target.value })} aria-label="Title" />
-      <Textarea rows={5} placeholder="What should Bearo remember?" value={d.body} onChange={(e) => setD({ ...d, body: e.target.value })} aria-label="Body" />
+      <Textarea rows={5} placeholder="What should Clara remember?" value={d.body} onChange={(e) => setD({ ...d, body: e.target.value })} aria-label="Body" />
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <Select aria-label="Scope" value={d.profileId ?? ''} onChange={(e) => setD({ ...d, profileId: e.target.value || null })}>
           <option value="">Global</option>
@@ -91,7 +91,7 @@ function NoteEditor({
       </div>
       <div className="flex items-center gap-2">
         <Toggle checked={d.pinned} onChange={(v) => setD({ ...d, pinned: v })} label="Pinned" />
-        <span className="text-[13px] text-muted">Pinned — always in Bearo's context</span>
+        <span className="text-[13px] text-muted">Pinned — always in Clara's context</span>
         <div className="ml-auto flex gap-2">
           <Button size="sm" variant="ghost" onClick={onCancel}>
             Cancel
@@ -263,7 +263,7 @@ function MemoryPanel() {
           <Skeleton className="h-24 w-full rounded-2xl" />
         </div>
       ) : notes.length === 0 ? (
-        <EmptyState icon={<Brain size={26} />} title="Nothing here yet" body="Bearo writes notes as it learns. You can add your own, or promote a correction from chat into a standing rule." />
+        <EmptyState icon={<Brain size={26} />} title="Nothing here yet" body="Clara writes notes as it learns. You can add your own, or promote a correction from chat into a standing rule." />
       ) : (
         <div className="flex flex-col gap-2.5">
           <AnimatePresence initial={false}>
@@ -373,7 +373,7 @@ function RuleEditor({ open, initial, ruleId, onClose }: { open: boolean; initial
           <Input value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} placeholder="Auto-block study time for Canvas deadlines" />
         </div>
         <div>
-          <Label hint="Shown to you and to Bearo. Enforcement uses the tools and conditions below.">Description</Label>
+          <Label hint="Shown to you and to Clara. Enforcement uses the tools and conditions below.">Description</Label>
           <Textarea rows={2} value={d.description} onChange={(e) => setD({ ...d, description: e.target.value })} />
         </div>
         <div className="flex flex-wrap items-center gap-4">

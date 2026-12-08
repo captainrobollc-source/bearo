@@ -42,5 +42,17 @@ for (const p of [path.join(SHORT, 'data', 'session.token'), `${path.join(REPO, '
   let r; try { r = await fsRead.run({ path: p }, { profiles: ['personal'], profile: 'personal', task: { origin: 'chat' } }); } catch (e) { r = { isError: true, content: e.message }; }
   t(`fs_read ${p.slice(-40)} refused`, !!r.isError && /private data|valid file path/.test(r.content), true);
 }
+// Tools find the account a model names even when it's a near miss, but never guess between two.
+const { findAccountByName } = await imp('core/config.js');
+const acct = (id, type, extra = {}) => ({ cfg: { id, type, profileId: 'personal', ...extra } });
+const one = [acct('canvas-ilearn', 'canvas')];
+t('account: type of the only one', findAccountByName(one, 'canvas')?.cfg.id, 'canvas-ilearn');
+t('account: start of the id', findAccountByName([acct('gmail-work', 'gmail'), acct('outlook-home', 'outlook')], 'gmail')?.cfg.id, 'gmail-work');
+t('account: any case', findAccountByName(one, 'Canvas-iLearn')?.cfg.id, 'canvas-ilearn');
+t('account: by address', findAccountByName([acct('g1', 'gmail', { email: 'Info@Example.com' }), acct('g2', 'gmail', { email: 'me@example.com' })], 'info@example.com')?.cfg.id, 'g1');
+t('account: by label', findAccountByName([acct('g1', 'gmail', { label: 'Shop' }), acct('g2', 'gmail')], 'shop')?.cfg.id, 'g1');
+t('account: two of a type, no guess', findAccountByName([acct('g1', 'gmail'), acct('g2', 'gmail')], 'gmail'), undefined);
+t('account: unrelated name', findAccountByName(one, 'business'), undefined);
+t('account: exact id first', findAccountByName([acct('gmail', 'imap'), acct('gmail-2', 'gmail')], 'gmail')?.cfg.id, 'gmail');
 console.log(fails ? `\n${fails} FAILED` : '\nall passed');
 process.exit(fails ? 1 : 0);

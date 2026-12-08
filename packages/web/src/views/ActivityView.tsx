@@ -307,7 +307,7 @@ export function ActivityView({ route }: { route: Route }) {
         <section className="flex w-[300px] shrink-0 flex-col overflow-y-auto border-r border-line px-2 py-3" aria-label="Tasks">
           <div className="px-3 pb-1.5 text-[12px] font-medium tracking-wide text-muted uppercase">Live</div>
           {live.length === 0 ? (
-            <div className="px-3 pb-3 text-[13px] text-muted">Nothing running. Bearo will wake on the next heartbeat.</div>
+            <div className="px-3 pb-3 text-[13px] text-muted">Nothing running. Clara will wake on the next heartbeat.</div>
           ) : (
             <div className="flex flex-col gap-0.5 pb-3">
               {live.map((t) => (
@@ -363,7 +363,7 @@ export function ActivityView({ route }: { route: Route }) {
                   Background work, scheduled follow-ups and browser runs show up here.
                   <span className="inline-flex gap-2">
                     <Button size="sm" variant="ghost" icon={<Plus size={14} />} onClick={() => navigate('chat')}>
-                      Ask Bearo something
+                      Ask Clara something
                     </Button>
                     <Button
                       size="sm"

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const dist = process.argv[2];
-const pluginsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bearo-plugins-'));
+const pluginsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clara-plugins-'));
 process.env.DOT_PLUGINS_DIR = pluginsDir;
 const imp = (p) => import(pathToFileURL(path.join(dist, p)).href);
 let fails = 0;
@@ -27,7 +27,7 @@ const throws = async (fn) => {
 
 const { ROOT, configPath, paths } = await imp('core/config.js');
 
-// ─── file tools can't reach Bearo's own folder ──────────────────────────────
+// ─── file tools can't reach Clara's own folder ──────────────────────────────
 {
   const { resolveAllowed } = await imp('tools/machine.js');
   for (const p of [path.join(ROOT, 'dot.config.yaml'), path.join(ROOT, 'packages', 'daemon', 'dist', 'agent', 'permissions.js'), path.join(ROOT, '.git', 'config'), ROOT, configPath, path.join(paths.data, 'session.token')]) {
@@ -44,7 +44,7 @@ const { ROOT, configPath, paths } = await imp('core/config.js');
   await imp('tools/machine.js');
   const { getTool } = await imp('agent/tools.js');
   const ctx = { profile: 'personal', profiles: ['personal'], task: { id: 't', origin: 'chat' } };
-  const file = path.join(os.homedir(), 'Desktop', `bearo-fix-test-${process.pid}.txt`);
+  const file = path.join(os.homedir(), 'Desktop', `clara-fix-test-${process.pid}.txt`);
   const body = 'x'.repeat(50_000);
   const g = await getTool('fs_write').gate({ path: file, content: body }, ctx);
   report(g.payload.content.length === 50_000 && g.editable.includes('content'), 'fs_write card holds all 50k characters and stays editable');
@@ -231,7 +231,7 @@ const { ROOT, configPath, paths } = await imp('core/config.js');
   const { kvGet } = await imp('core/db.js');
   const write = (dir, m) => {
     fs.mkdirSync(path.join(pluginsDir, dir), { recursive: true });
-    fs.writeFileSync(path.join(pluginsDir, dir, 'bearo-plugin.json'), typeof m === 'string' ? m : JSON.stringify(m));
+    fs.writeFileSync(path.join(pluginsDir, dir, 'clara-plugin.json'), typeof m === 'string' ? m : JSON.stringify(m));
   };
   const name = `fixtest${process.pid}`;
   write('a-broken', { name, title: 'Broken', description: 'x', tools: 'nope' });

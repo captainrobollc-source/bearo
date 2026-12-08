@@ -1,4 +1,4 @@
-import { profileName } from '../core/config.js';
+import { findAccountByName, profileName } from '../core/config.js';
 import { pageText } from '../core/net.js';
 import { errMsg, fmtDateTime, now, truncate } from '../core/util.js';
 import { runner } from '../agent/runner.js';
@@ -11,7 +11,7 @@ import { createTask } from '../store/tasks.js';
 function pickCanvas(account: string | undefined, ctx: ToolContext): CanvasAccount {
   const list = connectors.canvasFor(ctx.profiles);
   if (account) {
-    const a = list.find((x) => x.cfg.id === account);
+    const a = findAccountByName(list, account);
     if (!a) throw new Error(`No Canvas account "${account}" in scope. Available: ${list.map((x) => x.cfg.id).join(', ') || 'none'}`);
     return a;
   }
@@ -207,7 +207,7 @@ const saveDraftTool: ToolDef = {
   tier: 1,
   inChat: true,
   description:
-    'Save a draft for the user to review: a Word file in Documents\\Bearo Drafts\\<folder> (always a new file, never overwrites) plus a copy in Dot’s document library. Returns the document id used to submit it later. Content is Markdown.',
+    'Save a draft for the user to review: a Word file in Documents\\Clara Drafts\\<folder> (always a new file, never overwrites) plus a copy in Dot’s document library. Returns the document id used to submit it later. Content is Markdown.',
   parameters: S.obj(
     {
       title: S.str('File title, e.g. "HIST 101 – Essay 2 draft"'),
@@ -251,7 +251,7 @@ const assignmentStart: ToolDef = {
   tier: 1,
   inChat: true,
   description:
-    'Start the complete-assignment skill in the background: it reads the Canvas assignment, rubric, course files and syllabus, researches, drafts, checks the draft against the rubric, saves it (Documents\\Bearo Drafts, and Google Drive if connected) and asks the user to review. Submitting always needs the user’s approval. Find the ids first with canvas_upcoming if needed.',
+    'Start the complete-assignment skill in the background: it reads the Canvas assignment, rubric, course files and syllabus, researches, drafts, checks the draft against the rubric, saves it (Documents\\Clara Drafts, and Google Drive if connected) and asks the user to review. Submitting always needs the user’s approval. Find the ids first with canvas_upcoming if needed.',
   parameters: S.obj(
     {
       account: accountArg,
