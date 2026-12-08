@@ -451,6 +451,7 @@ const providerFor = (type: string, email: string | null): ProviderId => {
   if (type === 'caldav') return 'caldav';
   if (type === 'canvas') return 'canvas';
   if (type === 'ebay') return 'ebay';
+  if (type === 'unifi') return 'unifi';
   const d = (email ?? '').split('@')[1] ?? '';
   if (/icloud|me\.com|mac\.com/.test(d)) return 'icloud';
   if (/yahoo/.test(d)) return 'yahoo';

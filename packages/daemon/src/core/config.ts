@@ -28,7 +28,7 @@ const resolvePath = (p: string, base = ROOT) => path.resolve(base, expandHome(p)
 
 // ─── Config shapes (dot.config.yaml) ────────────────────────────────────────
 
-export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive' | 'outlook' | 'outlookcal';
+export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive' | 'outlook' | 'outlookcal' | 'unifi';
 
 export interface AccountConfig {
   id: string;
@@ -49,8 +49,9 @@ export interface AccountConfig {
   calendars?: string[];
   /** caldav server, e.g. https://caldav.icloud.com */
   serverUrl?: string;
-  /** canvas */
+  /** canvas: the school's Canvas address; unifi: the console's address on your network (none = through unifi.ui.com) */
   baseUrl?: string;
+  /** canvas: access token; unifi: API key (secret references, like password) */
   token?: string;
   enabled?: boolean;
 }

@@ -44,7 +44,7 @@ function ConnectionRow({ a, onEdit, now }: { a: AccountInfo; onEdit: () => void;
   const [busy, setBusy] = useState(false);
   const state = c?.state ?? (a.enabled ? 'syncing' : 'disabled');
   const st = STATE[state];
-  const title = a.label ?? a.email ?? a.baseUrl?.replace(/^https?:\/\//, '') ?? a.username ?? a.id;
+  const title = a.label ?? a.email ?? a.baseUrl?.replace(/^https?:\/\//, '') ?? a.username ?? (a.type === 'unifi' ? 'UniFi (cloud)' : a.id);
   const detail =
     state === 'connected'
       ? [TYPE_LABEL[a.type], c?.detail && c.detail !== title ? c.detail : null, c?.lastSyncAt ? `checked ${relativeTime(c.lastSyncAt, now)}` : null].filter(Boolean).join(' · ')

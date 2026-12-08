@@ -52,11 +52,11 @@ export function ProfileSelect({ value, onChange, label = 'Profile' }: { value: s
   );
 }
 
-function Check2({ checked, onChange, children }: { checked: boolean; onChange: (v: boolean) => void; children: ReactNode }) {
+function Check2({ checked, onChange, children, radio }: { checked: boolean; onChange: (v: boolean) => void; children: ReactNode; radio?: boolean }) {
   return (
     <button
       type="button"
-      role="checkbox"
+      role={radio ? 'radio' : 'checkbox'}
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       className={clsx(
@@ -102,6 +102,18 @@ function canvasOrigin(raw: string): string | null {
   try {
     const u = new URL(/^https?:\/\//i.test(t) ? t : `https://${t}`);
     return u.hostname.includes('.') ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A UniFi console's address on your network (an IP address or a name), always over HTTPS. */
+function consoleOrigin(raw: string): string | null {
+  const t = raw.trim();
+  if (!t) return null;
+  try {
+    const u = new URL(/^https?:\/\//i.test(t) ? t : `https://${t}`);
+    return u.hostname ? `https://${u.host}` : null;
   } catch {
     return null;
   }
@@ -469,9 +481,18 @@ function ConnectFlow({ p, onClose, start }: { p: Provider; onClose: () => void; 
   const [serverUrl, setServerUrl] = useState(p.caldav ?? '');
   const [username, setUsername] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
+  /** UniFi: through unifi.ui.com, a console on this network with an API key, or a self-hosted server signed in to. */
+  const [unifiMode, setUnifiMode] = useState<'cloud' | 'key' | 'login'>('cloud');
   const [phase, setPhase] = useState<Phase>('form');
   const [error, setError] = useState<{ message: string; canForce: boolean } | null>(null);
   const [created, setCreated] = useState<AccountSaveResult[]>([]);
+  /** Another way in: a key or password typed for one must never be sent as the other, nor a check's "Save anyway" kept. */
+  const pickUnifi = (m: 'cloud' | 'key' | 'login') => {
+    if (m === unifiMode) return;
+    setUnifiMode(m);
+    setSecret('');
+    setError(null);
+  };
 
   const states = useDot((s) => created.map((r) => s.connectors[r.account.id]?.state ?? '').join(','));
   const authUrl = useDot((s) => created.map((r) => s.connectors[r.account.id]?.authUrl).find(Boolean) ?? null);
@@ -494,6 +515,7 @@ function ConnectFlow({ p, onClose, start }: { p: Provider; onClose: () => void; 
 
   const icloudNeedsMailAddress = p.id === 'icloud' && services.includes('mail') && email.includes('@') && !isAppleMail(email);
   const origin = canvasOrigin(baseUrl);
+  const consoleAt = consoleOrigin(baseUrl);
 
   const googleType = (s: Service): AccountType => (s === 'mail' ? 'gmail' : s === 'drive' ? 'gdrive' : 'gcal');
   const msType = (s: Service): AccountType => (s === 'mail' ? 'outlook' : 'outlookcal');
@@ -512,6 +534,16 @@ function ConnectFlow({ p, onClose, start }: { p: Provider; onClose: () => void; 
           .map((type) => ({ ...base, type, email: email.trim() }));
       case 'canvas':
         return [{ ...base, type: 'canvas', baseUrl: origin ?? baseUrl, secret: secret || undefined }];
+      case 'unifi':
+        return [
+          {
+            ...base,
+            type: 'unifi',
+            baseUrl: unifiMode === 'cloud' ? null : (consoleAt ?? baseUrl),
+            ...(unifiMode === 'login' ? { username: username.trim() } : {}),
+            secret: secret.trim() || undefined,
+          },
+        ];
       case 'caldav':
         return [{ ...base, type: 'caldav', serverUrl, username: username.trim(), secret }];
       default: {
@@ -570,6 +602,7 @@ function ConnectFlow({ p, onClose, start }: { p: Provider; onClose: () => void; 
     if (p.id === 'google') return !googleReady || !email.includes('@') || !services.length;
     if (p.id === 'microsoft') return !msReady || !email.includes('@') || !services.length;
     if (p.id === 'canvas') return !origin || !secret.trim();
+    if (p.id === 'unifi') return !secret.trim() || (unifiMode !== 'cloud' && !consoleAt) || (unifiMode === 'login' && !username.trim());
     if (p.id === 'caldav') return !serverUrl.trim() || !username.trim() || !secret;
     if (!services.length || !email.includes('@') || !secret) return true;
     if (icloudNeedsMailAddress && !mailAddress.includes('@')) return true;
@@ -674,6 +707,92 @@ function ConnectFlow({ p, onClose, start }: { p: Provider; onClose: () => void; 
           <Field label="Access token">
             <Input type="password" placeholder="Paste the token" className="font-mono text-[13px]" value={secret} onChange={(e) => setSecret(e.target.value)} autoComplete="off" />
           </Field>
+        </>
+      )}
+
+      {p.id === 'unifi' && (
+        <>
+          <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="How to reach UniFi">
+            <Check2 radio checked={unifiMode === 'cloud'} onChange={() => pickUnifi('cloud')}>
+              Through unifi.ui.com
+            </Check2>
+            <Check2 radio checked={unifiMode === 'key'} onChange={() => pickUnifi('key')}>
+              Console on this network
+            </Check2>
+            <Check2 radio checked={unifiMode === 'login'} onChange={() => pickUnifi('login')}>
+              Self-hosted server
+            </Check2>
+          </div>
+          {unifiMode === 'cloud' && (
+            <div className="rounded-xl border border-line px-3.5 py-3 text-[13px] leading-snug">
+              <div className="flex items-center gap-3">
+                <span className="min-w-0 flex-1 text-fg/90">
+                  At unifi.ui.com, open <b>API</b> (or <b>Settings → API Keys</b>), create a key, and copy it. One key reaches every UniFi OS console on your account (UniFi OS
+                  5.0.3 or later), from anywhere. A self-hosted UniFi Network Server can’t be reached this way: choose “Self-hosted server”.
+                </span>
+                <Button size="sm" icon={<ExternalLink size={13} />} onClick={() => window.open('https://unifi.ui.com/', '_blank', 'noopener')}>
+                  Open unifi.ui.com
+                </Button>
+              </div>
+            </div>
+          )}
+          {unifiMode === 'key' && (
+            <>
+              <Field label="Console address" hint="Its address on your network, like 192.168.1.1. This computer has to be on that network.">
+                <Input autoFocus placeholder="192.168.1.1" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} spellCheck={false} />
+              </Field>
+              <div className="rounded-xl border border-line px-3.5 py-3 text-[13px] leading-snug">
+                <div className="flex items-center gap-3">
+                  <span className="min-w-0 flex-1 text-fg/90">
+                    In UniFi Network, open <b>Settings → Control Plane → Integrations</b>, create an API key, and copy it. No Integrations there? Choose “Self-hosted server”
+                    instead.
+                  </span>
+                  <Button size="sm" disabled={!consoleAt} icon={<ExternalLink size={13} />} onClick={() => consoleAt && window.open(consoleAt, '_blank', 'noopener')}>
+                    Open console
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
+          {unifiMode === 'login' && (
+            <>
+              <Field label="Server address" hint="Its address on your network with the port, like 192.168.1.50:8443. This computer has to be able to reach it.">
+                <Input autoFocus placeholder="192.168.1.50:8443" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} spellCheck={false} />
+              </Field>
+              <div className="rounded-xl border border-line px-3.5 py-3 text-[13px] leading-snug">
+                <div className="flex items-center gap-3">
+                  <span className="min-w-0 flex-1 text-fg/90">
+                    Make an admin just for Clara: in UniFi Network, open <b>Settings → Admins &amp; Users</b>, create a new admin and tick <b>Restrict to local access only</b>. A
+                    view-only role lets Clara look; an admin role also lets her restart devices and manage guest Wi-Fi, always asking you first.
+                  </span>
+                  <Button size="sm" disabled={!consoleAt} icon={<ExternalLink size={13} />} onClick={() => consoleAt && window.open(consoleAt, '_blank', 'noopener')}>
+                    Open server
+                  </Button>
+                </div>
+              </div>
+              <Field label="Username">
+                <Input placeholder="clara" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" spellCheck={false} />
+              </Field>
+            </>
+          )}
+          <Field label={unifiMode === 'login' ? 'Password' : 'API key'}>
+            <Input
+              type="password"
+              autoFocus={unifiMode === 'cloud'}
+              placeholder={unifiMode === 'login' ? '' : 'Paste the key'}
+              className="font-mono text-[13px]"
+              value={secret}
+              onChange={(e) => setSecret(e.target.value)}
+              autoComplete={unifiMode === 'login' ? 'new-password' : 'off'}
+            />
+          </Field>
+          <p className="text-[12.5px] leading-snug text-muted">
+            Clara can see your devices and who’s connected. Restarting a device, power-cycling a port, guest access and new vouchers always ask you first; Wi-Fi, firewall and network
+            settings are left alone.
+            {unifiMode === 'login' && ' The password is kept in your computer’s credential store and never shown to the AI.'}
+            {unifiMode !== 'cloud' &&
+              ` Your server usually has a self-signed certificate: Clara remembers the one it sees now and won’t send the ${unifiMode === 'login' ? 'password' : 'key'} to a server showing a different one.`}
+          </p>
         </>
       )}
 
@@ -835,7 +954,8 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
   const isMail = a.type === 'imap' || a.type === 'gmail' || a.type === 'outlook';
   const isGoogle = a.type === 'gmail' || a.type === 'gcal' || a.type === 'gdrive';
   const isMicrosoft = a.type === 'outlook' || a.type === 'outlookcal';
-  const secretLabel = a.type === 'canvas' ? 'Access token' : 'Password';
+  const unifiLogin = a.type === 'unifi' && !!a.username;
+  const secretLabel = a.type === 'canvas' ? 'Access token' : a.type === 'unifi' && !unifiLogin ? 'API key' : 'Password';
 
   const save = async (force = false) => {
     setBusy('save');
@@ -846,6 +966,8 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
     if (a.type === 'imap') Object.assign(body, { username: username || null, imap, smtp });
     if (a.type === 'caldav') Object.assign(body, { username, serverUrl, calendars: calendars.split(',').map((s) => s.trim()).filter(Boolean) });
     if (a.type === 'canvas') body.baseUrl = baseUrl;
+    if (a.type === 'unifi') body.baseUrl = baseUrl.trim() ? (consoleOrigin(baseUrl) ?? baseUrl) : null;
+    if (unifiLogin) body.username = username;
     if (isMail) Object.assign(body, { signature: signature || null, tone: tone || null });
     if (secret) body.secret = secret;
     try {
@@ -865,7 +987,7 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
       ? ' Clara will also sign out of this Google account if nothing else uses it.'
       : isMicrosoft
         ? ' Clara will also forget this Microsoft sign-in if nothing else uses it.'
-        : ' Its saved password is deleted too.';
+        : ` Its saved ${secretLabel === 'API key' ? secretLabel : secretLabel.toLowerCase()} is deleted too.`;
     if (!window.confirm(`Remove ${TYPE_LABEL[a.type]} (${what})?${extra}`)) return;
     setBusy('remove');
     try {
@@ -893,7 +1015,7 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
         <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
       </div>
       <Field label="Name" hint="Optional — shown in Clara instead of the address.">
-        <Input value={label} placeholder={a.email ?? a.baseUrl ?? ''} onChange={(e) => setLabel(e.target.value)} />
+        <Input value={label} placeholder={a.email ?? a.baseUrl ?? (a.type === 'unifi' ? 'UniFi (cloud)' : '')} onChange={(e) => setLabel(e.target.value)} />
       </Field>
       <ProfileSelect value={profileId} onChange={setProfileId} />
 
@@ -952,7 +1074,22 @@ function EditForm({ a, onClose }: { a: AccountInfo; onClose: () => void }) {
           <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} spellCheck={false} />
         </Field>
       )}
-      {(a.type === 'imap' || a.type === 'caldav' || a.type === 'canvas') && (
+      {a.type === 'unifi' && !unifiLogin && (
+        <Field label="Console address" hint="Blank: through unifi.ui.com. Saving checks the connection again, and trusts the certificate the console shows now (it makes a new one after some updates).">
+          <Input value={baseUrl} placeholder="Through unifi.ui.com" onChange={(e) => setBaseUrl(e.target.value)} spellCheck={false} />
+        </Field>
+      )}
+      {unifiLogin && (
+        <>
+          <Field label="Server address" hint="Saving checks the connection again, and trusts the certificate the server shows now (it can make a new one after an update).">
+            <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} spellCheck={false} />
+          </Field>
+          <Field label="Username">
+            <Input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" spellCheck={false} />
+          </Field>
+        </>
+      )}
+      {(a.type === 'imap' || a.type === 'caldav' || a.type === 'canvas' || a.type === 'unifi') && (
         <Field label={secretLabel} hint={a.secret.set ? `Saved${a.secret.source === '1password' ? ' (1Password)' : ''} — leave blank to keep it.` : 'Not saved yet.'}>
           <Input type="password" value={secret} placeholder={a.secret.set ? '••••••••••' : ''} onChange={(e) => setSecret(e.target.value)} autoComplete="off" className="font-mono text-[13px]" />
         </Field>

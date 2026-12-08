@@ -11,6 +11,11 @@ import { DriveAccount } from './drive.js';
 import { authStartUrl, googleConfigured, isGoogleType } from './google.js';
 import { makeMailAccount, type MailAccount } from './mail.js';
 import { isMicrosoftType, microsoftConfigured, msAuthStartUrl } from './microsoft.js';
+import { UnifiAccount } from './unifi.js';
+import { UnifiLoginAccount } from './unifi-login.js';
+
+/** A UniFi connection: signed in with a username and password (a self-hosted server), or with an API key. */
+const makeUnifi = (a: Acct, trustNew = false) => (a.username ? new UnifiLoginAccount(a, trustNew) : new UnifiAccount(a, trustNew));
 
 const log = logger('connectors');
 
@@ -22,6 +27,7 @@ class Connectors {
   calendars = new Map<string, CalendarAccount>();
   canvas = new Map<string, CanvasAccount>();
   drive = new Map<string, DriveAccount>();
+  unifi = new Map<string, UnifiAccount>();
   private statuses = new Map<string, ConnectorStatus>();
   private extra = new Map<string, () => ConnectorStatus>();
 
@@ -40,6 +46,7 @@ class Connectors {
     else if (a.type === 'gcal' || a.type === 'caldav' || a.type === 'outlookcal') this.calendars.set(a.id, makeCalendarAccount(a));
     else if (a.type === 'canvas') this.canvas.set(a.id, new CanvasAccount(a));
     else if (a.type === 'gdrive') this.drive.set(a.id, new DriveAccount(a));
+    else if (a.type === 'unifi') this.unifi.set(a.id, makeUnifi(a));
     this.statuses.set(a.id, this.base(a, 'syncing', 'Checking…'));
   }
 
@@ -48,6 +55,7 @@ class Connectors {
     this.calendars.delete(id);
     this.canvas.delete(id);
     this.drive.delete(id);
+    this.unifi.delete(id);
   }
 
   /** Forget an account's connector and tell the UI. */
@@ -70,7 +78,10 @@ class Connectors {
           ? makeCalendarAccount(a)
           : a.type === 'gdrive'
             ? new DriveAccount(a)
-            : new CanvasAccount(a);
+            : a.type === 'unifi'
+              ? // A check you started: it may trust the console's certificate (see unifi.ts).
+                makeUnifi(a, true)
+              : new CanvasAccount(a);
     return c.ready();
   }
 
@@ -87,7 +98,7 @@ class Connectors {
       id: a.id,
       kind,
       profileId: a.profileId,
-      label: a.label ?? (a.email ? `${a.email}` : a.baseUrl ? a.baseUrl.replace(/^https?:\/\//, '') : a.id),
+      label: a.label ?? (a.email ? `${a.email}` : a.baseUrl ? a.baseUrl.replace(/^https?:\/\//, '') : a.type === 'unifi' ? 'UniFi (cloud)' : a.id),
       state,
       detail,
       lastSyncAt: this.statuses.get(a.id)?.lastSyncAt ?? null,
@@ -208,9 +219,12 @@ class Connectors {
   driveFor(profiles: string[]): DriveAccount[] {
     return [...this.drive.values()].filter((m) => profiles.includes(m.cfg.profileId));
   }
+  unifiFor(profiles: string[]): UnifiAccount[] {
+    return [...this.unifi.values()].filter((m) => profiles.includes(m.cfg.profileId));
+  }
 
-  private all(): Array<MailAccount | CalendarAccount | CanvasAccount | DriveAccount> {
-    return [...this.mail.values(), ...this.calendars.values(), ...this.canvas.values(), ...this.drive.values()];
+  private all(): Array<MailAccount | CalendarAccount | CanvasAccount | DriveAccount | UnifiAccount> {
+    return [...this.mail.values(), ...this.calendars.values(), ...this.canvas.values(), ...this.drive.values(), ...this.unifi.values()];
   }
 }
 

@@ -139,6 +139,7 @@ export type ConnectorKind =
   | 'gdrive'
   | 'outlook'
   | 'outlookcal'
+  | 'unifi'
   | 'browser'
   | 'telegram'
   | 'mcp'
@@ -147,7 +148,7 @@ export type ConnectorKind =
   | 'vault';
 
 /** App-managed connections (stored in data/workspace.json; secrets in the OS keychain). */
-export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive' | 'outlook' | 'outlookcal';
+export type AccountType = 'gmail' | 'imap' | 'gcal' | 'caldav' | 'canvas' | 'gdrive' | 'outlook' | 'outlookcal' | 'unifi';
 
 export interface ServerEndpoint {
   host: string;

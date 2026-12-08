@@ -37,6 +37,8 @@ import { keychainDelete, keychainSet, registerSecret } from '../core/vault.js';
 import { connectors } from '../connectors/registry.js';
 import { forgetGoogleToken, isGoogleType } from '../connectors/google.js';
 import { forgetMicrosoftToken, isMicrosoftType } from '../connectors/microsoft.js';
+import { forgetUnifiCert } from '../connectors/unifi.js';
+import { forgetUnifiSignIn } from '../connectors/unifi-login.js';
 import { dropProfileTrackers } from '../store/trackers.js';
 import { applyMcpServer, removeMcpServer } from '../mcp/client.js';
 import { catalogEntries, catalogFixedArgs, planInstall } from '../mcp/catalog.js';
@@ -54,7 +56,7 @@ const fail = (status: number, message: string, extra: Record<string, unknown> = 
 const bad = (message: string) => fail(400, message);
 
 const RESERVED_PROFILE_IDS = new Set(['auto', 'all', 'global', 'none']);
-const ACCOUNT_TYPES: AccountType[] = ['gmail', 'gcal', 'gdrive', 'outlook', 'outlookcal', 'imap', 'caldav', 'canvas'];
+const ACCOUNT_TYPES: AccountType[] = ['gmail', 'gcal', 'gdrive', 'outlook', 'outlookcal', 'imap', 'caldav', 'canvas', 'unifi'];
 const APP_KEYCHAIN = 'keychain:dot-clone/';
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -168,10 +170,38 @@ async function replaceSecret(oldRef: string | undefined, account: string, value:
 
 // ─── views ──────────────────────────────────────────────────────────────────
 
-const secretField = (t: AccountType): 'password' | 'token' | null => (t === 'canvas' ? 'token' : t === 'imap' || t === 'caldav' ? 'password' : null);
+/** Where an account's secret is kept. A UniFi server signed in to with a username keeps a password, not an API key. */
+const secretField = (t: AccountType, username?: string | null): 'password' | 'token' | null =>
+  t === 'canvas' || (t === 'unifi' && !username) ? 'token' : t === 'imap' || t === 'caldav' || t === 'unifi' ? 'password' : null;
+/** What the account's secret is called, in messages. */
+const secretName = (t: AccountType, username?: string | null) => (t === 'canvas' ? 'Access token' : t === 'unifi' && !username ? 'API key' : 'Password');
+/** The same, mid-sentence ("API key" stays as it is). */
+const secretWords = (t: AccountType, username?: string | null) => {
+  const s = secretName(t, username);
+  return s === 'API key' ? s : s.toLowerCase();
+};
+
+/**
+ * A UniFi key or password goes only to the address it was saved for: one made on a console is no use at unifi.ui.com
+ * (and an account-wide unifi.ui.com key must never reach a device on the network), so a new address needs it typed again.
+ */
+function unifiMoved(n: { type: AccountType; baseUrl?: string | null }, saved: AccountConfig): boolean {
+  if (n.type !== 'unifi') return false;
+  const at = (u?: string | null) => {
+    if (!u) return 'unifi.ui.com';
+    try {
+      return new URL(u).origin;
+    } catch {
+      return u;
+    }
+  };
+  return at(n.baseUrl) !== at(saved.baseUrl);
+}
+const retypeSecret = (n: { type: AccountType; username?: string | null }) =>
+  `Enter the ${secretWords(n.type, n.username)} again for the new address: Clara only sends it to the address it was saved for.`;
 
 export function accountInfo(a: AccountConfig, profileId: string): AccountInfo {
-  const f = secretField(a.type);
+  const f = secretField(a.type, a.username);
   const ref = f ? a[f] : undefined;
   return {
     id: a.id,
@@ -337,13 +367,14 @@ function findAccountEntry(id: string): { profile: ProfileConfig; account: Accoun
   return null;
 }
 
-const ID_PREFIX: Record<AccountType, string> = { gmail: 'gmail', gcal: 'gcal', gdrive: 'drive', outlook: 'outlook', outlookcal: 'outlookcal', imap: 'mail', caldav: 'calendar', canvas: 'canvas' };
+const ID_PREFIX: Record<AccountType, string> = { gmail: 'gmail', gcal: 'gcal', gdrive: 'drive', outlook: 'outlook', outlookcal: 'outlookcal', imap: 'mail', caldav: 'calendar', canvas: 'canvas', unifi: 'unifi' };
 
 function newAccountId(a: AccountConfig): string {
   const who =
     a.email?.split('@')[0] ??
     a.username?.split('@')[0] ??
-    (a.baseUrl ? new URL(a.baseUrl).hostname.split('.')[0] : undefined) ??
+    // An IP address (a console on your network) keeps all its parts: "unifi-192-168-1-1", not "unifi-192".
+    (a.baseUrl ? ((h) => (/^[\d.]+$|:/.test(h) ? h : h.split('.')[0]))(new URL(a.baseUrl).hostname) : undefined) ??
     a.label ??
     '';
   const base = slug(`${ID_PREFIX[a.type]}-${who}`, 40) || ID_PREFIX[a.type];
@@ -386,6 +417,15 @@ function normalizeAccount(input: Partial<AccountInput>, prev?: AccountInfo): Omi
   } else if (type === 'canvas') {
     out.baseUrl = webUrl(merged.baseUrl, 'Canvas address', { originOnly: true });
     if (!out.baseUrl) throw bad('Your school’s Canvas address is required');
+  } else if (type === 'unifi') {
+    // No address: through unifi.ui.com. An address: the console itself, always over HTTPS (that's where its API is).
+    // A username: a self-hosted server signed in to with a username and password (its address is then required).
+    const at = webUrl(merged.baseUrl, 'Server address', { originOnly: true });
+    const cloud = !at || /^https?:\/\/(api|unifi)\.ui\.com$/i.test(at);
+    out.username = text(merged.username, 'Username', { max: 254 });
+    if (prev && !!prev.username !== !!out.username) throw bad('To switch between an API key and a username and password, add a new UniFi connection.');
+    if (out.username && cloud) throw bad('Enter the server’s address on your network (a self-hosted server usually ends in :8443)');
+    out.baseUrl = cloud ? undefined : at.replace(/^http:/i, 'https:');
   }
   for (const k of Object.keys(out) as Array<keyof typeof out>) if (out[k] === undefined) delete out[k];
   return out;
@@ -410,6 +450,7 @@ function connectionChanged(a: Omit<AccountConfig, 'id'>, b: AccountConfig) {
 function testMessage(type: AccountType, r: { ok: boolean; detail: string | null; needsAuth?: boolean }): string {
   if (r.ok) {
     if (type === 'canvas') return `Connected as ${r.detail ?? 'you'}`;
+    if (type === 'unifi') return `Connected — ${r.detail ?? 'UniFi Network'}`;
     if (type === 'caldav') return `Connected — ${r.detail ?? 'calendars found'}`;
     return `Connected${r.detail ? ` — ${r.detail}` : ''}`;
   }
@@ -429,20 +470,30 @@ export async function testAccount(input: AccountInput & { id?: string }): Promis
   const existing = input.id ? findAccountEntry(input.id) : null;
   const prev = existing ? accountInfo(existing.account, existing.profile.id) : undefined;
   const n = normalizeAccount(input, prev);
-  const f = secretField(n.type);
-  const secret = secretValue(input.secret, 'Password');
+  const f = secretField(n.type, n.username);
+  const secret = secretValue(input.secret, secretName(n.type, n.username));
   const cfg: AccountConfig & { profileId: string } = { ...n, id: input.id ?? '__test__' };
+  if (f && !secret && existing && unifiMoved(n, existing.account)) return { ok: false, message: retypeSecret(n) };
   if (f) cfg[f] = secret ?? existing?.account[f];
-  if (f && !cfg[f] && n.type !== 'canvas') return { ok: false, message: 'Enter the password first' };
+  if (f && !cfg[f] && n.type !== 'canvas') return { ok: false, message: `Enter the ${secretWords(n.type, n.username)} first` };
   const r = await probe(cfg);
   return { ok: r.ok, message: testMessage(n.type, r) };
 }
 
 export async function createAccount(input: AccountInput & { force?: boolean }): Promise<AccountSaveResult> {
   const n = normalizeAccount(input);
-  const f = secretField(n.type);
-  const secret = secretValue(input.secret, n.type === 'canvas' ? 'Access token' : 'Password');
-  if (f && !secret && n.type !== 'canvas') throw bad(n.type === 'caldav' ? 'Enter the app-specific password' : 'Enter the password (an app password for most providers)');
+  const f = secretField(n.type, n.username);
+  const secret = secretValue(input.secret, secretName(n.type, n.username));
+  if (f && !secret && n.type !== 'canvas')
+    throw bad(
+      n.type === 'unifi'
+        ? n.username
+          ? 'Enter the password'
+          : 'Enter the UniFi API key'
+        : n.type === 'caldav'
+          ? 'Enter the app-specific password'
+          : 'Enter the password (an app password for most providers)',
+    );
   if ((isGoogleType(n.type) || isMicrosoftType(n.type)) && findDuplicate(n))
     throw bad(`${n.email} is already connected for ${n.type === 'gmail' || n.type === 'outlook' ? 'mail' : n.type === 'gdrive' ? 'Drive' : 'calendar'} in this profile`);
 
@@ -475,18 +526,22 @@ export async function updateAccount(id: string, patch: Partial<AccountInput> & {
   const { profile, account } = entry;
   const prev = accountInfo(account, profile.id);
   const n = normalizeAccount(patch, prev);
-  const f = secretField(n.type);
-  const secret = secretValue(patch.secret, 'Password');
+  const f = secretField(n.type, n.username);
+  const secret = secretValue(patch.secret, secretName(n.type, n.username));
   const changed = connectionChanged(n, account) || !!secret || (n.enabled && account.enabled === false);
+  // Saving a UniFi connection always checks it again: that's how a console's new certificate (after an update) is
+  // trusted. Nothing else changed, so a failed check is reported but doesn't stop the save.
+  const recheck = changed || n.type === 'unifi';
+  if (f && !secret && unifiMoved(n, account)) throw bad(retypeSecret(n));
 
   let test: AccountSaveResult['test'] = null;
-  if (changed && n.enabled) {
+  if (recheck && n.enabled) {
     const draft: AccountConfig & { profileId: string } = { ...account, ...n, id };
     for (const k of CONNECTION_FIELDS) if (!(k in n)) delete draft[k];
     if (f) draft[f] = secret ?? account[f];
     const r = await probe(draft);
     test = { ok: r.ok, message: testMessage(n.type, r) };
-    if (!r.ok && !('needsAuth' in r && r.needsAuth) && !patch.force) throw fail(422, test.message, { test });
+    if (!r.ok && changed && !('needsAuth' in r && r.needsAuth) && !patch.force) throw fail(422, test.message, { test });
   }
 
   const oldEmail = account.email;
@@ -531,6 +586,8 @@ export async function deleteAccount(id: string, opts: { quiet?: boolean } = {}):
   connectors.remove(id);
   await forgetSecret(account.password);
   await forgetSecret(account.token);
+  if (account.type === 'unifi' && account.baseUrl) forgetUnifiCert(account.baseUrl, config.profiles.flatMap((p) => p.accounts ?? []));
+  if (account.type === 'unifi') forgetUnifiSignIn(id);
   if (isGoogleType(account.type) && account.email) await forgetGoogleIfUnused(account.email);
   if (isMicrosoftType(account.type) && account.email) await forgetMicrosoftIfUnused(account.email);
   if (account.type === 'gcal' || account.type === 'caldav' || account.type === 'outlookcal') replaceCalendarCache(id, profile.id, []);

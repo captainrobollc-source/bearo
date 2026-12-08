@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
-import { AtSign, Calendar, Cloud, GraduationCap, Mail, Server } from 'lucide-react';
+import { AtSign, Calendar, Cloud, GraduationCap, Mail, Router, Server } from 'lucide-react';
 import type { AccountInfo, AccountType, ServerEndpoint } from '@dot/shared';
 import clsx from 'clsx';
 
-export type ProviderId = 'google' | 'microsoft' | 'icloud' | 'canvas' | 'yahoo' | 'fastmail' | 'email' | 'caldav' | 'ebay';
+export type ProviderId = 'google' | 'microsoft' | 'icloud' | 'canvas' | 'unifi' | 'yahoo' | 'fastmail' | 'email' | 'caldav' | 'ebay';
 export type Service = 'mail' | 'calendar' | 'drive';
 
 export interface Provider {
@@ -49,6 +49,14 @@ export const PROVIDERS: Provider[] = [
     services: [],
     secretLabel: 'Access token',
     minutes: 1,
+  },
+  {
+    id: 'unifi',
+    name: 'UniFi',
+    tagline: 'Network devices, who’s connected & guest Wi-Fi',
+    services: [],
+    secretLabel: 'API key',
+    minutes: 2,
   },
   {
     id: 'icloud',
@@ -124,6 +132,7 @@ export function providerOf(a: Pick<AccountInfo, 'type' | 'imap' | 'serverUrl'>):
   if (a.type === 'gmail' || a.type === 'gcal' || a.type === 'gdrive') return 'google';
   if (a.type === 'outlook' || a.type === 'outlookcal') return 'microsoft';
   if (a.type === 'canvas') return 'canvas';
+  if (a.type === 'unifi') return 'unifi';
   const host = (a.type === 'imap' ? a.imap?.host : a.serverUrl) ?? '';
   if (/(^|\.)(me|icloud)\.com/.test(host)) return 'icloud';
   if (/yahoo\.com/.test(host)) return 'yahoo';
@@ -140,6 +149,7 @@ export const TYPE_LABEL: Record<AccountType, string> = {
   imap: 'Email',
   caldav: 'Calendar',
   canvas: 'Canvas',
+  unifi: 'UniFi',
 };
 
 function GoogleG({ size }: { size: number }) {
@@ -160,6 +170,7 @@ const TILE: Record<ProviderId | 'mcp', { bg: string; fg?: string; icon: (s: numb
   google: { bg: '#ffffff', icon: (s) => <GoogleG size={s * 0.62} /> },
   microsoft: { bg: '#0F6CBD', icon: (s) => <Mail size={s * 0.52} strokeWidth={2} /> },
   canvas: { bg: '#E4402C', icon: (s) => <GraduationCap size={s * 0.55} strokeWidth={2} /> },
+  unifi: { bg: '#006FFF', icon: (s) => <Router size={s * 0.52} strokeWidth={2} /> },
   icloud: { bg: 'linear-gradient(160deg,#5AB4FF,#2F7BF5)', icon: (s) => <Cloud size={s * 0.55} strokeWidth={2} fill="currentColor" /> },
   yahoo: {
     bg: '#6001D2',

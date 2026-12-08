@@ -23,6 +23,7 @@ import './tools/browser.js';
 import './tools/machine.js';
 import './tools/trackers.js';
 import './tools/drive.js';
+import './tools/unifi.js';
 import './tools/workspace.js';
 import './tools/ebay.js';
 import './tools/files.js';
